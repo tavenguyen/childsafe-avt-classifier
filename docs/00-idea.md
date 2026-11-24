@@ -2,7 +2,7 @@
 doc_id: IDEA-001
 title: "Phát hiện nội dung video không an toàn cho trẻ em trên trình duyệt"
 subtitle: "Đặc tả bài toán và kiến trúc hệ thống"
-version: "0.1.0"
+version: "0.3.0"
 status: draft
 date: "2026-11-24"
 language: vi
@@ -12,7 +12,7 @@ scope: "Ý tưởng nghiên cứu; đặc tả bài toán, dữ liệu, đánh g
 
 # IDEA-001 — Phát hiện nội dung video không an toàn cho trẻ em trên trình duyệt
 
-> Đặc tả bài toán và kiến trúc hệ thống. Bản nháp 0.1.0.
+> Đặc tả bài toán và kiến trúc hệ thống. Bản nháp 0.3.0.
 > Thân tài liệu là bản biên tập lại ý tưởng gốc; nguyên văn được giữ nguyên tại [Phụ lục A](#phụ-lục-a-nguyên-văn-ý-tưởng-gốc).
 
 ## Thông tin tài liệu
@@ -24,13 +24,15 @@ scope: "Ý tưởng nghiên cứu; đặc tả bài toán, dữ liệu, đánh g
 | Mục tiêu | Chốt phạm vi bài toán, định nghĩa đầu vào và đầu ra, chiến lược dữ liệu và đánh giá, kiến trúc vận hành realtime, chính sách phản ứng |
 | Trạng thái | Nháp; các điểm chưa kiểm chứng được theo dõi ở mục 9 |
 | Phạm vi | Trình duyệt web; tiếng Anh ở giai đoạn đầu |
-| Tài liệu liên quan | `papers/` (5 bài báo, xem mục 8) |
+| Tài liệu liên quan | `papers/` (6 bài báo, xem mục 8) |
 
 ### Lịch sử thay đổi
 
 | Phiên bản | Ngày | Thay đổi |
 |---|---|---|
 | 0.1.0 | 2026-11-24 | Bản đầu tiên: biên tập ý tưởng gốc; bổ sung truy vết tài liệu, nhật ký quyết định, câu hỏi mở, roadmap và glossary |
+| 0.2.0 | 2026-11-24 | Thu gọn taxonomy từ 4 xuống 3 nhãn; thêm trạng thái nhãn active/pending; thêm chiến lược giám sát đa tập (mục 3.8); thêm DD-11 đến DD-13 và A-11 đến A-13 |
+| 0.3.0 | 2026-11-24 | Quay lại 4 nhãn; thêm trạng thái `external`; chốt nguồn dữ liệu từng nhãn; bổ sung cờ thiếu modality và DD-14 |
 
 ### Mục lục
 
@@ -52,9 +54,11 @@ scope: "Ý tưởng nghiên cứu; đặc tả bài toán, dữ liệu, đánh g
 
 - **Bài toán.** Phát hiện và ngăn chặn video không an toàn cho trẻ em ngay trên trình duyệt web (YouTube và các nền tảng phát video trực tuyến khác), theo thời gian thực, trên nguồn video chưa cắt gọt.
 - **Hai nhóm nội dung.** Nội dung trá hình nhắm trẻ em (Disturbing, tiêu biểu là Elsagate) và nội dung hạn chế độ tuổi nói chung (Restricted) mà trẻ có thể vô tình bấm vào.
-- **Đầu ra.** Bốn xác suất độc lập qua Sigmoid — Bạo lực, Kinh dị/Ám ảnh, Nội dung nhạy cảm, Ngôn từ độc hại — tính theo từng cửa sổ thời gian. Một cửa sổ chỉ an toàn khi cả bốn xác suất dưới ngưỡng.
+- **Đầu ra.** Bốn xác suất độc lập qua Sigmoid — Bạo lực, Kinh dị/Ám ảnh, Nội dung nhạy cảm, Ngôn từ độc hại — tính theo từng cửa sổ thời gian. Một cửa sổ chỉ được coi là an toàn trong phạm vi các nhãn đang kích hoạt.
 - **Kiến trúc AI.** Hai luồng song song: luồng Audio-Visual tự huấn luyện cho ba nhãn nặng; luồng Transcript dùng mô hình tiền huấn luyện cho nhãn chửi thề.
-- **Dữ liệu.** XD-Violence (4.754 video, 217 giờ) là nguồn nòng cốt, bổ sung dữ liệu Elsagate; huấn luyện bằng học giám sát yếu MIL với Top-K pooling, xử lý khuyết thiếu bằng Modality Dropout, Zero-padding và Masked BCE, hợp nhất bằng Cross-Modal Attention.
+- **Dữ liệu.** XD-Violence (4.754 video, 217 giờ) và Pornography-2k (2.000 video, 140 giờ) đã có; Elsagate (1.396 + 1.898 video, 285 giờ) đang xin quyền; Disturbed YouTube for Kids đóng góp nhánh Disturbing. Huấn luyện bằng học giám sát yếu MIL với Top-K pooling, xử lý khuyết thiếu bằng Modality Dropout, Zero-padding và Masked BCE, hợp nhất bằng Cross-Modal Attention.
+- **Chiến lược dữ liệu.** Mỗi tập chỉ giám sát nhãn mà nó thực sự gán; nhãn không gán là `unknown` và bị mask, không phải âm. Cân bằng lớp và cân bằng miền đo trong từng nhãn, trên đơn vị cửa sổ, không chia đều theo tập.
+- **Trạng thái phủ sóng.** Mỗi nhãn là `active`, `pending` hoặc `external`; nhãn `pending` không xuất xác suất, nhãn `external` do mô hình ngoài đảm nhận và báo cáo chỉ số riêng.
 - **Đánh giá.** Macro PR-AUC và Macro F2 (β = 2); không dùng Accuracy hay ROC-AUC vì dễ lạc quan giả tạo trên dữ liệu mất cân bằng.
 - **Vận hành.** Ba tầng lọc phân cấp, cơ chế cửa sổ trượt nhìn trước thay cho tải toàn bộ video, và quy trình Safe Start UX.
 - **Phản ứng.** Hard Block cho ba nhóm rủi ro nặng; Soft Intervention chỉ dành cho trường hợp vi phạm duy nhất là ngôn từ độc hại.
@@ -81,7 +85,7 @@ Do phải bao phủ đồng thời video người thật, trò chơi điện t�
 
 Bài báo [P5] ghi nhận đúng hiện tượng thứ hai: các kiến trúc của họ nhầm một số nursery rhyme lành mạnh thành Elsagate do tương đồng về bảng màu và kiểu chuyển động.
 
-### 1.4 Ranh giới phạm vi của phiên bản 0.1
+### 1.4 Ranh giới phạm vi của phiên bản 0.3
 
 - **Môi trường:** trình duyệt web. Ứng dụng native và ứng dụng trên TV thông minh nằm ngoài phạm vi phiên bản này.
 - **Ngôn ngữ:** tiếng Anh ở giai đoạn đầu, nhằm tận dụng các bộ dữ liệu đa phương thức công khai chuẩn; tiếng Việt ở giai đoạn sau (mục 10).
@@ -100,8 +104,8 @@ Bài toán được phát biểu là phân loại đa nhãn (multi-label classif
 - Một video được cắt thành các cửa sổ trượt, ký hiệu `W_t`.
 - Mỗi cửa sổ gồm `N` khung hình cố định (ví dụ 16), đoạn âm thanh tương ứng và khoảng transcript phủ cùng mốc thời gian.
 - Mô hình trả về vector `p = (p_violence, p_disturbing, p_nsfw, p_toxic)`, trong đó mỗi thành phần là xác suất độc lập qua hàm kích hoạt Sigmoid.
-- Cửa sổ được coi là an toàn khi `p_i < τ_i` với mọi nhãn `i`.
-- Video chỉ được coi là an toàn khi mọi cửa sổ đã kiểm tra đều an toàn.
+- Cửa sổ được coi là an toàn khi `p_i < τ_i` với mọi nhãn `i` đang ở trạng thái `active`.
+- Video chỉ được coi là an toàn khi mọi cửa sổ đã kiểm tra đều an toàn trong phạm vi các nhãn đang phủ.
 
 ### 2.2 Ba luồng tín hiệu đầu vào
 
@@ -113,14 +117,20 @@ Bài toán được phát biểu là phân loại đa nhãn (multi-label classif
 
 ### 2.3 Bốn nhãn rủi ro đầu ra
 
-| Nhãn | Nội dung | Luồng phát hiện | Mức phản ứng |
-|---|---|---|---|
-| Violence | Bạo lực: đánh nhau, hành hung, vũ khí, máu me | Audio-Visual | Hard Block |
-| Disturbing/Horror | Kinh dị hoặc gây ám ảnh, kể cả nội dung trá hình | Audio-Visual | Hard Block |
-| NSFW/Sexual | Nội dung nhạy cảm, hướng tới người lớn | Audio-Visual | Hard Block |
-| Toxic Speech/Profanity | Ngôn từ độc hại hoặc chửi thề | Transcript | Soft Intervention khi là nhãn duy nhất |
+| Nhãn | Nội dung | Luồng phát hiện | Trạng thái phủ sóng | Mức phản ứng |
+|---|---|---|---|---|
+| Violence | Bạo lực: đánh nhau, hành hung, vũ khí, máu me | Audio-Visual | `active` | Hard Block |
+| Disturbing/Horror | Kinh dị hoặc gây ám ảnh, kể cả nội dung trá hình nhắm trẻ em | Audio-Visual | `pending` | Hard Block |
+| NSFW/Sexual | Nội dung nhạy cảm, hướng tới người lớn | Audio-Visual | `active` | Hard Block |
+| Toxic Speech/Profanity | Ngôn từ độc hại hoặc chửi thề | Transcript | `external` | Soft Intervention khi là nhãn duy nhất |
 
-Một phân đoạn chỉ được xem là an toàn khi xác suất của cả bốn nhãn đều nằm dưới ngưỡng kích hoạt.
+Ba trạng thái phủ sóng:
+
+- `active`: có dữ liệu huấn luyện và head được huấn luyện.
+- `pending`: chưa có dữ liệu; không xuất xác suất, API trả `not_covered`.
+- `external`: do mô hình ngoài đảm nhận, không có head huấn luyện và không có dataset huấn luyện tương ứng.
+
+Một phân đoạn chỉ được xem là an toàn khi xác suất của mọi nhãn `active` đều nằm dưới ngưỡng kích hoạt.
 
 ### 2.4 Tách lõi AI thành hai luồng song song
 
@@ -149,7 +159,7 @@ Cửa sổ trượt W_t (16 khung hình + audio + khoảng transcript)
 │
 └── Hợp nhất quyết định
     ├── 4 xác suất độc lập qua Sigmoid
-    ├── an toàn khi p_i < τ_i với mọi i
+    ├── an toàn khi p_i < τ_i với mọi nhãn active
     └── nếu không: Hard Block hoặc Soft Intervention
 ```
 
@@ -194,22 +204,101 @@ Khi gộp nhiều bộ dữ liệu có cấu trúc khác nhau, hai dạng khuy�
 
 | Tình huống | Ví dụ | Cơ chế xử lý |
 |---|---|---|
-| Khuyết modality | Mẫu không có âm thanh; video chỉ có hình | Modality Dropout khi huấn luyện; Zero-padding khi suy luận |
-| Khuyết nhãn | Tập chỉ có nhãn bạo lực, không có nhãn nội dung nhạy cảm | Masked Binary Cross-Entropy: bỏ qua cập nhật gradient trên nhãn không có thông tin |
+| Khuyết modality | Mẫu không có âm thanh; video chỉ có hình | Modality Dropout khi huấn luyện; Zero-padding kèm cờ đánh dấu modality bị thiếu khi suy luận |
+| Khuyết nhãn | Tập chỉ có nhãn bạo lực, không có nhãn Kinh dị/Ám ảnh hay Nhạy cảm | Masked Binary Cross-Entropy: bỏ qua cập nhật gradient trên nhãn không có thông tin |
 
 Modality Dropout đóng vai trò điều chuẩn: mô hình học cách đưa ra dự đoán hợp lý khi một luồng bị thiếu, thay vì phụ thuộc tuyệt đối vào luồng đó. Masked BCE đảm bảo nhãn không được gán không bị hiểu nhầm thành nhãn âm.
+
+Khi suy luận, chỉ đệm số 0 là chưa đủ: mô hình sẽ nhầm "không có track âm thanh" với "âm thanh im lặng". Cần thêm một kênh hoặc token đánh dấu modality bị thiếu để hai trường hợp này tách được trong biểu diễn.
 
 ### 3.6 Lệch pha thời gian giữa các modality
 
 Tín hiệu hình ảnh và âm thanh thường không diễn ra đồng thời từng mili-giây: tiếng la hét có thể vang lên trước hoặc sau khung hình tương ứng trong một khoảng thời gian ngắn. Khối hợp nhất sử dụng cơ chế chú ý chéo (Cross-Modal Attention) để các luồng tự căn chỉnh và trao đổi thông tin qua lại theo chuỗi thời gian, thay vì ghép cứng các đặc trưng cùng chỉ số khung hình. MulT [P2] là tham chiếu cho việc hợp nhất chuỗi đa phương thức chưa căn chỉnh.
 
-### 3.7 Tổng hợp nguồn dữ liệu
+### 3.7 Ma trận giám sát của các nguồn dữ liệu
 
-| Nguồn | Quy mô | Modality | Kiểu nhãn | Nhãn phủ | Vai trò |
-|---|---|---|---|---|---|
-| XD-Violence [P1] | 4.754 video, 217 giờ | Hình + âm thanh | Yếu, cấp video | Violence | Nòng cốt |
-| Disturbed YouTube for Kids [P4] | `[?]` | Metadata, ảnh thu nhỏ | Cấp video | Disturbing | Tham chiếu taxonomy và đặc trưng |
-| Elsagate cartoons [P5] | `[?]` | Hình ảnh | Cấp video | Disturbing | Bổ sung cho hoạt hình |
+| Nguồn | Quy mô | Miền | Violence | Disturbing/Horror | NSFW/Sexual | Toxic | Trạng thái |
+|---|---|---|---|---|---|---|---|
+| XD-Violence [P1] | 4.754 video, 217 giờ | Người thật, hoạt hình, game, giám sát | `+` | `–` | `–` | `–` | `active` |
+| Elsagate [P5] | 1.396 + 1.898 video, 285 giờ | Hoạt hình | `–` | `+` | `–` | `–` | `pending`, đang xin quyền |
+| Disturbed YouTube for Kids [P4], nhánh Disturbing | 5K video gán tay theo 4 lớp | YouTube thiếu nhi | `–` | `+` | `–` | `–` | `pending`, cần xác minh ground truth |
+| Pornography-2k [P6] | 2.000 video, 140 giờ | Người thật | `–` | `–` | `+` | `–` | `active` |
+| Mô hình văn bản độc hại ngoài | `[?]` | Văn bản | `–` | `–` | `–` | `ext` | `external` |
+
+Ký hiệu: `+` có cả mẫu dương và mẫu âm đã xác nhận; `–` không giám sát nhãn đó nên bị mask; `ext` do mô hình ngoài đảm nhận, không huấn luyện.
+
+Nhánh Restricted của [P4] không được dùng cho NSFW/Sexual: định nghĩa của tác giả là nội dung tương đương R và NC-17 của MPAA, bao gồm cả bạo lực và ngôn từ thô tục, không chỉ nội dung tình dục. Dùng nhánh này sẽ làm nhiễu ngữ nghĩa của nhãn.
+
+Hiện Violence và NSFW/Sexual đã có dữ liệu; Disturbing/Horror chờ Elsagate và ground truth của [P4]; Toxic Speech chạy bằng mô hình ngoài.
+
+### 3.8 Chiến lược giám sát đa tập dữ liệu
+
+> Ý tưởng gốc của tác giả (2026-11-24): "mỗi tập sẽ có thế mạnh riêng, ta sẽ dùng đúng thế mạnh của tập đó cho từng nhãn, ta sẽ dùng masked binary cross-entropy loss để cập nhật gradient, đảm bảo sự cân bằng giữa các tập dữ liệu."
+
+#### 3.8.1 Nguyên tắc
+
+Mỗi tập dữ liệu được dùng đúng theo miền giám sát của nó: nhãn nào tập đó gán đầy đủ thì mới dùng để huấn luyện nhãn đó. Không suy diễn nhãn ngoài những gì tập đã gán.
+
+"Thế mạnh" không phải là "tập này hay chứa nội dung X", mà là "tập này gán nhãn X cho toàn bộ mẫu, kể cả mẫu âm". Một tập thu thập theo từ khoá thường chỉ có mẫu dương và không đủ điều kiện làm nguồn giám sát nhị phân.
+
+#### 3.8.2 Ba trạng thái của một ô nhãn
+
+Mỗi cặp (mẫu, nhãn) có đúng một trong ba trạng thái giá trị:
+
+| Trạng thái | Ý nghĩa | Gradient |
+|---|---|---|
+| `1` | Dương, đã xác nhận | Có |
+| `0` | Âm, đã xác nhận | Có |
+| `null` | Không biết | Không, bị mask |
+
+Quy tắc cứng: `null` không bao giờ được hạ xuống `0`. Nếu điền `0` cho nhãn không gán, mô hình sẽ học rằng mọi video Elsagate đều không có bạo lực, và toàn bộ chiến lược mất hiệu lực.
+
+Tập được phân thành ba nhóm:
+
+| Nhóm | Dấu hiệu | Cách dùng |
+|---|---|---|
+| A | Có cả lớp dương và lớp âm cho nhãn | Masked BCE bình thường |
+| B | Chỉ có mẫu dương | Chỉ tính loss trên mẫu dương; không dùng làm âm |
+| C | Không gán nhãn | Mask hoàn toàn |
+
+#### 3.8.3 Xác minh nhãn âm
+
+Khi chưa rõ một tập có lớp âm hay không, lấy ngẫu nhiên `n` mẫu thuộc lớp "âm" dự kiến, gán tay, rồi ước lượng tỉ lệ dương bị bỏ sót bằng khoảng tin cậy Wilson. Chỉ chấp nhận tập đó ở nhóm A khi cận trên của khoảng tin cậy dưới ngưỡng cho phép (mặc định 5%). Đây là cách biến "chưa rõ" thành quyết định có bằng chứng thay vì giả định.
+
+#### 3.8.4 Masked Binary Cross-Entropy hai cấp
+
+Công thức chuẩn hoá theo nhãn, không theo mẫu:
+
+```text
+L = Σ_l w_l * L_l
+L_l = Σ_i m_il * BCE(p_il, y_il) / max(1, Σ_i m_il)
+```
+
+Trong đó `m_il` là mặt nạ (1 nếu nhãn có thông tin), `p_il` là xác suất dự đoán, `y_il` là nhãn thật.
+
+- Chỉ lấy trung bình trên các nhãn có ít nhất một entry hợp lệ trong batch; nhãn không có entry nào không được chiếm trọng số.
+- Trọng số nhãn có chặn trên để tập nhỏ không chi phối: `w_l ∝ min(1, sqrt(N_ref / N_l))`.
+- Hệ số `N_ref` và cách chọn `w_l` là quyết định thực nghiệm, cần ghi lại trong nhật ký huấn luyện.
+
+#### 3.8.5 Bốn trục cân bằng
+
+Cân bằng không có nghĩa là chia đều batch cho các tập. Đơn vị đo là cửa sổ, không phải video: một video dài hai giờ đóng góp hàng nghìn cửa sổ, một video mười giây chỉ đóng góp vài cửa sổ.
+
+| Trục | Câu hỏi | Cách đo |
+|---|---|---|
+| Số cửa sổ mỗi tập | Tập nào chiếm phần lớn batch? | Đếm cửa sổ, không đếm video |
+| Số nhãn hợp lệ mỗi mẫu | Mẫu nhiều nhãn có lấn át mẫu một nhãn? | Chuẩn hoá loss theo nhãn |
+| Tỉ lệ dương/âm trong nhãn | Nhãn nào mất cân bằng nặng? | pos_rate từng nhãn, dùng pos_weight hoặc sampler |
+| Số miền giám sát mỗi nhãn | Nhãn nào chỉ học từ một miền? | Đếm domain có ít nhất một mẫu dương |
+
+Cân bằng miền phải làm trong từng nhãn, không phải trên tổng thể. Violence có cả người thật và hoạt hình, nhưng Disturbing chỉ có hoạt hình và NSFW chỉ có người thật. Cân bằng toàn cục không phá được confound của từng nhãn; phải đo riêng và đánh giá chéo miền.
+
+#### 3.8.6 Rủi ro cần kiểm soát
+
+- **Dataset shortcut.** Mô hình nhận ra tập qua artifact nén, watermark, intro hoặc độ phân giải thay vì nội dung. Kiểm tra bằng cách huấn luyện một bộ phân loại phụ dự đoán tên tập từ đặc trưng; nếu chính xác cao, đặc trưng đang mang thông tin miền.
+- **Domain confound.** Nếu Disturbing chỉ có hoạt hình, mô hình học "hoạt hình là disturbing". Đánh giá chéo miền là bắt buộc, không chỉ đánh giá trong miền.
+- **Rò rỉ giữa các split.** Trùng `video_id` hoặc gần trùng nội dung giữa train và test làm chỉ số đẹp giả tạo.
+- **Lệch calibration.** Huấn luyện cân bằng nhưng validation không cân bằng sẽ làm ngưỡng `τ_i` chọn sai. Ngưỡng phải chốt trên phân bố tự nhiên của tập validation.
 
 ## 4. Thước đo đánh giá
 
@@ -224,11 +313,11 @@ Cả hai chỉ số đều cho kết quả lạc quan giả tạo trong bối c�
 
 ### 4.2 Macro PR-AUC
 
-Macro PR-AUC đo lường chất lượng phân loại qua mọi ngưỡng cắt bằng cách tập trung trực tiếp vào độ chính xác (precision) và độ phủ (recall) của các nhãn rủi ro. Phép lấy trung bình Macro giúp mỗi nhãn có trọng số ngang nhau, để nhãn hiếm như Disturbing không bị nhãn phổ biến lấn át.
+Macro PR-AUC đo lường chất lượng phân loại qua mọi ngưỡng cắt bằng cách tập trung trực tiếp vào độ chính xác (precision) và độ phủ (recall) của các nhãn rủi ro. Phép lấy trung bình Macro giúp mỗi nhãn có trọng số ngang nhau, để nhãn hiếm như Disturbing không bị nhãn phổ biến lấn át. Chỉ các nhãn `active` được đưa vào trung bình; nhãn `pending` không có dự đoán, nhãn `external` báo cáo riêng bằng chỉ số của mô hình ngoài.
 
 ### 4.3 Macro F2-score
 
-Macro F2-score dùng để chốt ngưỡng vận hành. Hệ số β = 2 đặt trọng số cho Recall cao hơn Precision, nhằm ép giảm tối đa False Negative nhưng vẫn giữ ràng buộc tránh báo động giả tràn lan.
+Macro F2-score dùng để chốt ngưỡng vận hành. Hệ số β = 2 đặt trọng số cho Recall cao hơn Precision, nhằm ép giảm tối đa False Negative nhưng vẫn giữ ràng buộc tránh báo động giả tràn lan. Như với PR-AUC, chỉ nhãn `active` tham gia phép trung bình; nhãn `external` không trộn vào macro.
 
 ```text
 F_beta = (1 + beta^2) * P * R / (beta^2 * P + R),   beta = 2
@@ -237,7 +326,7 @@ F_beta = (1 + beta^2) * P * R / (beta^2 * P + R),   beta = 2
 ### 4.4 Quy trình chọn ngưỡng (đề xuất)
 
 1. Huấn luyện trên tập train; chọn mô hình theo Macro PR-AUC trên tập validation.
-2. Với mỗi nhãn, quét ngưỡng `τ_i` trên validation và chọn giá trị tối đa hoá F2, đồng thời giữ tỉ lệ chặn nhầm trong giới hạn đã định.
+2. Với mỗi nhãn `active`, quét ngưỡng `τ_i` trên validation và chọn giá trị tối đa hoá F2, đồng thời giữ tỉ lệ chặn nhầm trong giới hạn đã định.
 3. Báo cáo trên tập test: Macro PR-AUC, Macro F2 tại ngưỡng đã chốt, kèm precision và recall từng nhãn.
 4. Kiểm tra độ ổn định của ngưỡng theo từng thể loại (người thật, hoạt hình, trò chơi điện tử), vì phân bố rủi ro giữa các thể loại khác nhau.
 
@@ -247,8 +336,8 @@ Bước 2 cần một ràng buộc False Positive cụ thể; giá trị này ch
 
 | Chỉ số | Dùng cho | Ghi chú |
 |---|---|---|
-| Macro PR-AUC | So sánh mô hình, báo cáo khoa học | Không phụ thuộc ngưỡng |
-| Macro F2 (β = 2) | Chốt ngưỡng, đánh giá vận hành | Ưu tiên Recall |
+| Macro PR-AUC | So sánh mô hình, báo cáo khoa học | Không phụ thuộc ngưỡng; chỉ trên nhãn active |
+| Macro F2 (β = 2) | Chốt ngưỡng, đánh giá vận hành | Ưu tiên Recall; chỉ trên nhãn active |
 | Precision, Recall từng nhãn | Chẩn đoán lỗi | Bắt buộc báo cáo kèm |
 | Accuracy, ROC-AUC | Không sử dụng | Lạc quan giả tạo khi mẫu âm chiếm đa số |
 
@@ -261,7 +350,7 @@ Hệ thống tách biệt thành hai thành phần: Web Extension (Client) xử 
 | Thành phần | Trách nhiệm |
 |---|---|
 | Web Extension | Giao diện chặn và cảnh báo; tạm dừng và phát video; gửi phân đoạn buffer; giữ hàng đợi thực thi theo mốc thời gian |
-| Backend API | Nhận dạng giọng nói; suy luận audio-visual; phân loại văn bản độc hại; trả kết quả theo cửa sổ |
+| Backend API | Nhận dạng giọng nói; suy luận audio-visual; phân loại văn bản độc hại; trả kết quả theo cửa sổ kèm trạng thái từng nhãn |
 
 ### 5.2 Ba tầng lọc phân cấp
 
@@ -339,9 +428,10 @@ Hành động: hệ thống lấy dấu thời gian cấp từ từ luồng Tran
 
 | Trạng thái cửa sổ | Hành động | Phạm vi tác động |
 |---|---|---|
-| Không nhãn nào vượt ngưỡng | Cho phát | Không |
-| Có ít nhất một nhãn nặng vượt ngưỡng | Hard Block | Toàn bộ video |
+| Không nhãn active nào vượt ngưỡng | Cho phát trong phạm vi đã phủ | Không |
+| Violence, Disturbing/Horror hoặc NSFW/Sexual vượt ngưỡng | Hard Block | Toàn bộ video |
 | Chỉ nhãn Ngôn từ độc hại vượt ngưỡng | Soft Intervention | Đúng khoảng thời gian chứa từ vi phạm |
+| Nhãn còn `pending` | Không kết luận an toàn toàn phần | Ghi nhận khoảng trống phủ sóng |
 
 Thứ tự ưu tiên: khi một cửa sổ vừa vượt ngưỡng nhãn nặng vừa chứa ngôn từ độc hại, Hard Block thắng. Soft Intervention chỉ có nghĩa khi ngôn từ độc hại là lý do duy nhất khiến cửa sổ bị đánh dấu.
 
@@ -429,25 +519,59 @@ Mỗi quyết định dưới đây giữ nguyên kết luận trong ý tưởng
 - **Đánh đổi:** mỗi video có thêm độ trễ cố định 1–2 giây; phụ thuộc khả năng can thiệp trình phát của trình duyệt.
 - **Xem xét lại khi:** đo được rằng không thể tạm dừng đủ sớm trước khi khung hình đầu hiển thị.
 
+### DD-11 — Cân bằng theo nhãn, không theo tập
+
+- **Bối cảnh:** các tập khác nhau về số cửa sổ, số nhãn được gán và tỉ lệ dương/âm.
+- **Quyết định:** đo và cân bằng theo nhãn trên đơn vị cửa sổ; không chia đều batch theo tập.
+- **Lý do:** nhãn mới là thứ cần giám sát. Chia đều batch theo tập có thể bỏ đói một nhãn trong khi làm đầy một nhãn khác đã dư dữ liệu.
+- **Đánh đổi:** sampler và logging phức tạp hơn; phải theo dõi loss và gradient theo từng nhãn thay vì chỉ loss tổng.
+- **Xem xét lại khi:** một nhãn vẫn hội tụ kém dù đã cân bằng, hoặc chi phí theo dõi vượt lợi ích.
+
+### DD-12 — Unknown không phải âm
+
+- **Bối cảnh:** các tập chỉ gán một phần nhãn; có tập thu thập theo từ khoá nên chỉ có mẫu dương.
+- **Quyết định:** dùng ba trạng thái nhãn và mask nhãn không gán; tập chỉ có mẫu dương không được dùng làm nguồn âm.
+- **Lý do:** tránh dạy mô hình nhãn âm giả; masked BCE chỉ cập nhật trên thông tin thật.
+- **Đánh đổi:** mất một phần tín hiệu âm; nhãn thiếu mẫu âm sẽ khó hiệu chỉnh ngưỡng hơn.
+- **Xem xét lại khi:** xác minh được lớp âm của tập bằng quy trình lấy mẫu ở mục 3.8.3.
+
+### DD-13 — Gộp Disturbing và NSFW thành một nhãn
+
+- **Trạng thái:** đã đảo ngược ở phiên bản 0.3.0; xem DD-14.
+- **Bối cảnh:** Pornography-2k chưa có quyền truy cập; chỉ XD-Violence đang mở; hai nhãn cũ đều thuộc Hard Block.
+- **Quyết định:** gộp thành Disturbing/Sensitive và giữ dạng gộp lâu dài; nhãn `pending` không xuất xác suất.
+- **Lý do:** giảm phụ thuộc vào một tập chưa có quyền; không làm thay đổi chính sách phản ứng vì cả hai nhóm cũ đều chặn cứng.
+- **Đánh đổi:** mất khả năng phân biệt loại rủi ro trong báo cáo; nếu chỉ huấn luyện bằng dữ liệu Elsagate thì nhãn gộp không phủ nội dung khiêu dâm.
+- **Xem xét lại khi:** có đủ dữ liệu cho cả hai nguồn và cần phân loại chi tiết. Đánh giá phải báo cáo tách nguồn Elsagate và NSFW để phát hiện việc chỉ học được một nửa.
+
+### DD-14 — Quay lại bốn nhãn
+
+- **Bối cảnh:** Pornography-2k đã có quyền truy cập; báo cáo cho phụ huynh cần phân biệt loại rủi ro; nhãn gộp ở DD-13 làm mất thông tin đó.
+- **Quyết định:** tách lại Disturbing/Horror và NSFW/Sexual; không dùng nhánh Restricted của [P4] cho NSFW; giữ nguyên chính sách Hard Block cho cả ba nhãn thị giác.
+- **Lý do:** hai nguồn dữ liệu đều nhị phân và đúng ngữ nghĩa; nhãn Restricted của [P4] bao gồm cả bạo lực và ngôn từ thô tục nên không thể đại diện cho nội dung tình dục.
+- **Đánh đổi:** tăng confound miền vì Disturbing chỉ có hoạt hình còn NSFW chỉ có người thật; NSFW chỉ có một nguồn dữ liệu; chỉ số trong miền có thể cao hơn năng lực thật.
+- **Xem xét lại khi:** PR-AUC ngoài miền thấp, hoặc cần thêm một head phụ "unsafe visual" dùng chung để chia sẻ biểu diễn giữa hai miền.
+
 ## 8. Truy vết tài liệu
 
-Năm bài báo dưới đây có trong `papers/`. Thông tin thư mục lấy từ trang đầu của từng PDF; riêng [P5] xác nhận mã arXiv trong file.
+Sáu bài báo dưới đây có trong `papers/`. Thông tin thư mục lấy từ trang đầu của từng PDF; riêng [P5] xác nhận mã arXiv trong file.
 
 | ID | Tài liệu | Nội dung sử dụng | Mục liên quan |
 |---|---|---|---|
 | [P1] | Wu et al., *Not Only Look, But Also Listen: Learning Multimodal Violence Detection under Weak Supervision*, ECCV 2020 — `papers/Not Only Look, But Also Listen - Learning Multimodal Violence Detection under Weak Supervision.pdf` | Tập XD-Violence (4.754 video, 217 giờ, có âm thanh); thiết lập học giám sát yếu ở cấp video; giao thức đánh giá | 3.2, 3.4, 4 |
 | [P2] | Tsai et al., *Multimodal Transformer for Unaligned Multimodal Language Sequences*, ACL 2019 — `papers/Multimodal Transformer for Unaligned Multimodal Language Sequences (MulT).pdf` | Hợp nhất chuỗi đa phương thức chưa căn chỉnh; cơ chế chú ý chéo | 3.6, DD-04 |
 | [P3] | Tong et al., *VideoMAE: Masked Autoencoders are Data-Efficient Learners for Self-Supervised Video Pre-Training*, NeurIPS 2022 — `papers/VideoMAE - Masked Autoencoders are Data-Efficient Learners for Self-Supervised Video Pre-Training.pdf` | Ứng viên backbone video huấn luyện tiết kiệm dữ liệu; tiền huấn luyện tự giám sát | 3.4, 5.3 |
-| [P4] | Papadamou et al., *Disturbed YouTube for Kids: Characterizing and Detecting Inappropriate Videos Targeting Young Children*, ICWSM 2020 — `papers/Disturbed YouTube for Kids Characterizing and Detecting Inappropriate Videos Targeting Young Children.pdf` | Đặc trưng và taxonomy video không phù hợp nhắm trẻ nhỏ; tiền lệ phát hiện dựa trên metadata | 1.2, 3.3 |
-| [P5] | Ishikawa, Bollis, Ávila, *Combating the Elsagate Phenomenon: Deep Learning Architectures for Disturbing Cartoons*, arXiv:1904.08910, 2019 — `papers/A Deep Learning Approach to Detect Inappropriate Content in Kids' Videos.pdf` | Tập dữ liệu hoạt hình Elsagate; phân loại trực tiếp trên khung hình; bằng chứng về nhầm lẫn do tương đồng bảng màu và chuyển động | 1.3, 3.3 |
+| [P4] | Papadamou et al., *Disturbed YouTube for Kids: Characterizing and Detecting Inappropriate Videos Targeting Young Children*, ICWSM 2020 — `papers/Disturbed YouTube for Kids Characterizing and Detecting Inappropriate Videos Targeting Young Children.pdf` | 5K video gán tay theo 4 lớp Suitable, Disturbing, Restricted, Irrelevant; chỉ dùng nhánh Disturbing cho nhãn Disturbing/Horror | 1.2, 3.3 |
+| [P5] | Ishikawa, Bollis, Ávila, *Combating the Elsagate Phenomenon: Deep Learning Architectures for Disturbing Cartoons*, arXiv:1904.08910, 2019 — `papers/A Deep Learning Approach to Detect Inappropriate Content in Kids' Videos.pdf` | Tập Elsagate 285 giờ gồm 1.396 video Elsagate và 1.898 video không nhạy cảm; phân loại trực tiếp trên khung hình; bằng chứng về nhầm lẫn do tương đồng bảng màu và chuyển động | 1.3, 3.3 |
+| [P6] | Moreira, Ávila et al., *Pornography classification: The hidden clues in video space–time*, venue và năm `[?]` — `papers/pornography-classification-the-hidden-clues-in-video-space--time.pdf` | Đặc trưng không gian–thời gian cho phân loại khiêu dâm; tập Pornography-2k gồm 2.000 video, 140 giờ, trong đó 99,5 giờ khiêu dâm và 40,5 giờ không khiêu dâm; nguồn cho nhãn NSFW/Sexual | 3.7, DD-14, A-01 |
 
-Ghi chú: ý tưởng gốc không chỉ định [P3] làm backbone; đây là tham chiếu kỹ thuật có sẵn trong workspace, cần chốt ở giai đoạn thực nghiệm.
+Ghi chú: ý tưởng gốc không chỉ định [P3] làm backbone; đây là tham chiếu kỹ thuật có sẵn trong workspace, cần chốt ở giai đoạn thực nghiệm. [P4] chỉ dùng nhánh Disturbing; nhánh Restricted không dùng cho huấn luyện vì ngữ nghĩa R/NC-17 bao gồm cả bạo lực và ngôn từ thô tục.
 
 ## 9. Giả định và câu hỏi mở
 
 | ID | Nội dung | Ảnh hưởng | Hướng xử lý |
 |---|---|---|---|
-| A-01 | Tập dữ liệu Elsagate nào thực sự công khai, có giấy phép và đủ lớn? | Không có dữ liệu thì không huấn luyện được nhãn Disturbing | Khảo sát [P4], [P5]; xin quyền sử dụng; hoặc thu thập có kiểm soát |
+| A-01 | Elsagate [P5] và ground truth của [P4] đã sẵn sàng chưa? | Disturbing/Horror vẫn `pending` nếu chưa có quyền | Theo dõi email xin quyền; xác minh ground truth [P4] đã công bố; ghi lại điều kiện cấp phép |
 | A-02 | Ngưỡng `τ_i` và ràng buộc False Positive cụ thể là bao nhiêu? | Quyết định tỉ lệ chặn nhầm và độ nhạy | Hiệu chỉnh trên validation, báo cáo theo từng thể loại |
 | A-03 | Tạm dừng 1–2 giây có thắng được race với autoplay của trình phát? | Safe Start có thể không kịp che khung hình đầu | Đo trên Chrome và YouTube; phương án dự phòng là phủ lớp che ngay từ khung đầu |
 | A-04 | Trích phân đoạn qua MSE/DASH có vướng DRM (EME/Widevine)? | Không lấy được khung hình từ nội dung được bảo vệ | Khảo sát giới hạn kỹ thuật; giới hạn phạm vi ở nội dung không DRM |
@@ -457,6 +581,10 @@ Ghi chú: ý tưởng gốc không chỉ định [P3] làm backbone; đây là t
 | A-08 | Đánh giá window-level thế nào khi huấn luyện chỉ có nhãn cấp video? | Không đo được F2 theo cửa sổ nếu thiếu ground truth thời gian | Dùng tập test có mốc thời gian; báo cáo song song chỉ số cấp video |
 | A-09 | Cơ chế cho phụ huynh ghi đè và chống trẻ tự tắt extension? | Hiệu lực thực tế của sản phẩm | Thiết kế sau khi có MVP |
 | A-10 | Có lưu frame hoặc audio gửi lên server không? | Tuân thủ quyền riêng tư và niềm tin người dùng | Mặc định không lưu; chỉ ghi log ẩn danh |
+| A-11 | Từng tập đã có nhãn âm tường minh cho nhãn nó phụ trách chưa? | Quyết định tập thuộc nhóm A hay B trong mục 3.8, tức có được dùng masked BCE đầy đủ hay không | Lấy mẫu ngẫu nhiên lớp âm dự kiến, gán tay, ước lượng bằng khoảng tin cậy Wilson |
+| A-12 | Ngưỡng cân bằng cụ thể là bao nhiêu: số cửa sổ dương tối thiểu mỗi nhãn, tỉ lệ gradient tối đa mỗi tập? | Ảnh hưởng trực tiếp tới việc một nhãn có được học đủ hay không | Chốt sau khi có manifest thật và chạy audit |
+| A-13 | Kiểm soát dataset shortcut bằng cách nào và ở ngưỡng nào? | Mô hình có thể học đặc trưng của tập thay vì nội dung | Huấn luyện bộ phân loại phụ dự đoán tên tập; đánh giá chéo miền |
+| A-14 | Disturbing chỉ có hoạt hình, NSFW chỉ có người thật; mô hình có thể học phong cách thay vì nội dung? | PR-AUC trong miền cao nhưng năng lực ngoài miền thấp | Đánh giá chéo miền, thêm domain tag, hoặc head phụ `unsafe visual` dùng chung |
 
 ## 10. Roadmap
 
@@ -464,11 +592,11 @@ Ghi chú: ý tưởng gốc không chỉ định [P3] làm backbone; đây là t
 
 | Giai đoạn | Mục tiêu | Đầu ra | Phụ thuộc |
 |---|---|---|---|
-| 0 | Chốt phạm vi, khảo sát dữ liệu, dựng baseline | Báo cáo dữ liệu; baseline MIL trên XD-Violence | A-01 |
-| 1 | Hoàn thiện luồng Audio-Visual cho ba nhãn nặng | Mô hình và bảng Macro PR-AUC, Macro F2 trên XD-Violence | Giai đoạn 0 |
+| 0 | Chốt phạm vi, xin quyền dữ liệu, dựng baseline | Danh sách tập khả dụng; baseline MIL trên XD-Violence | A-01 |
+| 1 | Huấn luyện song song Violence và NSFW/Sexual | Mô hình và Macro PR-AUC, Macro F2 cho hai nhãn trên XD-Violence và Pornography-2k | Giai đoạn 0 |
 | 2 | Hoàn thiện luồng Transcript | ASR có mốc từ, bộ phân loại văn bản độc hại, cơ chế đồng bộ mốc | Giai đoạn 1 |
 | 3 | Backend API và Extension MVP | Ba tầng lọc, Safe Start, hàng đợi, Hard Block | Giai đoạn 1, 2 |
-| 4 | Thích ứng miền Elsagate và hiệu chỉnh ngưỡng | Cải thiện nhãn Disturbing trên hoạt hình | Giai đoạn 3, A-01 |
+| 4 | Kích hoạt Disturbing/Horror bằng Elsagate và [P4] | Nhãn chuyển sang `active`; báo cáo tách nguồn và đánh giá chéo miền | Giai đoạn 3, A-01 |
 | 5 | Mở rộng tiếng Việt | ASR tiếng Việt và mô hình văn bản tiếng Việt | Giai đoạn 2, 4 |
 
 ## 11. Glossary
@@ -476,21 +604,29 @@ Ghi chú: ý tưởng gốc không chỉ định [P3] làm backbone; đây là t
 | Thuật ngữ | Định nghĩa |
 |---|---|
 | Adaptive Bitrate Streaming (DASH/HLS) | Cách truyền video chia thành nhiều phân đoạn nhỏ; trình phát chọn bitrate và tải đệm trước theo băng thông |
+| Annotation mask | Mặt nạ đánh dấu nhãn có thông tin; nhãn bị mask không đóng góp gradient |
 | Bag / Instance | Trong MIL, bag là một video, instance là một cửa sổ thời gian bên trong video |
 | Cross-Modal Attention | Cơ chế chú ý cho phép một modality truy vấn thông tin từ modality khác, dùng để căn chỉnh chuỗi lệch pha |
+| Dataset shortcut | Mô hình học đặc trưng nhận dạng tập dữ liệu thay vì học nội dung |
 | Domain Gap | Khác biệt phân bố dữ liệu giữa các miền, ở đây là người thật, trò chơi điện tử và hoạt hình |
+| Domain balance | Cân bằng số mẫu giữa các miền trong từng nhãn, nhằm chặn đường tắt học phong cách đồ hoạ thay vì nội dung |
+| Effective supervision | Lượng tín hiệu giám sát thực sự đi vào gradient của một nhãn, tính trên số cửa sổ hợp lệ |
 | Elsagate | Hiện tượng video dùng nhân vật hoạt hình quen thuộc nhưng lồng ghép nội dung rùng rợn hoặc phản cảm, nhắm vào trẻ nhỏ |
 | False Negative (FN) | Bỏ sót nội dung độc hại; hậu quả nghiêm trọng hơn trong bài toán này |
 | False Positive (FP) | Chặn nhầm nội dung lành mạnh |
 | F2-score | Trung bình điều hoà của precision và recall với β = 2, ưu tiên recall |
 | Hard Block | Chặn toàn bộ video khi phát hiện nhãn rủi ro nặng |
+| Label status | Trạng thái phủ sóng `active`, `pending` hoặc `external` của một nhãn |
 | Look-ahead Sliding Window | Cửa sổ trượt được gửi đi trước con trỏ phát một khoảng, để kết quả có sẵn trước khi nội dung tới màn hình |
 | Macro averaging | Lấy trung bình chỉ số trên từng nhãn với trọng số bằng nhau, không phụ thuộc tần suất nhãn |
 | Masked Binary Cross-Entropy | BCE có mặt nạ, bỏ qua các nhãn không có thông tin khi cập nhật gradient |
+| Missing-modality indicator | Cờ hoặc token đánh dấu luồng tín hiệu bị thiếu, để mô hình phân biệt với tín hiệu im lặng |
+| External label | Nhãn do mô hình ngoài đảm nhận, không có head huấn luyện và không có dataset huấn luyện tương ứng |
 | MIL (Multiple Instance Learning) | Học trên tập hợp các instance khi chỉ có nhãn ở cấp tập hợp |
 | Modality Dropout | Kỹ thuật tắt ngẫu nhiên một modality khi huấn luyện để tăng khả năng chịu khuyết thiếu |
 | Modality Asynchrony | Hiện tượng các modality không khớp mốc thời gian chính xác |
 | Multi-label classification | Bài toán gán nhiều nhãn cho cùng một mẫu, các nhãn không loại trừ nhau |
+| not_covered | Trạng thái API trả về khi một nhãn chưa có dữ liệu huấn luyện, thay cho xác suất |
 | NSFW | Nội dung không phù hợp nơi công sở, ở đây chỉ nội dung nhạy cảm hoặc hướng tới người lớn |
 | PR-AUC | Diện tích dưới đường cong precision–recall, tập trung vào lớp dương |
 | Safe Start UX | Quy trình tạm dừng ngắn lúc mở video để chấm điểm cửa sổ đầu trước khi phát |
@@ -505,7 +641,7 @@ Ghi chú: ý tưởng gốc không chỉ định [P3] làm backbone; đây là t
 
 ## Phụ lục A. Nguyên văn ý tưởng gốc
 
-Khối dưới đây giữ nguyên văn nội dung tác giả cung cấp, không chỉnh sửa câu chữ, để đối chiếu với bản biên tập ở thân tài liệu.
+Khối dưới đây giữ nguyên văn nội dung tác giả cung cấp, không chỉnh sửa câu chữ, để đối chiếu với bản biên tập ở thân tài liệu. Bản gốc dùng bốn nhãn; thân tài liệu 0.3.0 cũng dùng bốn nhãn nhưng khác nguồn dữ liệu và trạng thái phủ sóng, xem DD-14.
 
 ```markdown
 # Đặc tả bài toán và kiến trúc hệ thống phát hiện nội dung video không an toàn cho trẻ em
