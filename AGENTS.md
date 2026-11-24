@@ -6,7 +6,7 @@ Hướng dẫn cho agent khi làm việc trong workspace `/usr/src/app`.
 
 - Đây là workspace nghiên cứu về phát hiện nội dung không phù hợp cho trẻ em, phát hiện bạo lực đa phương thức, VideoMAE và MulT.
 - Bài báo khoa học nằm trong `papers/`.
-- Workspace là git repo. Không tự ý `git init`, `git commit` hay `git push` khi chưa được yêu cầu.
+- Workspace là git repo. Được chạy `git add` và `git commit` sau khi viết xong thay đổi; không chạy `git init`, `git push` hay `git commit --amend`.
 - Commit message theo `caveman-commit` (Conventional Commits).
 - Skills được cài **project-local** tại `.agents/skills/`; chỉ có hiệu lực khi session chạy trong `/usr/src/app` hoặc thư mục con.
 
@@ -26,7 +26,7 @@ Hướng dẫn cho agent khi làm việc trong workspace `/usr/src/app`.
 | `python-anti-patterns` | Review code Python trước khi merge | Checklist BAD/GOOD; ưu tiên lỗi đúng đắn, bảo mật, hiệu năng |
 | `code-review-excellence` | Review PR nói chung, chuẩn hoá feedback | Phân loại blocker/major/minor/nit; góp ý cụ thể, không bắt bẻ style vặt |
 | `clean-code` | Viết code mới, refactor, xử lý code smell | Có thang điểm 0–10; đọc `references/` khi cần chi tiết |
-| `caveman-commit` | Sinh commit message | Conventional Commits; **chỉ sinh message**, không stage/commit/amend |
+| `caveman-commit` | Sinh commit message | Conventional Commits; skill chỉ sinh message, agent tự chạy `git commit` (không push) |
 | `humanizer-vi` | Soát/sửa văn phong AI cho tiểu luận, báo cáo, tóm tắt paper, README | Hỏi mode trước khi sửa (soát / sửa nhẹ / viết lại); giữ fact, citation, thuật ngữ; không auto-apply. Dùng cùng upstream `humanizer` (blader) |
 
 ## Quy tắc định tuyến
@@ -35,7 +35,7 @@ Hướng dẫn cho agent khi làm việc trong workspace `/usr/src/app`.
 2. Yêu cầu viết README → `create-readme`.
 3. Review code Python → `python-anti-patterns` + `code-review-excellence`.
 4. Viết/refactor code → `clean-code`.
-5. Sinh commit message → `caveman-commit`; không tự chạy lệnh git.
+5. Sinh commit message → `caveman-commit`; chạy `git commit` sau khi xong việc, không chạy `git push`.
 6. Khi hai skill chồng lấn: `clean-code` cho *viết/refactor*, `code-review-excellence` cho *review*.
 7. Soát/sửa văn phong tài liệu học tập → `humanizer` + `humanizer-vi`; hỏi mode (soát / sửa nhẹ / viết lại) trước khi sửa.
 
@@ -52,7 +52,7 @@ Hướng dẫn cho agent khi làm việc trong workspace `/usr/src/app`.
 ## Guardrails
 
 - Không bịa API, số liệu hay kết quả; đánh dấu `[?]` khi chưa kiểm chứng.
-- Không chạy `git commit`, `git push`, `git amend`; chỉ đề xuất lệnh cho người dùng.
+- Được chạy `git add` và `git commit` sau khi viết xong thay đổi. Không chạy `git push`, `git commit --amend`, `git rebase` — push do người dùng tự làm.
 - Không đọc, ghi hoặc gửi secrets, token, nội dung `.env` ra ngoài.
 - Trước khi dùng skill mới hoặc sau khi cập nhật: đọc lại `SKILL.md` và kiểm tra thay đổi.
 - Không tự cài global; mọi skill giữ trong `.agents/skills/` của project.
