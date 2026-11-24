@@ -2,7 +2,7 @@
 doc_id: IDEA-001
 title: "Phát hiện nội dung video không an toàn cho trẻ em trên trình duyệt"
 subtitle: "Đặc tả bài toán và kiến trúc hệ thống"
-version: "0.3.0"
+version: "0.4.0"
 status: draft
 date: "2026-11-24"
 language: vi
@@ -12,7 +12,7 @@ scope: "Ý tưởng nghiên cứu; đặc tả bài toán, dữ liệu, đánh g
 
 # IDEA-001 — Phát hiện nội dung video không an toàn cho trẻ em trên trình duyệt
 
-> Đặc tả bài toán và kiến trúc hệ thống. Bản nháp 0.3.0.
+> Đặc tả bài toán và kiến trúc hệ thống. Bản nháp 0.4.0.
 > Thân tài liệu là bản biên tập lại ý tưởng gốc; nguyên văn được giữ nguyên tại [Phụ lục A](#phụ-lục-a-nguyên-văn-ý-tưởng-gốc).
 
 ## Thông tin tài liệu
@@ -33,6 +33,7 @@ scope: "Ý tưởng nghiên cứu; đặc tả bài toán, dữ liệu, đánh g
 | 0.1.0 | 2026-11-24 | Bản đầu tiên: biên tập ý tưởng gốc; bổ sung truy vết tài liệu, nhật ký quyết định, câu hỏi mở, roadmap và glossary |
 | 0.2.0 | 2026-11-24 | Thu gọn taxonomy từ 4 xuống 3 nhãn; thêm trạng thái nhãn active/pending; thêm chiến lược giám sát đa tập (mục 3.8); thêm DD-11 đến DD-13 và A-11 đến A-13 |
 | 0.3.0 | 2026-11-24 | Quay lại 4 nhãn; thêm trạng thái `external`; chốt nguồn dữ liệu từng nhãn; bổ sung cờ thiếu modality và DD-14 |
+| 0.4.0 | 2026-11-24 | Chốt pipeline Transcript: faster-whisper, classifier tiếng Anh, fine-tune ViSoBERT cho tiếng Việt; đổi tên nhãn thành Toxic Speech; thêm DD-15, DD-16 và A-15, A-16 |
 
 ### Mục lục
 
@@ -55,7 +56,7 @@ scope: "Ý tưởng nghiên cứu; đặc tả bài toán, dữ liệu, đánh g
 - **Bài toán.** Phát hiện và ngăn chặn video không an toàn cho trẻ em ngay trên trình duyệt web (YouTube và các nền tảng phát video trực tuyến khác), theo thời gian thực, trên nguồn video chưa cắt gọt.
 - **Hai nhóm nội dung.** Nội dung trá hình nhắm trẻ em (Disturbing, tiêu biểu là Elsagate) và nội dung hạn chế độ tuổi nói chung (Restricted) mà trẻ có thể vô tình bấm vào.
 - **Đầu ra.** Bốn xác suất độc lập qua Sigmoid — Bạo lực, Kinh dị/Ám ảnh, Nội dung nhạy cảm, Ngôn từ độc hại — tính theo từng cửa sổ thời gian. Một cửa sổ chỉ được coi là an toàn trong phạm vi các nhãn đang kích hoạt.
-- **Kiến trúc AI.** Hai luồng song song: luồng Audio-Visual tự huấn luyện cho ba nhãn nặng; luồng Transcript dùng mô hình tiền huấn luyện cho nhãn chửi thề.
+- **Kiến trúc AI.** Hai luồng song song: luồng Audio-Visual tự huấn luyện cho ba nhãn nặng; luồng Transcript dùng faster-whisper và classifier văn bản độc hại cho nhãn Toxic Speech.
 - **Dữ liệu.** XD-Violence (4.754 video, 217 giờ) và Pornography-2k (2.000 video, 140 giờ) đã có; Elsagate (1.396 + 1.898 video, 285 giờ) đang xin quyền; Disturbed YouTube for Kids đóng góp nhánh Disturbing. Huấn luyện bằng học giám sát yếu MIL với Top-K pooling, xử lý khuyết thiếu bằng Modality Dropout, Zero-padding và Masked BCE, hợp nhất bằng Cross-Modal Attention.
 - **Chiến lược dữ liệu.** Mỗi tập chỉ giám sát nhãn mà nó thực sự gán; nhãn không gán là `unknown` và bị mask, không phải âm. Cân bằng lớp và cân bằng miền đo trong từng nhãn, trên đơn vị cửa sổ, không chia đều theo tập.
 - **Trạng thái phủ sóng.** Mỗi nhãn là `active`, `pending` hoặc `external`; nhãn `pending` không xuất xác suất, nhãn `external` do mô hình ngoài đảm nhận và báo cáo chỉ số riêng.
@@ -122,7 +123,7 @@ Bài toán được phát biểu là phân loại đa nhãn (multi-label classif
 | Violence | Bạo lực: đánh nhau, hành hung, vũ khí, máu me | Audio-Visual | `active` | Hard Block |
 | Disturbing/Horror | Kinh dị hoặc gây ám ảnh, kể cả nội dung trá hình nhắm trẻ em | Audio-Visual | `pending` | Hard Block |
 | NSFW/Sexual | Nội dung nhạy cảm, hướng tới người lớn | Audio-Visual | `active` | Hard Block |
-| Toxic Speech/Profanity | Ngôn từ độc hại hoặc chửi thề | Transcript | `external` | Soft Intervention khi là nhãn duy nhất |
+| Toxic Speech | Ngôn từ độc hại, bao gồm chửi thề, miệt thị và đe doạ | Transcript | `external` | Soft Intervention khi là nhãn duy nhất |
 
 Ba trạng thái phủ sóng:
 
@@ -134,12 +135,12 @@ Một phân đoạn chỉ được xem là an toàn khi xác suất của mọi 
 
 ### 2.4 Tách lõi AI thành hai luồng song song
 
-Nếu gộp cả bốn nhãn vào một mô hình video, nhãn chửi thề sẽ buộc dự án phải thu thập và gán nhãn một khối lượng lớn video có lời thoại thô tục — loại dữ liệu vừa khó chia sẻ, vừa lệch khỏi trọng tâm thị giác. Vì vậy lõi AI trên Backend API được tách thành hai luồng xử lý song song:
+Nếu gộp cả bốn nhãn vào một mô hình video, nhãn ngôn từ độc hại sẽ buộc dự án phải thu thập và gán nhãn một khối lượng lớn video có lời thoại thô tục — loại dữ liệu vừa khó chia sẻ, vừa lệch khỏi trọng tâm thị giác. Vì vậy lõi AI trên Backend API được tách thành hai luồng xử lý song song:
 
 - **Luồng Audio-Visual (tự huấn luyện).** Kết hợp hình ảnh và âm thanh phi ngôn ngữ để dự đoán ba nhãn rủi ro nặng: Bạo lực, Kinh dị/Ám ảnh và Nội dung nhạy cảm.
-- **Luồng Transcript (dùng mô hình tiền huấn luyện).** Dùng mô hình nhận dạng giọng nói (Speech-to-Text) có xuất dấu thời gian cấp từ (word-level timestamps), nối trực tiếp với một mô hình phân loại văn bản độc hại đa ngôn ngữ chạy song song để bắt nhãn Ngôn từ độc hại/Chửi thề.
+- **Luồng Transcript (dùng mô hình tiền huấn luyện).** Dùng faster-whisper để nhận dạng giọng nói kèm dấu thời gian cấp từ, nối với một classifier văn bản độc hại theo ngôn ngữ để bắt nhãn Toxic Speech. Chi tiết ở mục 5.7.
 
-Cách tách này mang lại ba lợi ích: không cần dữ liệu video gán nhãn chửi thề, tái sử dụng được mô hình văn bản đa ngôn ngữ, và có sẵn mốc thời gian cấp từ để can thiệp cục bộ chính xác.
+Cách tách này mang lại ba lợi ích: không cần dữ liệu video gán nhãn ngôn từ độc hại, tái sử dụng được mô hình văn bản đa ngôn ngữ, và có sẵn mốc thời gian cấp từ để can thiệp cục bộ.
 
 ### 2.5 Sơ đồ luồng suy luận
 
@@ -155,7 +156,7 @@ Cửa sổ trượt W_t (16 khung hình + audio + khoảng transcript)
 ├── Nhánh Transcript (tiền huấn luyện)
 │   ├── audio ──► ASR có word-level timestamps
 │   ├── văn bản ──► toxic text classifier đa ngôn ngữ
-│   └── đầu ra: 1 xác suất — Toxic Speech/Profanity
+│   └── đầu ra: 1 xác suất — Toxic Speech
 │
 └── Hợp nhất quyết định
     ├── 4 xác suất độc lập qua Sigmoid
@@ -388,7 +389,7 @@ Mục tiêu của bước 1 và 2 là tạo ra một khe thời gian đủ để
 
 Trong quá trình phát, Extension liên tục gửi các phân đoạn buffer nằm trước thời điểm phát hiện tại 5 đến 10 giây về Backend API để dự đoán. Kết quả sau đó được ghi vào hàng đợi thực thi (Queue), gắn với mốc thời gian của cửa sổ, để kích hoạt hành động đúng lúc con trỏ phát chạm mốc đó.
 
-Hệ quả trực tiếp: độ trễ end-to-end của một vòng gửi — nhận — quyết định phải nhỏ hơn khoảng nhìn trước. Nếu không, hàng đợi sẽ luôn hành động muộn hơn thời điểm cần thiết.
+Hệ quả trực tiếp: độ trễ end-to-end của một vòng gửi — nhận — quyết định phải nhỏ hơn khoảng nhìn trước. Nếu không, hàng đợi sẽ luôn hành động muộn hơn thời điểm cần thiết. Ràng buộc này áp dụng cho cả nhánh Transcript: ASR và classifier văn bản phải hoàn tất trong cùng khoảng nhìn trước.
 
 ### 5.6 Dòng thời gian xử lý một video
 
@@ -401,6 +402,79 @@ Hệ quả trực tiếp: độ trễ end-to-end của một vòng gửi — nh�
 | Suốt quá trình phát | Gửi cửa sổ trước con trỏ phát 5–10 giây, ghi kết quả vào queue | Extension, Backend API |
 | Cửa sổ vượt ngưỡng nhãn nặng | Hard Block trước khi thanh thời gian chạm phân đoạn vi phạm | Extension |
 | Cửa sổ chỉ vượt ngưỡng ngôn từ độc hại | Tắt tiếng hoặc chèn beep, che vùng phụ đề đúng khoảng thời gian | Extension |
+
+### 5.7 Pipeline Transcript
+
+Nhánh Transcript không huấn luyện trên video. Nó là một pipeline gồm nhận dạng giọng nói và phân loại văn bản, chạy song song với nhánh Audio-Visual.
+
+#### 5.7.1 Nhận dạng giọng nói
+
+Dùng **faster-whisper**, bản triển khai Whisper trên CTranslate2, thay vì Whisper gốc. Lý do: suy luận nhanh hơn, bộ nhớ thấp hơn, và hỗ trợ `word_timestamps=True` để lấy mốc thời gian cấp từ.
+
+- Chạy trên các cửa sổ 5–10 giây khớp với cơ chế nhìn trước ở mục 5.5.
+- Đặt VAD (Voice Activity Detection) phía trước để cắt khoảng lặng và nhạc, tránh việc Whisper sinh chữ trên đoạn không có lời.
+- Dùng trường `no_speech_prob` để loại segment không có lời thoại.
+- Nhận diện ngôn ngữ theo từng segment, không theo cả video, để xử lý video trộn Việt–Anh.
+
+Phiên bản và kích thước model chưa chốt; xem A-16.
+
+#### 5.7.2 Định tuyến ngôn ngữ
+
+Mỗi segment sau ASR được gắn nhãn ngôn ngữ:
+
+| Ngôn ngữ | Xử lý |
+|---|---|
+| `en` | Đưa qua classifier tiếng Anh |
+| `vi` | Đưa qua classifier tiếng Việt |
+| Khác hoặc không chắc | Bỏ qua classifier, chỉ đối chiếu lexicon; không kết luận |
+
+Bước này bắt buộc: đưa transcript tiếng Việt qua classifier tiếng Anh sẽ cho xác suất vô nghĩa.
+
+#### 5.7.3 Classifier tiếng Anh
+
+Dùng `s-nlp/roberta_toxicity_classifier`:
+
+| Thuộc tính | Giá trị |
+|---|---|
+| Kiến trúc | RoBERTa-large |
+| Ngôn ngữ | Tiếng Anh |
+| Đầu ra | Nhị phân, xác suất neutral hoặc toxic |
+| Huấn luyện | Ghép Jigsaw 2018, 2019, 2020, khoảng 2 triệu mẫu |
+| Chỉ số công bố | AUC-ROC 0,98 và F1 0,76 trên test Jigsaw 2018 |
+| Giấy phép | OpenRAIL++ |
+
+Lưu ý miền dữ liệu: Jigsaw là bình luận mạng, còn đầu vào ở đây là lời thoại đã chuyển thành văn bản. F1 0,76 là mức khởi đầu, không phải trần; cần hiệu chỉnh ngưỡng trên dữ liệu video thật.
+
+#### 5.7.4 Classifier tiếng Việt
+
+`uitnlp/visobert` là **encoder nền**, kiến trúc XLM-R, huấn luyện trên văn bản mạng xã hội tiếng Việt. Bản thân nó không phải bộ phân loại độc hại. Muốn dùng phải:
+
+1. Gắn classification head lên encoder.
+2. Fine-tune trên dữ liệu độc hại tiếng Việt, dự kiến ViHSD hoặc ViCTSD của UIT.
+3. Đánh giá lại trên lời thoại video, không chỉ trên văn bản mạng xã hội.
+
+Hai ràng buộc cần ghi nhớ:
+
+- Model card ghi ViSoBERT chỉ dùng cho mục đích nghiên cứu. Dùng trong sản phẩm thương mại cần xin phép hoặc thay encoder khác.
+- Head tiếng Việt là một bước huấn luyện riêng, không nằm trong pipeline video. Nhãn vẫn giữ trạng thái `external` vì không có dataset video nào giám sát nhãn này.
+
+#### 5.7.5 Ghép mốc thời gian để can thiệp
+
+Classifier trả xác suất cho cả câu, không cho từng từ. Quy trình gồm ba bước:
+
+1. Câu có xác suất vượt ngưỡng `τ_toxic` được đánh dấu.
+2. Lexicon của ngôn ngữ tương ứng đối chiếu với token trong câu để tìm từ vi phạm.
+3. Nếu tìm thấy, lấy mốc `start` và `end` của token từ word timestamps, nới mỗi đầu một khoảng đệm, rồi đưa vào hàng đợi thực thi. Nếu không tìm thấy, mute toàn bộ segment.
+
+Word timestamps của faster-whisper là kết quả căn chỉnh DTW nên có sai số. Độ nới chính xác và ngưỡng `τ_toxic` cần đo trên dữ liệu thật, xem A-16.
+
+#### 5.7.6 Tổng hợp mô hình
+
+| Thành phần | Mô hình | Ngôn ngữ | Nhiệm vụ | Giấy phép |
+|---|---|---|---|---|
+| ASR | faster-whisper | Đa ngôn ngữ | Nhận dạng giọng nói, mốc từ | MIT |
+| Toxic EN | `s-nlp/roberta_toxicity_classifier` | Tiếng Anh | Phân loại nhị phân | OpenRAIL++ |
+| Toxic VI | `uitnlp/visobert` cộng head | Tiếng Việt | Encoder và phân loại | Chỉ nghiên cứu |
 
 ## 6. Chính sách phản ứng phân cấp
 
@@ -420,9 +494,15 @@ Hành động: Extension lập tức ngắt luồng phát, khóa video và hiể
 
 ### 6.3 Soft Intervention
 
-Chỉ áp dụng khi phân đoạn vi phạm có duy nhất nhãn Ngôn từ độc hại/Chửi thề, ví dụ video giải trí hoặc hướng dẫn chơi game lành mạnh nhưng người nói vô tình văng tục.
+Chỉ áp dụng khi phân đoạn vi phạm có duy nhất nhãn Toxic Speech, ví dụ video giải trí hoặc hướng dẫn chơi game lành mạnh nhưng người nói vô tình văng tục.
 
-Hành động: hệ thống lấy dấu thời gian cấp từ từ luồng Transcript để tắt tiếng hoặc chèn âm thanh thay thế (beep), kết hợp làm mờ vùng phụ đề trong đúng khoảng thời gian chứa từ ngữ vi phạm, rồi cho video tiếp tục phát bình thường.
+Hành động theo ba bước:
+
+1. Câu có xác suất vượt ngưỡng được đánh dấu.
+2. Lexicon của ngôn ngữ tương ứng khoanh từ vi phạm trong câu.
+3. Nếu tìm thấy từ, lấy mốc `start` và `end` từ word timestamps, nới mỗi đầu một khoảng đệm, rồi tắt tiếng hoặc chèn beep và che vùng phụ đề trong đúng khoảng đó. Nếu không tìm thấy, mute toàn bộ segment.
+
+Sau can thiệp, video tiếp tục phát bình thường. Pipeline chi tiết ở mục 5.7.
 
 ### 6.4 Ánh xạ nhãn sang hành động
 
@@ -552,6 +632,22 @@ Mỗi quyết định dưới đây giữ nguyên kết luận trong ý tưởng
 - **Đánh đổi:** tăng confound miền vì Disturbing chỉ có hoạt hình còn NSFW chỉ có người thật; NSFW chỉ có một nguồn dữ liệu; chỉ số trong miền có thể cao hơn năng lực thật.
 - **Xem xét lại khi:** PR-AUC ngoài miền thấp, hoặc cần thêm một head phụ "unsafe visual" dùng chung để chia sẻ biểu diễn giữa hai miền.
 
+### DD-15 — Dùng faster-whisper cho ASR
+
+- **Bối cảnh:** ASR phải chạy trong cửa sổ 5–10 giây và cần mốc thời gian cấp từ để can thiệp cục bộ.
+- **Quyết định:** dùng faster-whisper (CTranslate2) thay Whisper gốc.
+- **Lý do:** suy luận nhanh hơn, bộ nhớ thấp hơn, hỗ trợ `word_timestamps` và tích hợp VAD.
+- **Đánh đổi:** phụ thuộc CTranslate2; chất lượng vẫn giới hạn bởi Whisper; kích thước model ảnh hưởng trực tiếp độ trễ.
+- **Xem xét lại khi:** benchmark cho thấy không kịp cửa sổ nhìn trước, hoặc cần streaming thật thay vì xử lý theo chunk.
+
+### DD-16 — Mute hybrid: classifier cấp câu cộng lexicon
+
+- **Bối cảnh:** classifier trả nhãn cho cả câu, không cho từng từ; lexicon chỉ phủ được chửi thề, không phủ hate speech.
+- **Quyết định:** dùng classifier để gắn cờ câu, lexicon để khoanh từ, và mute toàn bộ segment khi lexicon không khớp.
+- **Lý do:** giữ được độ chính xác khi nhận ra từ cụ thể, không bỏ sót khi không nhận ra.
+- **Đánh đổi:** phải bảo trì lexicon theo từng ngôn ngữ; fallback che nhiều hơn mức cần thiết.
+- **Xem xét lại khi:** có bộ phân loại cấp token đủ tin cậy để thay thế lexicon.
+
 ## 8. Truy vết tài liệu
 
 Sáu bài báo dưới đây có trong `papers/`. Thông tin thư mục lấy từ trang đầu của từng PDF; riêng [P5] xác nhận mã arXiv trong file.
@@ -585,6 +681,8 @@ Ghi chú: ý tưởng gốc không chỉ định [P3] làm backbone; đây là t
 | A-12 | Ngưỡng cân bằng cụ thể là bao nhiêu: số cửa sổ dương tối thiểu mỗi nhãn, tỉ lệ gradient tối đa mỗi tập? | Ảnh hưởng trực tiếp tới việc một nhãn có được học đủ hay không | Chốt sau khi có manifest thật và chạy audit |
 | A-13 | Kiểm soát dataset shortcut bằng cách nào và ở ngưỡng nào? | Mô hình có thể học đặc trưng của tập thay vì nội dung | Huấn luyện bộ phân loại phụ dự đoán tên tập; đánh giá chéo miền |
 | A-14 | Disturbing chỉ có hoạt hình, NSFW chỉ có người thật; mô hình có thể học phong cách thay vì nội dung? | PR-AUC trong miền cao nhưng năng lực ngoài miền thấp | Đánh giá chéo miền, thêm domain tag, hoặc head phụ `unsafe visual` dùng chung |
+| A-15 | ViHSD hoặc ViCTSD có giấy phép cho fine-tune và dùng trong sản phẩm không, trong khi ViSoBERT chỉ cho nghiên cứu? | Phase 2 tiếng Việt có thể bị chặn về pháp lý | Xin phép nhóm UIT, hoặc thay bằng encoder có giấy phép thương mại |
+| A-16 | ASR và classifier có kịp trong cửa sổ nhìn trước 5–10 giây? Chọn `large-v3`, `distil-large-v3` hay `medium`? | Nếu không kịp, phải tăng khoảng nhìn trước hoặc giảm kích thước model | Benchmark với int8, đo độ trễ p95 trên GPU mục tiêu |
 
 ## 10. Roadmap
 
@@ -612,16 +710,17 @@ Ghi chú: ý tưởng gốc không chỉ định [P3] làm backbone; đây là t
 | Domain balance | Cân bằng số mẫu giữa các miền trong từng nhãn, nhằm chặn đường tắt học phong cách đồ hoạ thay vì nội dung |
 | Effective supervision | Lượng tín hiệu giám sát thực sự đi vào gradient của một nhãn, tính trên số cửa sổ hợp lệ |
 | Elsagate | Hiện tượng video dùng nhân vật hoạt hình quen thuộc nhưng lồng ghép nội dung rùng rợn hoặc phản cảm, nhắm vào trẻ nhỏ |
+| External label | Nhãn do mô hình ngoài đảm nhận, không có head huấn luyện và không có dataset huấn luyện tương ứng |
 | False Negative (FN) | Bỏ sót nội dung độc hại; hậu quả nghiêm trọng hơn trong bài toán này |
 | False Positive (FP) | Chặn nhầm nội dung lành mạnh |
 | F2-score | Trung bình điều hoà của precision và recall với β = 2, ưu tiên recall |
+| Faster-whisper | Bản triển khai Whisper trên CTranslate2, hỗ trợ word timestamps và chạy nhanh hơn bản gốc |
 | Hard Block | Chặn toàn bộ video khi phát hiện nhãn rủi ro nặng |
 | Label status | Trạng thái phủ sóng `active`, `pending` hoặc `external` của một nhãn |
 | Look-ahead Sliding Window | Cửa sổ trượt được gửi đi trước con trỏ phát một khoảng, để kết quả có sẵn trước khi nội dung tới màn hình |
 | Macro averaging | Lấy trung bình chỉ số trên từng nhãn với trọng số bằng nhau, không phụ thuộc tần suất nhãn |
 | Masked Binary Cross-Entropy | BCE có mặt nạ, bỏ qua các nhãn không có thông tin khi cập nhật gradient |
 | Missing-modality indicator | Cờ hoặc token đánh dấu luồng tín hiệu bị thiếu, để mô hình phân biệt với tín hiệu im lặng |
-| External label | Nhãn do mô hình ngoài đảm nhận, không có head huấn luyện và không có dataset huấn luyện tương ứng |
 | MIL (Multiple Instance Learning) | Học trên tập hợp các instance khi chỉ có nhãn ở cấp tập hợp |
 | Modality Dropout | Kỹ thuật tắt ngẫu nhiên một modality khi huấn luyện để tăng khả năng chịu khuyết thiếu |
 | Modality Asynchrony | Hiện tượng các modality không khớp mốc thời gian chính xác |
@@ -635,8 +734,10 @@ Ghi chú: ý tưởng gốc không chỉ định [P3] làm backbone; đây là t
 | Top-K pooling | Lấy trung bình K cửa sổ có điểm cao nhất trong một video để tính mất mát |
 | Transcript | Văn bản chuyển từ lời thoại, kèm dấu thời gian |
 | Untrimmed video | Video chưa cắt gọt, có thể dài hàng giờ và chứa nhiều cảnh rời rạc |
+| VAD | Voice Activity Detection, phát hiện đoạn có lời nói để cắt khoảng lặng trước khi đưa vào ASR |
+| ViSoBERT | Encoder XLM-R tiền huấn luyện trên văn bản mạng xã hội tiếng Việt; cần gắn head để phân loại |
 | Weak label | Nhãn chỉ có ở cấp video, không có ở cấp giây hoặc khung hình |
-| Word-level timestamp | Mốc thời gian bắt đầu và kết thúc của từng từ trong bản chuyển lời thoại |
+| Word-level timestamp | Mốc thời gian bắt đầu và kết thúc của từng từ trong bản chuyển lời thoại; với Whisper là kết quả căn chỉnh DTW nên có sai số |
 | Zero-padding | Điền giá trị 0 vào luồng tín hiệu bị thiếu để giữ kích thước tensor |
 
 ## Phụ lục A. Nguyên văn ý tưởng gốc
