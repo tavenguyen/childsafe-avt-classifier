@@ -1,0 +1,67 @@
+# AGENTS.md
+
+Hướng dẫn cho agent khi làm việc trong workspace `/usr/src/app`.
+
+## Bối cảnh
+
+- Đây là workspace nghiên cứu về phát hiện nội dung không phù hợp cho trẻ em, phát hiện bạo lực đa phương thức, VideoMAE và MulT.
+- Bài báo khoa học nằm trong `papers/`.
+- Workspace là git repo. Không tự ý `git init`, `git commit` hay `git push` khi chưa được yêu cầu.
+- Commit message theo `caveman-commit` (Conventional Commits).
+- Skills được cài **project-local** tại `.agents/skills/`; chỉ có hiệu lực khi session chạy trong `/usr/src/app` hoặc thư mục con.
+
+## Ngôn ngữ
+
+- Mặc định trả lời và viết tài liệu bằng **tiếng Việt**.
+- Giữ nguyên thuật ngữ kỹ thuật, tên hàm/biến, tên thư viện, commit message, thông báo lỗi và code.
+- Không dịch nội dung file `SKILL.md`; chỉ áp dụng hướng dẫn của skill.
+
+## Skills đã cài
+
+| Skill | Dùng khi | Lưu ý |
+|---|---|---|
+| `documentation-writer` | Viết/sửa tài liệu kỹ thuật: tutorial, how-to, reference, explanation | Theo khung Diátaxis; xác định loại tài liệu + đối tượng đọc trước khi viết |
+| `doc-coauthoring` | Tài liệu lớn: spec, design doc, RFC, proposal, decision doc | Quy trình 3 bước: gom ngữ cảnh → tinh chỉnh → kiểm tra bằng người đọc mới |
+| `create-readme` | Tạo/cập nhật `README.md` cho project | Ngắn gọn, GFM, không lạm dụng emoji, không nhồi LICENSE/CONTRIBUTING/CHANGELOG |
+| `python-anti-patterns` | Review code Python trước khi merge | Checklist BAD/GOOD; ưu tiên lỗi đúng đắn, bảo mật, hiệu năng |
+| `code-review-excellence` | Review PR nói chung, chuẩn hoá feedback | Phân loại blocker/major/minor/nit; góp ý cụ thể, không bắt bẻ style vặt |
+| `clean-code` | Viết code mới, refactor, xử lý code smell | Có thang điểm 0–10; đọc `references/` khi cần chi tiết |
+| `caveman-commit` | Sinh commit message | Conventional Commits; **chỉ sinh message**, không stage/commit/amend |
+
+## Quy tắc định tuyến
+
+1. Yêu cầu về tài liệu kỹ thuật → `documentation-writer`; nếu là spec/design doc dài → thêm `doc-coauthoring`.
+2. Yêu cầu viết README → `create-readme`.
+3. Review code Python → `python-anti-patterns` + `code-review-excellence`.
+4. Viết/refactor code → `clean-code`.
+5. Sinh commit message → `caveman-commit`; không tự chạy lệnh git.
+6. Khi hai skill chồng lấn: `clean-code` cho *viết/refactor*, `code-review-excellence` cho *review*.
+
+## Quy ước output
+
+- Markdown GFM, heading rõ ràng, code fence có nhãn ngôn ngữ.
+- Tài liệu: nêu loại tài liệu, đối tượng đọc, mục tiêu; kết luận trước, chi tiết sau.
+- Review: trích số dòng, mức độ nghiêm trọng, đề xuất fix kèm code cụ thể.
+- Clean code: chấm điểm theo rubric, chỉ sửa trong phạm vi được yêu cầu, giữ nguyên comment về lý do/bảo mật/license.
+- Commit: subject ≤ 50 ký tự (tối đa 72), thì mệnh lệnh, không dấu chấm cuối; body chỉ khi cần giải thích "why", breaking change hoặc migration.
+- Không dùng emoji trừ khi được yêu cầu rõ.
+
+## Guardrails
+
+- Không bịa API, số liệu hay kết quả; đánh dấu `[?]` khi chưa kiểm chứng.
+- Không chạy `git commit`, `git push`, `git amend`; chỉ đề xuất lệnh cho người dùng.
+- Không đọc, ghi hoặc gửi secrets, token, nội dung `.env` ra ngoài.
+- Trước khi dùng skill mới hoặc sau khi cập nhật: đọc lại `SKILL.md` và kiểm tra thay đổi.
+- Không tự cài global; mọi skill giữ trong `.agents/skills/` của project.
+
+## Bảo trì skills
+
+```bash
+npx skills@1.9.0 list                 # xem skill đã cài
+npx skills@1.9.0 check                # kiểm tra cập nhật
+npx skills@1.9.0 update               # cập nhật
+npx skills@1.9.0 remove -a opencode <skill-id>   # gỡ
+```
+
+- `skills-lock.json` pin commit + hash; commit file này cùng `.agents/skills/`.
+- Sau khi cài/cập nhật, dùng `/reload` trong OpenCode nếu danh sách skill chưa làm mới.
