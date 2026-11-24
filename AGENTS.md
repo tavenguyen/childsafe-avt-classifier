@@ -27,6 +27,7 @@ Hướng dẫn cho agent khi làm việc trong workspace `/usr/src/app`.
 | `code-review-excellence` | Review PR nói chung, chuẩn hoá feedback | Phân loại blocker/major/minor/nit; góp ý cụ thể, không bắt bẻ style vặt |
 | `clean-code` | Viết code mới, refactor, xử lý code smell | Có thang điểm 0–10; đọc `references/` khi cần chi tiết |
 | `caveman-commit` | Sinh commit message | Conventional Commits; **chỉ sinh message**, không stage/commit/amend |
+| `humanizer-vi` | Soát/sửa văn phong AI cho tiểu luận, báo cáo, tóm tắt paper, README | Hỏi mode trước khi sửa (soát / sửa nhẹ / viết lại); giữ fact, citation, thuật ngữ; không auto-apply. Dùng cùng upstream `humanizer` (blader) |
 
 ## Quy tắc định tuyến
 
@@ -36,6 +37,7 @@ Hướng dẫn cho agent khi làm việc trong workspace `/usr/src/app`.
 4. Viết/refactor code → `clean-code`.
 5. Sinh commit message → `caveman-commit`; không tự chạy lệnh git.
 6. Khi hai skill chồng lấn: `clean-code` cho *viết/refactor*, `code-review-excellence` cho *review*.
+7. Soát/sửa văn phong tài liệu học tập → `humanizer` + `humanizer-vi`; hỏi mode (soát / sửa nhẹ / viết lại) trước khi sửa.
 
 ## Quy ước output
 
@@ -44,6 +46,7 @@ Hướng dẫn cho agent khi làm việc trong workspace `/usr/src/app`.
 - Review: trích số dòng, mức độ nghiêm trọng, đề xuất fix kèm code cụ thể.
 - Clean code: chấm điểm theo rubric, chỉ sửa trong phạm vi được yêu cầu, giữ nguyên comment về lý do/bảo mật/license.
 - Commit: subject ≤ 50 ký tự (tối đa 72), thì mệnh lệnh, không dấu chấm cuối; body chỉ khi cần giải thích "why", breaking change hoặc migration.
+- Humanizer: mode soát trả bảng `Vị trí | Mẫu | Mức | Gợi ý` + mục "Cần kiểm lại"; mode sửa trả bản sửa + bảng thay đổi + "Cần kiểm lại".
 - Không dùng emoji trừ khi được yêu cầu rõ.
 
 ## Guardrails
@@ -53,6 +56,8 @@ Hướng dẫn cho agent khi làm việc trong workspace `/usr/src/app`.
 - Không đọc, ghi hoặc gửi secrets, token, nội dung `.env` ra ngoài.
 - Trước khi dùng skill mới hoặc sau khi cập nhật: đọc lại `SKILL.md` và kiểm tra thay đổi.
 - Không tự cài global; mọi skill giữ trong `.agents/skills/` của project.
+- Humanizer chỉ chạy khi được gọi; không tự sửa chat hay tài liệu khác.
+- Không dùng humanizer để né kiểm tra AI; không hứa "qua detector".
 
 ## Bảo trì skills
 
