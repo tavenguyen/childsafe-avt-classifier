@@ -348,6 +348,17 @@ Bước 2 cần một ràng buộc False Positive cụ thể; giá trị này ch
 
 ## 5. Kiến trúc hệ thống và vận hành thời gian thực
 
+### 5.0 Hai giai đoạn vận hành: Huấn luyện (Offline) và Suy luận (Online)
+
+Nguồn video đầu vào và luồng xử lý dữ liệu tách biệt hoàn toàn giữa hai giai đoạn:
+
+| Giai đoạn | Nguồn dữ liệu thô | Luồng xử lý cốt lõi | Trạng thái trọng số |
+|---|---|---|---|
+| **Huấn luyện (Offline — Colab/Kaggle)** | File `.mp4` từ tập dữ liệu nghiên cứu (*XD-Violence*, *Elsagate*, *Pornography-2k*) | Tách 2 bước: (1) Backbones đóng băng (VideoMAE, CLIP/SigLIP, AST) nén thành `.pt`/`.npy` trên ổ đĩa; (2) Huấn luyện khối Multimodal Fusion + MIL Head trên các file đặc trưng đó | Backbones đóng băng; Fusion + MIL Head cập nhật trọng số |
+| **Suy luận (Online — Extension + API)** | Buffer chunks $W$ giây cắt từ YouTube qua Web Extension, gửi đón đầu $5\text{–}10\text{ giây}$ | Giải mã trên RAM thành `16 × 3 × 224 × 224` và `16 kHz` (không lưu đĩa) $\rightarrow$ đi xuyên suốt Backbones + Fusion $\rightarrow$ trả JSON về Extension kích hoạt Hard Block hoặc Blur/Beep | Toàn bộ trọng số khóa cứng |
+
+![Hai giai đoạn vận hành Huấn luyện Offline và Suy luận Online](concepts/architecture/assets/fig16_training_vs_inference_phases.png)
+
 ### 5.1 Phân tách Client và Server
 
 Hệ thống tách biệt thành hai thành phần: Web Extension (Client) xử lý giao diện trên trình duyệt và Backend API (Server) chạy các mô hình học sâu trên GPU.
