@@ -158,6 +158,15 @@ Khi Extension bắt được luồng video trên trình duyệt (dù người d�
 
 ![Mô phỏng quy trình 3 bước chuẩn hóa về 224x224](./assets/fig4_preprocessing_224x224_pipeline.png)
 
+### 5.5 Giải phẫu Tensor đầu vào `16 × 3 × 224 × 224` (ý nghĩa con số 3)
+
+Con số **3** trong `16 × 3 × 224 × 224` là **3 kênh màu RGB (Red, Green, Blue)** của ảnh màu kỹ thuật số:
+
+- Mỗi khung hình không phải một bảng số 2 chiều phẳng mà được chồng từ 3 lớp ma trận kích thước $224 \times 224$: **Red**, **Green** và **Blue** (`3 × 224 × 224`). Tại cùng tọa độ $(x, y)$, sự pha trộn 3 giá trị `(R, G, B)` tạo nên màu sắc của điểm ảnh đó.
+- Khi gom **16 khung hình** liên tiếp của một cửa sổ trượt lại với nhau, dữ liệu đầu vào trở thành một **4D Tensor** kích thước `16 × 3 × 224 × 224` (tương ứng `(T, C, H, W)`). Một số thư viện PyTorch như VideoMAE hoán đổi trục kênh màu lên đầu thành `3 × 16 × 224 × 224` (`(C, T, H, W)`), nhưng bản chất dữ liệu vẫn giữ nguyên: 16 ảnh, 3 kênh màu, độ phân giải $224 \times 224$.
+
+![Minh họa 3D Tensor 16x3x224x224 và 3 lớp màu RGB](./assets/fig6_tensor_16x3x224x224_3d.png)
+
 ---
 
 ## 6. Điểm cần kiểm chứng thực nghiệm

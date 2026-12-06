@@ -13,16 +13,16 @@ from PIL import Image
 
 @dataclass(frozen=True)
 class Palette:
-    """3Blue1Brown-inspired high-contrast dark palette."""
+    """3Blue1Brown (Manim) high-contrast black-background palette."""
 
-    bg: str = "#0F111A"
-    panel: str = "#171B29"
+    bg: str = "#000000"
+    panel: str = "#0E1117"
     grid: str = "#272D42"
     text: str = "#EAECEF"
-    muted: str = "#8A93A6"
+    muted: str = "#888888"
     blue: str = "#58C4DD"
     yellow: str = "#F4D03F"
-    green: str = "#83C167"
+    green: str = "#5CD0B3"
     red: str = "#FC6255"
     orange: str = "#FF862F"
 
@@ -36,10 +36,11 @@ IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
 
 def configure_matplotlib() -> None:
-    """Apply consistent typography and dark-theme defaults."""
+    """Apply consistent typography, Computer Modern mathfont, and black-theme defaults."""
     plt.rcParams.update(
         {
             "font.sans-serif": ["Segoe UI", "DejaVu Sans", "Arial"],
+            "mathtext.fontset": "cm",
             "axes.unicode_minus": False,
             "figure.facecolor": PALETTE.bg,
             "axes.facecolor": PALETTE.bg,
@@ -214,15 +215,15 @@ def draw_fig4_preprocessing_pipeline(raw_img: Image.Image) -> Path:
 
 
 def draw_fig5_vit_patch_tokenization(raw_img: Image.Image) -> Path:
-    """Visualize how a 224x224 frame is split into 14x14 patches of 16x16 px = 196 tokens."""
+    """Visualize how a 224x224 frame is split into 14x14 patches of 16x16 px = 196 tokens (3B1B style)."""
     resized_img = resize_short_side(raw_img, short_side=256)
     cropped_img, _ = center_crop(resized_img, size=224)
 
-    fig = plt.figure(figsize=(13.2, 6.6), dpi=300)
+    fig = plt.figure(figsize=(13.6, 6.9), dpi=300)
     fig.text(
         0.5,
-        0.95,
-        "Cách Vision Transformer (ViT) chia ảnh 224 × 224 thành 196 Token không gian",
+        0.955,
+        "Cách Vision Transformer (ViT) chia ảnh $224 \\times 224$ thành $196$ Token không gian",
         ha="center",
         va="top",
         fontsize=15.5,
@@ -231,106 +232,150 @@ def draw_fig5_vit_patch_tokenization(raw_img: Image.Image) -> Path:
     )
     fig.text(
         0.5,
-        0.90,
-        "Mỗi ô vuông (patch) kích thước 16 × 16 pixel  →  (224 / 16) × (224 / 16) = 14 × 14 = 196 vị trí Positional Embedding cố định",
+        0.903,
+        "Mỗi ô vuông (patch) kích thước $16 \\times 16$ px  →  $(224/16) \\times (224/16) = 14 \\times 14 = 196$ vị trí Positional Embedding cố định",
         ha="center",
         va="top",
-        fontsize=10.5,
+        fontsize=10.8,
+        fontweight="normal",
         color=PALETTE.blue,
     )
 
-    # Left axis: 224x224 image with 14x14 grid overlay
-    ax_img = fig.add_axes([0.06, 0.16, 0.36, 0.65])
+    # Left axis: 224x224 image with subtle white 14x14 grid overlay
+    ax_img = fig.add_axes([0.055, 0.16, 0.355, 0.65])
     ax_img.imshow(cropped_img)
-    ax_img.set_title("Ảnh chuẩn hóa 224 × 224 chia lưới 14 × 14", fontsize=11, fontweight="bold", color=PALETTE.yellow, pad=10)
+    ax_img.set_title("Ảnh chuẩn hóa $224 \\times 224$ chia lưới $14 \\times 14$", fontsize=11, fontweight="bold", color=PALETTE.yellow, pad=10)
 
-    # Draw 14x14 grid lines every 16 pixels
     for pos in range(0, 225, 16):
-        ax_img.axhline(pos - 0.5, color=PALETTE.blue, linewidth=0.8, alpha=0.75)
-        ax_img.axvline(pos - 0.5, color=PALETTE.blue, linewidth=0.8, alpha=0.75)
+        ax_img.axhline(pos - 0.5, color="#FFFFFF", linewidth=0.8, alpha=0.35)
+        ax_img.axvline(pos - 0.5, color="#FFFFFF", linewidth=0.8, alpha=0.35)
 
-    # Highlight two example patches: patch (0,0) -> token #1 and patch (6,5) -> token #(6*14+5+1)=90
-    p1_rect = patches.Rectangle((-0.5, -0.5), 16, 16, fill=False, edgecolor=PALETTE.yellow, linewidth=2.2)
-    p2_rect = patches.Rectangle((5 * 16 - 0.5, 6 * 16 - 0.5), 16, 16, fill=False, edgecolor=PALETTE.green, linewidth=2.2)
+    # Highlight Patch 1 (0,0) and Patch 90 (row=6, col=5)
+    p1_rect = patches.Rectangle((-0.5, -0.5), 16, 16, fill=False, edgecolor=PALETTE.yellow, linewidth=1.8)
+    p2_rect = patches.Rectangle((5 * 16 - 0.5, 6 * 16 - 0.5), 16, 16, fill=False, edgecolor=PALETTE.green, linewidth=1.8)
     ax_img.add_patch(p1_rect)
     ax_img.add_patch(p2_rect)
-    ax_img.text(8, 8, "1", ha="center", va="center", fontsize=7.5, fontweight="bold", color=PALETTE.yellow)
-    ax_img.text(5 * 16 + 8, 6 * 16 + 8, "90", ha="center", va="center", fontsize=7.0, fontweight="bold", color=PALETTE.green)
+    ax_img.text(8, 8, "$1$", ha="center", va="center", fontsize=8.5, fontweight="bold", color=PALETTE.yellow)
+    ax_img.text(5 * 16 + 8, 6 * 16 + 8, "$90$", ha="center", va="center", fontsize=7.8, fontweight="bold", color=PALETTE.green)
 
-    ax_img.set_xticks([0, 64, 128, 192, 224])
-    ax_img.set_yticks([0, 64, 128, 192, 224])
-    ax_img.tick_params(colors=PALETTE.muted, labelsize=8)
+    # Remove traditional ticks; place clean LaTeX 0 and 224 labels at endpoints
+    ax_img.set_xticks([])
+    ax_img.set_yticks([])
+    ax_img.text(-4, -3, "$0$", ha="right", va="bottom", fontsize=9.5, color=PALETTE.muted)
+    ax_img.text(-4, 223, "$224$", ha="right", va="center", fontsize=9.5, color=PALETTE.muted)
+    ax_img.text(223, 228, "$224$", ha="center", va="top", fontsize=9.5, color=PALETTE.muted)
     for spine in ax_img.spines.values():
         spine.set_edgecolor(PALETTE.blue)
-        spine.set_linewidth(1.5)
+        spine.set_linewidth(1.3)
 
-    # Right axis: conceptual diagram of Flatten -> Linear Projection -> 196 Token Sequence + Pos Embed
-    ax_seq = fig.add_axes([0.46, 0.14, 0.50, 0.68])
+    # Right axis: Visual flow -> Patch extraction -> Column Vector 768x1 -> Token Sequence -> Callout
+    ax_seq = fig.add_axes([0.45, 0.08, 0.52, 0.75])
     ax_seq.set_xlim(0.0, 1.0)
     ax_seq.set_ylim(0.0, 1.0)
     ax_seq.axis("off")
 
-    # Zoomed sample patch box (top left of right panel)
+    # Box 1: 1 Patch + Column Vector 768x1 representation
+    b1_x, b1_y, b1_w, b1_h = 0.04, 0.65, 0.42, 0.24
     ax_seq.add_patch(
         patches.FancyBboxPatch(
-            (0.04, 0.64),
-            0.34,
-            0.26,
-            boxstyle="round,pad=0.015,rounding_size=0.02",
+            (b1_x, b1_y),
+            b1_w,
+            b1_h,
+            boxstyle="round,pad=0.008,rounding_size=0.015",
             facecolor=PALETTE.panel,
             edgecolor=PALETTE.yellow,
-            linewidth=1.5,
+            linewidth=1.3,
         )
     )
-    ax_seq.text(0.21, 0.84, "1 Patch = 16 × 16 × 3", ha="center", va="center", fontsize=10.2, fontweight="bold", color=PALETTE.yellow)
+    ax_seq.text(b1_x + 0.145, b1_y + 0.195, "1 Patch $= 16 \\times 16 \\times 3$", ha="center", va="center", fontsize=10.5, fontweight="bold", color=PALETTE.yellow)
     ax_seq.text(
-        0.21,
-        0.73,
-        "Flatten → Vector 768 chiều\nLinear Projection → Token Embedding",
+        b1_x + 0.145,
+        b1_y + 0.095,
+        "Flatten $\\rightarrow$ Vector $768 \\times 1$\nLinear Projection $\\rightarrow$ Token",
         ha="center",
         va="center",
         fontsize=8.8,
         color=PALETTE.text,
-        linespacing=1.45,
+        linespacing=1.5,
     )
 
-    # Arrow from patch box to token sequence
+    # Draw visual column vector (stacked mini-cells) inside right side of Box 1
+    vec_x = b1_x + 0.345
+    vec_w = 0.026
+    vec_h = 0.018
+    vec_colors = [PALETTE.yellow, "#E5B93A", PALETTE.blue, "#429BB0", PALETTE.green, "#46A08A", PALETTE.blue, PALETTE.yellow]
+    for k, col in enumerate(vec_colors):
+        vy = b1_y + 0.19 - k * (vec_h + 0.003)
+        ax_seq.add_patch(
+            patches.Rectangle((vec_x, vy), vec_w, vec_h, facecolor=col, edgecolor=PALETTE.bg, linewidth=0.5, alpha=0.9)
+        )
+    ax_seq.text(vec_x + vec_w / 2, b1_y + 0.018, "$\\mathbb{R}^{768}$", ha="center", va="center", fontsize=8.0, color=PALETTE.yellow)
+
+    # Projection lines from Patch 1 on image to Box 1
+    for (img_xy, box_xy) in [((15.5, -0.5), (b1_x, b1_y + b1_h)), ((15.5, 15.5), (b1_x, b1_y))]:
+        con = patches.ConnectionPatch(
+            xyA=img_xy,
+            coordsA=ax_img.transData,
+            xyB=box_xy,
+            coordsB=ax_seq.transData,
+            linestyle="--",
+            color=PALETTE.yellow,
+            linewidth=1.1,
+            alpha=0.7,
+        )
+        fig.add_artist(con)
+
+    # Arrow from Box 1 to Box 2
     ax_seq.add_patch(
         patches.FancyArrowPatch(
-            (0.40, 0.77),
-            (0.54, 0.77),
-            arrowstyle="-|>,head_length=6,head_width=3.5",
+            (b1_x + b1_w + 0.012, b1_y + b1_h / 2),
+            (0.555, b1_y + b1_h / 2),
+            arrowstyle="-|>,head_length=5.5,head_width=3.2",
             color=PALETTE.blue,
-            linewidth=2.0,
+            linewidth=1.6,
         )
     )
 
-    # Box explaining 196 tokens + Positional Embedding
+    # Box 2: 196 Tokens + Positional Embedding
+    b2_x, b2_y, b2_w, b2_h = 0.565, 0.65, 0.40, 0.24
     ax_seq.add_patch(
         patches.FancyBboxPatch(
-            (0.55, 0.64),
-            0.42,
-            0.26,
-            boxstyle="round,pad=0.015,rounding_size=0.02",
+            (b2_x, b2_y),
+            b2_w,
+            b2_h,
+            boxstyle="round,pad=0.008,rounding_size=0.015",
             facecolor=PALETTE.panel,
             edgecolor=PALETTE.green,
-            linewidth=1.5,
+            linewidth=1.3,
         )
     )
-    ax_seq.text(0.76, 0.84, "Chuỗi 196 Tokens + Pos Embed", ha="center", va="center", fontsize=10.2, fontweight="bold", color=PALETTE.green)
+    ax_seq.text(b2_x + b2_w / 2, b2_y + 0.195, "Chuỗi $196$ Tokens + Pos Embed", ha="center", va="center", fontsize=10.3, fontweight="bold", color=PALETTE.green)
     ax_seq.text(
-        0.76,
-        0.73,
-        "Positional Embedding cố định cho 196 ô\nNếu đưa ảnh 1080p → >8.100 tokens (lệch bảng)",
+        b2_x + b2_w / 2,
+        b2_y + 0.095,
+        "Positional Embedding cố định cho $196$ ô\nẢnh 1080p $\\rightarrow > 8.100$ tokens (vượt bảng vị trí)",
         ha="center",
         va="center",
         fontsize=8.6,
         color=PALETTE.text,
-        linespacing=1.45,
+        linespacing=1.5,
     )
 
-    # Sequence of flattened tokens at bottom of right panel
-    ax_seq.text(0.04, 0.50, "Chuỗi token đầu vào Transformer (theo thứ tự từ trái sang phải, trên xuống dưới):", fontsize=9.5, fontweight="bold", color=PALETTE.text)
+    # Flow arrow connecting Box 2 down to the token sequence row
+    ax_seq.add_patch(
+        patches.FancyArrowPatch(
+            (b2_x + b2_w / 2, b2_y - 0.01),
+            (0.08, 0.475),
+            connectionstyle="angle,angleA=-90,angleB=0,rad=8",
+            arrowstyle="-|>,head_length=5,head_width=3",
+            color=PALETTE.green,
+            linewidth=1.3,
+            alpha=0.85,
+        )
+    )
+
+    # Token sequence row
+    ax_seq.text(0.11, 0.515, "Chuỗi token đầu vào Transformer (trái $\\rightarrow$ phải, trên $\\rightarrow$ dưới):", fontsize=9.3, fontweight="bold", color=PALETTE.text)
 
     token_labels = ["1", "2", "3", "...", "90", "...", "195", "196"]
     token_colors = [PALETTE.yellow, PALETTE.blue, PALETTE.blue, PALETTE.muted, PALETTE.green, PALETTE.muted, PALETTE.blue, PALETTE.blue]
@@ -338,45 +383,56 @@ def draw_fig5_vit_patch_tokenization(raw_img: Image.Image) -> Path:
 
     for x, lbl, col in zip(xs, token_labels, token_colors):
         if lbl == "...":
-            ax_seq.text(x, 0.36, "...", ha="center", va="center", fontsize=13, fontweight="bold", color=PALETTE.muted)
-            ax_seq.text(x, 0.21, "...", ha="center", va="center", fontsize=11, color=PALETTE.muted)
+            ax_seq.text(x, 0.38, "$\\dots$", ha="center", va="center", fontsize=14, color=PALETTE.muted)
+            ax_seq.text(x, 0.225, "$\\dots$", ha="center", va="center", fontsize=12, color=PALETTE.muted)
             continue
 
         ax_seq.add_patch(
             patches.FancyBboxPatch(
-                (x - 0.042, 0.30),
-                0.084,
-                0.12,
-                boxstyle="round,pad=0.004,rounding_size=0.012",
+                (x - 0.04, 0.325),
+                0.08,
+                0.11,
+                boxstyle="round,pad=0.003,rounding_size=0.01",
                 facecolor=PALETTE.panel,
                 edgecolor=col,
-                linewidth=1.6,
+                linewidth=1.3,
             )
         )
-        ax_seq.text(x, 0.36, f"P{lbl}", ha="center", va="center", fontsize=9.0, fontweight="bold", color=col)
-        ax_seq.text(x, 0.26, "+", ha="center", va="center", fontsize=9.0, color=PALETTE.muted)
+        ax_seq.text(x, 0.38, f"$P_{{{lbl}}}$", ha="center", va="center", fontsize=10.5, fontweight="bold", color=col)
+        ax_seq.text(x, 0.285, "$+$", ha="center", va="center", fontsize=9.5, color=PALETTE.muted)
         ax_seq.add_patch(
             patches.FancyBboxPatch(
-                (x - 0.042, 0.14),
-                0.084,
-                0.09,
-                boxstyle="round,pad=0.003,rounding_size=0.01",
-                facecolor="#1D2233",
+                (x - 0.04, 0.175),
+                0.08,
+                0.08,
+                boxstyle="round,pad=0.002,rounding_size=0.008",
+                facecolor="#131722",
                 edgecolor=PALETTE.grid,
-                linewidth=1.1,
+                linewidth=1.0,
             )
         )
-        ax_seq.text(x, 0.185, f"E{lbl}", ha="center", va="center", fontsize=8.2, color=PALETTE.muted)
+        ax_seq.text(x, 0.215, f"$E_{{{lbl}}}$", ha="center", va="center", fontsize=9.2, color=PALETTE.muted)
 
+    # Bottom Callout Box for O(L^2) complexity
+    ax_seq.add_patch(
+        patches.FancyBboxPatch(
+            (0.04, 0.025),
+            0.925,
+            0.09,
+            boxstyle="round,pad=0.006,rounding_size=0.012",
+            facecolor="#2B1111",
+            edgecolor=PALETTE.red,
+            linewidth=1.2,
+        )
+    )
     ax_seq.text(
-        0.50,
-        0.04,
-        "Chi phí Self-Attention tỷ lệ O(L²): 196 tokens/frame (224×224) so với >8.100 tokens/frame (1080p) → gấp ~1.681 lần!",
+        0.502,
+        0.07,
+        "Chi phí Self-Attention tỷ lệ $\\mathcal{O}(L^2)$: $196$ tokens/frame ($224\\times224$) so với $>8.100$ tokens/frame (1080p) $\\rightarrow$ gấp $\\sim 1.681$ lần!",
         ha="center",
         va="center",
-        fontsize=8.8,
-        fontweight="bold",
-        color=PALETTE.orange,
+        fontsize=8.9,
+        color=PALETTE.red,
     )
 
     return _save_figure(fig, "fig5_vit_patch_tokenization.png")

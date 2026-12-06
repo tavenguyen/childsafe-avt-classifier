@@ -34,6 +34,7 @@ Hướng dẫn cho agent khi làm việc trong workspace `/usr/src/app`.
 | `python-data-science` | EDA, tiền xử lý bảng/manifest bằng NumPy, Pandas 2.x, Polars, DuckDB, Matplotlib/Seaborn | Bật CoW, giữ `NA`/`null` cho nhãn chưa gán, chống data leakage; phối hợp `dataset-audit` |
 | `python-ml-libraries` | Huấn luyện/đánh giá PyTorch 2.x, Scikit-learn, Hugging Face, `faster-whisper`, ONNX Runtime | Masked loss cho nhãn `unknown`, Macro PR-AUC/F-beta, `safetensors`/`weights_only=True` |
 | `python-secure-coding` | Lập trình Python an toàn theo OWASP/CWE: injection, deserialization, path/archive, SSRF, crypto/secrets, ReDoS và SAST | Phối hợp `python-anti-patterns` khi review; chạy Ruff `S`, `bandit`, `pip-audit` |
+| `3b1b-diagram-style` | Vẽ/nâng cấp hình minh họa khoa học máy tính & toán học bằng Python | Nền `#000000`, bảng màu Manim, `mathtext.fontset='cm'`, cầu nối `ConnectionPatch`, callout chuẩn |
 
 ## Quy tắc định tuyến
 
