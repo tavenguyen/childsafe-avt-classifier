@@ -27,6 +27,7 @@ related: "docs/00-idea.md (mục 3.6, DD-04), docs/concepts/architecture/04-look
 - [1. Vì sao cần Cross-Modal Attention, không để hai nhánh chạy độc lập?](#1-vì-sao-cần-cross-modal-attention-không-để-hai-nhánh-chạy-độc-lập)
 - [2. Vì sao pipeline Audio và Visual lại lệch pha nhau?](#2-vì-sao-pipeline-audio-và-visual-lại-lệch-pha-nhau)
 - [3. Quy trình 4 bước của Cross-Modal Attention](#3-quy-trình-4-bước-của-cross-modal-attention)
+- [4. Ranh giới Đóng băng (Frozen) và Tự huấn luyện (Trainable)](#4-ranh-giới-đóng-băng-frozen-và-tự-huấn-luyện-trainable)
 
 ---
 
@@ -102,3 +103,27 @@ Hai kỹ thuật dưới đây giải quyết nút thắt này:
 Kết quả $\mathrm{Attn}_{A \rightarrow V}$ được cộng lại với chuỗi gốc qua kết nối tắt ($\hat{X}_V + \mathrm{Attn}_{A \rightarrow V}$), đi qua `LayerNorm` và mạng `Feed-Forward` để tạo ra biểu diễn giàu ngữ cảnh $Z_{A \rightarrow V} \in \mathbb{R}^{T_V \times d}$, sẵn sàng đưa vào tầng phân loại đa nhãn.
 
 ![Bước 2-4 Cross-Modal Attention và Causal Masking khi chạy trực tuyến](./assets/fig13_cross_modal_qkv_causal_mask.png)
+
+---
+
+## 4. Ranh giới Đóng băng (Frozen) và Tự huấn luyện (Trainable)
+
+Khối Cross-Modal Attention và toàn bộ các tầng phía sau nó là phần mô hình thực sự được huấn luyện trên dữ liệu của dự án. Pipeline được tách thành hai nửa rõ ràng:
+
+### 4.1 Phần Đóng băng (Frozen — chỉ rút trích 1 lần, không train)
+
+- **Nhánh Visual:** VideoMAE và CLIP/SigLIP.
+- **Nhánh Audio:** AST (hoặc CLAP/VGGish).
+
+Các encoder tiền huấn luyện này chỉ chạy một lần để chuyển video và âm thanh thô thành các ma trận vector đặc trưng lưu sẵn trên ổ đĩa, giữ vai trò "người phiên dịch thô" đã biết nhận diện vật thể, chuyển động và âm thanh nói chung.
+
+### 4.2 Phần Tự Huấn Luyện (Trainable — học trên dữ liệu rủi ro của dự án)
+
+Mọi lớp mạng nằm sau bước trích xuất vector đều được khởi tạo và cập nhật trọng số trên tập dữ liệu gộp (*XD-Violence* + *Elsagate* + *Pornography-2k* + *Disturbed YouTube for Kids*):
+
+1. **Lớp Chiếu & Tiền xử lý chuỗi (`Conv1D` + Linear Projection):** Gom ngữ cảnh lân cận và chiếu vector của VideoMAE, CLIP và Audio về cùng một kích thước chuẩn $d$.
+2. **Khối Hợp nhất Đa phương thức (Causal Cross-Modal Attention):** Huấn luyện các ma trận $W_Q, W_K, W_V$ cùng mạng Feed-Forward để học mối liên hệ giữa hình và tiếng trên miền dữ liệu rủi ro (như tiếng súng đi kèm cảnh bạo lực, hay nhạc kinh dị ghép vào hoạt hình trá hình).
+3. **Khối Xử lý Thời gian Nhân quả (Causal Temporal Layer — 1D Causal Conv / Causal Transformer):** Xâu chuỗi diễn biến của các cửa sổ quá khứ và hiện tại mà không nhìn trước tương lai.
+4. **Đầu ra Phân loại Đa nhãn (Multi-label MIL Classification Head):** Lớp Linear cuối kết hợp Sigmoid, **Top-K MIL Pooling** và **Masked Binary Cross-Entropy Loss** để chấm điểm xác suất cho 3 nhãn mục tiêu (**Bạo lực**, **Kinh dị/Ám ảnh**, **Nội dung nhạy cảm**) trên từng cửa sổ trượt.
+
+![Ranh giới phần Đóng băng Frozen và phần Tự huấn luyện Trainable](./assets/fig15_frozen_vs_trainable_split.png)

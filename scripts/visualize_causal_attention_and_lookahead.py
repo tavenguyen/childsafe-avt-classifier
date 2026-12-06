@@ -225,6 +225,38 @@ def draw_fig14_online_avt_pipeline_and_lookahead() -> Path:
         (0.665, "Audio: Log-Mel + AST", "$16\\text{ kHz} \\rightarrow 1\\times768$", PALETTE.teal),
         (0.555, "Transcript: Faster-Whisper", "ASR + Toxic Classifier", PALETTE.orange),
     ]
+    # Dashed zone box: Frozen Extractors
+    ax.add_patch(
+        patches.FancyBboxPatch(
+            (0.228, 0.508),
+            0.254,
+            0.305,
+            boxstyle="round,pad=0.004,rounding_size=0.012",
+            fill=False,
+            edgecolor=PALETTE.muted,
+            linewidth=1.1,
+            linestyle="--",
+            zorder=2,
+        )
+    )
+    ax.text(0.355, 0.822, "Frozen (Đóng băng — Không train)", ha="center", va="bottom", fontsize=8.3, color=PALETTE.muted)
+
+    # Dashed zone box: Trainable Head
+    ax.add_patch(
+        patches.FancyBboxPatch(
+            (0.525, 0.628),
+            0.240,
+            0.185,
+            boxstyle="round,pad=0.004,rounding_size=0.012",
+            fill=False,
+            edgecolor=PALETTE.yellow,
+            linewidth=1.2,
+            linestyle="--",
+            zorder=2,
+        )
+    )
+    ax.text(0.645, 0.822, "Trainable (Tự huấn luyện)", ha="center", va="bottom", fontsize=8.3, fontweight="bold", color=PALETTE.yellow)
+
     for by, btitle, bsub, bcol in branches:
         ax.add_patch(patches.FancyArrowPatch((0.178, 0.68), (0.235, by), arrowstyle="-|>,head_length=4.5,head_width=2.6", color=bcol, linewidth=1.2))
         ax.add_patch(patches.FancyBboxPatch((0.24, by - 0.036), 0.23, 0.072, boxstyle="round,pad=0.004,rounding_size=0.009", facecolor=PALETTE.panel, edgecolor=bcol, linewidth=1.2))
@@ -304,13 +336,115 @@ def draw_fig14_online_avt_pipeline_and_lookahead() -> Path:
     return _save_figure(fig, "fig14_online_avt_pipeline_and_lookahead.png")
 
 
+def draw_fig15_frozen_vs_trainable_split() -> Path:
+    """Draw 3B1B diagram splitting Frozen Feature Extractors vs Trainable Moderation Stack."""
+    fig, ax = plt.subplots(figsize=(14.0, 7.2), dpi=300)
+    ax.set_xlim(0.0, 1.0)
+    ax.set_ylim(0.0, 1.0)
+    ax.axis("off")
+
+    fig.text(
+        0.5,
+        0.955,
+        "Ranh giới Huấn luyện: Phần Đóng băng (Frozen) vs Phần Tự huấn luyện (Trainable)",
+        ha="center",
+        va="top",
+        fontsize=15.5,
+        fontweight="bold",
+        color=PALETTE.text,
+    )
+    fig.text(
+        0.5,
+        0.903,
+        "VideoMAE, CLIP và AST chỉ chạy 1 lần rút trích vector  $\\rightarrow$  Từ $\\mathrm{Conv1D}$ đến MIL Head học trực tiếp trên dữ liệu đồ án",
+        ha="center",
+        va="top",
+        fontsize=10.5,
+        fontweight="normal",
+        color=PALETTE.blue,
+    )
+
+    # --- LEFT ZONE: FROZEN ---
+    ax.add_patch(
+        patches.FancyBboxPatch((0.035, 0.17), 0.285, 0.67, boxstyle="round,pad=0.008,rounding_size=0.015", facecolor="#080A0F", edgecolor=PALETTE.muted, linewidth=1.3, linestyle="--")
+    )
+    ax.text(0.1775, 0.805, "1. PHẦN ĐÓNG BĂNG (FROZEN)", ha="center", va="center", fontsize=10.2, fontweight="bold", color=PALETTE.muted)
+    ax.text(0.1775, 0.768, "Chạy 1 lần rút trích vector — KHÔNG train", ha="center", va="center", fontsize=8.4, color=PALETTE.muted)
+
+    # Frozen Visual Box
+    ax.add_patch(patches.FancyBboxPatch((0.055, 0.53), 0.245, 0.17, boxstyle="round,pad=0.006,rounding_size=0.012", facecolor=PALETTE.panel, edgecolor=PALETTE.blue, linewidth=1.2))
+    ax.text(0.1775, 0.648, "Nhánh Visual", ha="center", va="center", fontsize=10.0, fontweight="bold", color=PALETTE.blue)
+    ax.text(0.1775, 0.585, "VideoMAE + CLIP/SigLIP\n(Nhìn vật thể & chuyển động)", ha="center", va="center", fontsize=8.5, color=PALETTE.text, linespacing=1.4)
+
+    # Frozen Audio Box
+    ax.add_patch(patches.FancyBboxPatch((0.055, 0.28), 0.245, 0.17, boxstyle="round,pad=0.006,rounding_size=0.012", facecolor=PALETTE.panel, edgecolor=PALETTE.teal, linewidth=1.2))
+    ax.text(0.1775, 0.398, "Nhánh Audio", ha="center", va="center", fontsize=10.0, fontweight="bold", color=PALETTE.teal)
+    ax.text(0.1775, 0.335, "AST / CLAP / VGGish\n(Nghe tiếng động nói chung)", ha="center", va="center", fontsize=8.5, color=PALETTE.text, linespacing=1.4)
+
+    ax.text(0.1775, 0.215, "Lưu sẵn vector $X_V, X_A$ ra ổ đĩa", ha="center", va="center", fontsize=8.8, fontweight="bold", color=PALETTE.yellow)
+
+    # Arrows crossing boundary (Frozen -> Trainable)
+    ax.add_patch(patches.FancyArrowPatch((0.308, 0.615), (0.378, 0.555), arrowstyle="-|>,head_length=5.5,head_width=3.2", color=PALETTE.blue, linewidth=1.6))
+    ax.add_patch(patches.FancyArrowPatch((0.308, 0.365), (0.378, 0.455), arrowstyle="-|>,head_length=5.5,head_width=3.2", color=PALETTE.teal, linewidth=1.6))
+
+    # --- RIGHT ZONE: TRAINABLE ---
+    ax.add_patch(
+        patches.FancyBboxPatch((0.36, 0.17), 0.605, 0.67, boxstyle="round,pad=0.008,rounding_size=0.015", facecolor="#09151A", edgecolor=PALETTE.yellow, linewidth=1.5, linestyle="-")
+    )
+    ax.text(0.6625, 0.805, "2. PHẦN TỰ HUẤN LUYỆN (TRAINABLE — BỘ NÃO KIỂM DUYỆT)", ha="center", va="center", fontsize=10.2, fontweight="bold", color=PALETTE.yellow)
+    ax.text(0.6625, 0.768, "Cập nhật trọng số trên XD-Violence + Elsagate + Pornography-2k + Disturbed YT Kids", ha="center", va="center", fontsize=8.3, color=PALETTE.text)
+
+    # 4 Trainable stages (2x2 or horizontal 4 cards)
+    stages = [
+        (0.382, 0.535, "Tầng 1: Chiếu chuỗi", "$\\mathrm{Conv1D}$ + Linear Proj.\nĐồng bộ về chiều $d$", PALETTE.blue),
+        (0.678, 0.535, "Tầng 2: Hợp nhất chéo", "Causal Cross-Modal Attn\nHọc $W_Q, W_K, W_V$ + FFN", PALETTE.yellow),
+        (0.382, 0.245, "Tầng 3: Thời gian nhân quả", "1D Causal Conv / Transformer\nXâu chuỗi quá khứ–hiện tại", PALETTE.teal),
+        (0.678, 0.245, "Tầng 4: MIL Head (3 nhãn)", "Sigmoid + Top-K MIL Pooling\n+ Masked BCE Loss", PALETTE.red),
+    ]
+    cw, ch = 0.265, 0.175
+    for sx, sy, stitle, sbody, scol in stages:
+        ax.add_patch(patches.FancyBboxPatch((sx, sy), cw, ch, boxstyle="round,pad=0.006,rounding_size=0.012", facecolor=PALETTE.panel, edgecolor=scol, linewidth=1.3))
+        ax.text(sx + cw / 2, sy + ch - 0.038, stitle, ha="center", va="center", fontsize=9.8, fontweight="bold", color=scol)
+        ax.text(sx + cw / 2, sy + 0.058, sbody, ha="center", va="center", fontsize=8.6, color=PALETTE.text, linespacing=1.45)
+
+    # Flow arrows among the 4 trainable stages: 1 -> 2 -> 3 -> 4
+    ax.add_patch(patches.FancyArrowPatch((0.382 + cw + 0.005, 0.622), (0.673, 0.622), arrowstyle="-|>,head_length=5,head_width=3", color=PALETTE.yellow, linewidth=1.4))
+    ax.add_patch(
+        patches.FancyArrowPatch(
+            (0.678 + cw / 2, 0.530),
+            (0.382 + cw / 2, 0.426),
+            connectionstyle="arc3,rad=0.12",
+            arrowstyle="-|>,head_length=5,head_width=3",
+            color=PALETTE.teal,
+            linewidth=1.4,
+        )
+    )
+    ax.add_patch(patches.FancyArrowPatch((0.382 + cw + 0.005, 0.332), (0.673, 0.332), arrowstyle="-|>,head_length=5,head_width=3", color=PALETTE.red, linewidth=1.4))
+
+    # Bottom Callout
+    ax.add_patch(patches.FancyBboxPatch((0.035, 0.03), 0.93, 0.08, boxstyle="round,pad=0.005,rounding_size=0.01", facecolor=PALETTE.panel, edgecolor=PALETTE.teal, linewidth=1.1))
+    ax.text(
+        0.50,
+        0.07,
+        "Tóm gọn:   Frozen (VideoMAE / CLIP / AST) làm \"người phiên dịch thô\"   |   Trainable (Cross-Modal + Causal Temporal + MIL Head) học tiêu chuẩn rủi ro của đồ án",
+        ha="center",
+        va="center",
+        fontsize=9.0,
+        color=PALETTE.text,
+    )
+
+    return _save_figure(fig, "fig15_frozen_vs_trainable_split.png")
+
+
 def main() -> None:
     """Generate Causal Cross-Modal Attention and Look-ahead Buffering diagrams."""
     configure_matplotlib()
     p13 = draw_fig13_cross_modal_qkv_causal_mask()
     p14 = draw_fig14_online_avt_pipeline_and_lookahead()
+    p15 = draw_fig15_frozen_vs_trainable_split()
     print(f"Generated: {p13}")
     print(f"Generated: {p14}")
+    print(f"Generated: {p15}")
 
 
 if __name__ == "__main__":
