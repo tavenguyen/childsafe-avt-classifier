@@ -4,8 +4,10 @@ description: >
   Hướng dẫn sử dụng các thư viện Machine Learning & Deep Learning trong Python
   (PyTorch 2.x, Scikit-learn, Hugging Face transformers/accelerate/safetensors,
   faster-whisper và ONNX Runtime) để huấn luyện, đánh giá trên dữ liệu mất cân
-  bằng/đa nhãn và tối ưu suy luận an toàn. Dùng khi xây dựng training loop,
-  custom loss/pooling, evaluation/threshold calibration hoặc inference pipeline.
+  bằng/đa nhãn và tối ưu suy luận an toàn, bao gồm bẫy Transformer (mask
+  polarity, cross-modal attention, SDPA/BF16, AdamW param groups). Dùng khi xây
+  dựng training loop, custom loss/pooling, fine-tuning Transformer, evaluation
+  hoặc inference pipeline.
 ---
 
 # Python ML & Deep Learning Libraries
@@ -20,6 +22,7 @@ Skill này quy chuẩn kỹ thuật huấn luyện, đánh giá và suy luận a
 - Xây dựng pipeline tiền xử lý + cross-validation không rò rỉ dữ liệu bằng Scikit-learn.
 - Tính metric trên tập mất cân bằng (Macro PR-AUC, F-beta) và hiệu chuẩn ngưỡng quyết định trên `val`.
 - Tích hợp mô hình Hugging Face (`safetensors`), `faster-whisper` hoặc ONNX Runtime để suy luận ổn định.
+- Fine-tuning và tích hợp Transformer (encoder, decoder, VideoMAE/MulT cross-modal attention).
 
 ### Không dùng hoặc cần phối hợp skill khác
 
@@ -70,6 +73,8 @@ Skill này quy chuẩn kỹ thuật huấn luyện, đánh giá và suy luận a
 - **Không biến nhãn `unknown`/`pending` thành `0`**: Luôn truyền `valid_mask` vào loss và metric để không tạo nhãn âm giả.
 - **Không quên `model.eval()` và `torch.inference_mode()`**: Thiếu hai bước này làm sai hành vi `Dropout`/`BatchNorm` và tốn VRAM giữ graph.
 - **Không tune ngưỡng hoặc chọn checkpoint tốt nhất trực tiếp trên `test`**: Mọi quyết định chọn ngưỡng/hyperparameter chỉ làm trên `val`.
+- **Không đảo ngược cực mask hoặc để cả hàng `key_padding_mask=True` khi dùng `MultiheadAttention`**: `nn.MultiheadAttention` quy ước `True = bỏ qua` (ngược với `attention_mask` của HF); phải guard mẫu thiếu toàn bộ modality để tránh `softmax(-inf) -> NaN`.
+- **Không đặt `weight_decay` lên `bias`/`LayerNorm` hoặc quên `use_cache=False` khi bật gradient checkpointing**: Tách param groups rõ ràng trong `AdamW` và tắt KV cache trước khi bật checkpointing.
 
 ## Bảng tra cứu nhanh
 
@@ -82,6 +87,8 @@ Skill này quy chuẩn kỹ thuật huấn luyện, đánh giá và suy luận a
 | Chia cross-validation dữ liệu video/nhóm | `StratifiedGroupKFold` với `groups=video_id` trong `Pipeline` |
 | Đánh giá & chọn ngưỡng dữ liệu lệch lớp | Macro PR-AUC + chọn ngưỡng tối ưu F-beta trên `val` |
 | Lưu & nạp trọng số mô hình an toàn | `safetensors` hoặc `torch.load(..., map_location=device, weights_only=True)` |
+| Cross-modal attention chống `NaN` khi thiếu modality | Đảo cực `~hf_mask.bool()`, guard all-masked row + zero-out trước residual |
+| Tối ưu fine-tuning Transformer | `AdamW` `weight_decay=0` cho `ndim<2`/`LayerNorm`/`bias`, `sdpa` + `bfloat16` |
 
 ### Mẫu tổng hợp nhanh (PyTorch 2.x Inference & Masked Loss Contract)
 
@@ -104,6 +111,7 @@ def masked_bce_loss(
 ## Checklist xác minh nhanh
 
 - [ ] Có test nhỏ kiểm tra `masked_bce_with_logits` ra `0.0` không `NaN` khi `valid_mask` toàn `False` hoặc `targets` chứa `NaN` ở vị trí bị mask.
+- [ ] Nếu dùng Transformer/Cross-Modal Attention: đã test `key_padding_mask` đúng cực và không sinh `NaN` khi một mẫu bị mask toàn bộ modality.
 - [ ] Training step chạy qua 1 batch kiểm tra không lỗi `GradScaler` / `unscale_` / shape mismatch.
 - [ ] Không có rò rỉ `test` vào scaler hoặc threshold calibration.
 - [ ] Artifact model nạp lại được bằng `weights_only=True` hoặc `safetensors` và chạy inference trong `torch.inference_mode()`.
@@ -118,3 +126,4 @@ uv run pytest -q
 
 - [references/pytorch-training-and-losses.md](references/pytorch-training-and-losses.md): Seeding tái lập cho `DataLoader`, modern PyTorch 2.x AMP + `GradScaler` + gradient accumulation, `masked_bce_with_logits`, `mil_topk_pooling`, safe checkpointing và inference.
 - [references/sklearn-hf-and-eval.md](references/sklearn-hf-and-eval.md): `Pipeline` + `ColumnTransformer` + `StratifiedGroupKFold`, Macro PR-AUC có mask + calibration ngưỡng F-beta trên `val`, Hugging Face (`revision` + `safetensors`), `faster-whisper` và ONNX Runtime.
+- [references/transformer-best-practices.md](references/transformer-best-practices.md): Bẫy phân cực mask & all-masked `NaN` (`SafeCrossModalAttention`), pooling/padding side & VideoMAE/ViT positional constraints, `AdamW` param groups & Pre-LN, `SDPA`/`FlashAttention-2`, `bfloat16`/`finfo.min` và `use_cache=False`.
