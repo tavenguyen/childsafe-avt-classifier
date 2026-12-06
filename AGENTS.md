@@ -33,6 +33,7 @@ Hướng dẫn cho agent khi làm việc trong workspace `/usr/src/app`.
 | `python-frameworks` | Dựng FastAPI + Pydantic v2, `pydantic-settings`, Typer CLI, SQLAlchemy 2.0 async, test `httpx` | Dùng `lifespan`, `ASGITransport`, `Semaphore` + `timeout` khi serving ML |
 | `python-data-science` | EDA, tiền xử lý bảng/manifest bằng NumPy, Pandas 2.x, Polars, DuckDB, Matplotlib/Seaborn | Bật CoW, giữ `NA`/`null` cho nhãn chưa gán, chống data leakage; phối hợp `dataset-audit` |
 | `python-ml-libraries` | Huấn luyện/đánh giá PyTorch 2.x, Scikit-learn, Hugging Face, `faster-whisper`, ONNX Runtime | Masked loss cho nhãn `unknown`, Macro PR-AUC/F-beta, `safetensors`/`weights_only=True` |
+| `python-secure-coding` | Lập trình Python an toàn theo OWASP/CWE: injection, deserialization, path/archive, SSRF, crypto/secrets, ReDoS và SAST | Phối hợp `python-anti-patterns` khi review; chạy Ruff `S`, `bandit`, `pip-audit` |
 
 ## Quy tắc định tuyến
 
@@ -48,6 +49,7 @@ Hướng dẫn cho agent khi làm việc trong workspace `/usr/src/app`.
 10. Dựng API service, ML serving, CLI hoặc DB async → `python-frameworks`.
 11. EDA, xử lý bảng/manifest lớn hoặc vẽ biểu đồ → `python-data-science` (kèm `dataset-audit` khi kiểm tra manifest huấn luyện).
 12. Viết training loop, custom loss, evaluation/calibration hoặc inference runtime ML → `python-ml-libraries`.
+13. Xử lý input ngoài, `subprocess`, deserialization/checkpoint, path/archive, outbound HTTP/SSRF, secrets/crypto hoặc review bảo mật Python → `python-secure-coding` (+ `python-anti-patterns`).
 
 ## Quy ước output
 
