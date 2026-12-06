@@ -87,7 +87,7 @@ def _save_figure(fig: plt.Figure, filename: str) -> Path:
 
 
 def draw_fig4_preprocessing_pipeline(raw_img: Image.Image) -> Path:
-    """Visualize the 3-step normalization pipeline from raw stream to 224x224 tensor."""
+    """Visualize the 3-step normalization pipeline from raw stream to 224x224 tensor (3B1B style)."""
     resized_img = resize_short_side(raw_img, short_side=256)
     cropped_img, (left, top, right, bottom) = center_crop(resized_img, size=224)
     norm_arr = normalize_image(cropped_img)
@@ -96,7 +96,7 @@ def draw_fig4_preprocessing_pipeline(raw_img: Image.Image) -> Path:
     fig.text(
         0.5,
         0.95,
-        "Mô phỏng quy trình chuẩn hóa khung hình YouTube về đầu vào 224 × 224",
+        "Mô phỏng quy trình chuẩn hóa khung hình YouTube về đầu vào $224 \\times 224$",
         ha="center",
         va="top",
         fontsize=15.5,
@@ -106,30 +106,30 @@ def draw_fig4_preprocessing_pipeline(raw_img: Image.Image) -> Path:
     fig.text(
         0.5,
         0.90,
-        f"Ảnh mẫu gốc ({raw_img.width}×{raw_img.height})  →  Resize cạnh ngắn 256px ({resized_img.width}×{resized_img.height})  →  Center Crop (224×224)  →  Normalize",
+        f"Ảnh mẫu gốc (${raw_img.width}\\times{raw_img.height}$)  $\\rightarrow$  Resize cạnh ngắn $256\\text{{px}}$ (${resized_img.width}\\times{resized_img.height}$)  $\\rightarrow$  Center Crop ($224\\times224$)  $\\rightarrow$  Normalize",
         ha="center",
         va="top",
         fontsize=10.5,
+        fontweight="normal",
         color=PALETTE.blue,
     )
 
-    # 3 image axes + 1 arrow overlay
     ax1 = fig.add_axes([0.04, 0.22, 0.27, 0.56])
     ax2 = fig.add_axes([0.365, 0.22, 0.27, 0.56])
     ax3 = fig.add_axes([0.69, 0.22, 0.27, 0.56])
 
     # Step 1: Raw / Low-bitrate stream selection
     ax1.imshow(raw_img)
-    ax1.set_title("Bước 1: Chọn stream thấp (360p/480p)", fontsize=11, fontweight="bold", color=PALETTE.yellow, pad=10)
+    ax1.set_title("Bước 1: Chọn stream thấp (360p/480p)", fontsize=10.8, fontweight="bold", color=PALETTE.yellow, pad=10)
     ax1.set_xticks([])
     ax1.set_yticks([])
     for spine in ax1.spines.values():
         spine.set_edgecolor(PALETTE.grid)
-        spine.set_linewidth(1.5)
+        spine.set_linewidth(1.2)
     ax1.text(
         0.5,
         -0.10,
-        f"Khung hình gốc: {raw_img.width}×{raw_img.height} px\nƯu tiên 360p/480p thay 1080p để tải & decode nhanh",
+        f"Khung hình gốc: ${raw_img.width}\\times{raw_img.height}\\text{{ px}}$\nƯu tiên $360\\text{{p}}/480\\text{{p}}$ thay $1080\\text{{p}}$ để tải & decode nhanh",
         transform=ax1.transAxes,
         ha="center",
         va="top",
@@ -140,7 +140,6 @@ def draw_fig4_preprocessing_pipeline(raw_img: Image.Image) -> Path:
 
     # Step 2: Resize short=256 + Center Crop 224x224 overlay
     ax2.imshow(resized_img)
-    # Darken cropped-out left/right margins
     if left > 0:
         ax2.add_patch(patches.Rectangle((0, 0), left, resized_img.height, facecolor="#000000", alpha=0.58, linewidth=0))
         ax2.add_patch(
@@ -166,18 +165,18 @@ def draw_fig4_preprocessing_pipeline(raw_img: Image.Image) -> Path:
             )
         )
     ax2.add_patch(
-        patches.Rectangle((left, top), 224, 224, fill=False, edgecolor=PALETTE.yellow, linewidth=2.2, linestyle="-")
+        patches.Rectangle((left, top), 224, 224, fill=False, edgecolor=PALETTE.yellow, linewidth=1.8, linestyle="-")
     )
-    ax2.set_title("Bước 2: Resize 256px & Center Crop", fontsize=11, fontweight="bold", color=PALETTE.green, pad=10)
+    ax2.set_title("Bước 2: Resize $256\\text{px}$ & Center Crop", fontsize=10.8, fontweight="bold", color=PALETTE.green, pad=10)
     ax2.set_xticks([])
     ax2.set_yticks([])
     for spine in ax2.spines.values():
         spine.set_edgecolor(PALETTE.green)
-        spine.set_linewidth(1.5)
+        spine.set_linewidth(1.2)
     ax2.text(
         0.5,
         -0.10,
-        f"Cạnh ngắn = 256px ({resized_img.width}×{resized_img.height})\nCắt vùng trung tâm 224×224 (viền vàng)",
+        f"Cạnh ngắn $= 256\\text{{px}}$ (${resized_img.width}\\times{resized_img.height}$)\nCắt vùng trung tâm $224\\times224$ (viền vàng)",
         transform=ax2.transAxes,
         ha="center",
         va="top",
@@ -188,16 +187,16 @@ def draw_fig4_preprocessing_pipeline(raw_img: Image.Image) -> Path:
 
     # Step 3: Cropped 224x224 + Normalize stats
     ax3.imshow(cropped_img)
-    ax3.set_title("Bước 3: Normalize → Tensor đầu vào", fontsize=11, fontweight="bold", color=PALETTE.blue, pad=10)
+    ax3.set_title("Bước 3: Normalize $\\rightarrow$ Tensor đầu vào", fontsize=10.8, fontweight="bold", color=PALETTE.blue, pad=10)
     ax3.set_xticks([])
     ax3.set_yticks([])
     for spine in ax3.spines.values():
         spine.set_edgecolor(PALETTE.blue)
-        spine.set_linewidth(1.8)
+        spine.set_linewidth(1.3)
     ax3.text(
         0.5,
         -0.10,
-        f"Pixel [0, 255] → [{norm_arr.min():.2f}, +{norm_arr.max():.2f}]\nGhép 16 frames → Tensor (3, 16, 224, 224)",
+        f"Pixel $[0, 255] \\rightarrow [{norm_arr.min():.2f}, +{norm_arr.max():.2f}]$\nGhép $16$ frames $\\rightarrow$ Tensor $(3, 16, 224, 224)$",
         transform=ax3.transAxes,
         ha="center",
         va="top",
@@ -206,10 +205,32 @@ def draw_fig4_preprocessing_pipeline(raw_img: Image.Image) -> Path:
         linespacing=1.4,
     )
 
-    # Connecting arrows between steps
-    arrow_style = dict(arrowstyle="-|>,head_length=6,head_width=4", color=PALETTE.blue, lw=2.0)
-    fig.add_artist(patches.FancyArrowPatch((0.318, 0.50), (0.358, 0.50), transform=fig.transFigure, **arrow_style))
-    fig.add_artist(patches.FancyArrowPatch((0.643, 0.50), (0.683, 0.50), transform=fig.transFigure, **arrow_style))
+    # Projection lines from Center Crop box in Step 2 to Step 3
+    for (crop_xy, dst_xy) in [((right, top), (0, 0)), ((right, bottom), (0, 224))]:
+        fig.add_artist(
+            patches.ConnectionPatch(
+                xyA=crop_xy,
+                coordsA=ax2.transData,
+                xyB=dst_xy,
+                coordsB=ax3.transData,
+                linestyle="--",
+                color=PALETTE.yellow,
+                linewidth=1.1,
+                alpha=0.7,
+            )
+        )
+
+    # Connecting arrow between Step 1 and Step 2
+    fig.add_artist(
+        patches.FancyArrowPatch(
+            (0.318, 0.50),
+            (0.358, 0.50),
+            transform=fig.transFigure,
+            arrowstyle="-|>,head_length=5.5,head_width=3.5",
+            color=PALETTE.blue,
+            lw=1.8,
+        )
+    )
 
     return _save_figure(fig, "fig4_preprocessing_224x224_pipeline.png")
 
