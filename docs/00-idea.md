@@ -218,6 +218,8 @@ Khi suy luận, chỉ đệm số 0 là chưa đủ: mô hình sẽ nhầm "khô
 
 Tín hiệu hình ảnh và âm thanh thường không diễn ra đồng thời từng mili-giây: tiếng la hét có thể vang lên trước hoặc sau khung hình tương ứng trong một khoảng thời gian ngắn. Khối hợp nhất sử dụng cơ chế chú ý chéo (Cross-Modal Attention) để các luồng tự căn chỉnh và trao đổi thông tin qua lại theo chuỗi thời gian, thay vì ghép cứng các đặc trưng cùng chỉ số khung hình. MulT [P2] là tham chiếu cho việc hợp nhất chuỗi đa phương thức chưa căn chỉnh.
 
+Để chạy trực tuyến (online) trên trình duyệt mà không phải chờ dữ liệu tương lai, hệ thống khóa việc nhìn trước tương lai bằng hai kỹ thuật: **Causal Attention Masking** (gán $-\infty$ cho các ô tương lai $j > i$ trước Softmax) và **1D Causal Convolution + Knowledge Distillation** (mạng Student chỉ đệm trái quá khứ $[t-k, \dots, t]$, học từ mạng Teacher nhìn toàn cục offline). Chi tiết 4 bước, động lực kiểm chứng chéo và nguyên nhân lệch pha xem tại [03-cross-modal-attention.md](docs/concepts/architecture/03-cross-modal-attention.md).
+
 ### 3.7 Ma trận giám sát của các nguồn dữ liệu
 
 | Nguồn | Quy mô | Miền | Violence | Disturbing/Horror | NSFW/Sexual | Toxic | Trạng thái |
@@ -391,7 +393,7 @@ Mục tiêu của bước 1 và 2 là tạo ra một khe thời gian đủ để
 
 Trong quá trình phát, Extension liên tục gửi các phân đoạn buffer nằm trước thời điểm phát hiện tại 5 đến 10 giây về Backend API để dự đoán. Kết quả sau đó được ghi vào hàng đợi thực thi (Queue), gắn với mốc thời gian của cửa sổ, để kích hoạt hành động đúng lúc con trỏ phát chạm mốc đó.
 
-Hệ quả trực tiếp: độ trễ end-to-end của một vòng gửi — nhận — quyết định phải nhỏ hơn khoảng nhìn trước. Nếu không, hàng đợi sẽ luôn hành động muộn hơn thời điểm cần thiết. Ràng buộc này áp dụng cho cả nhánh Transcript: ASR và classifier văn bản phải hoàn tất trong cùng khoảng nhìn trước.
+Hệ quả trực tiếp: độ trễ end-to-end của một vòng gửi — nhận — quyết định phải nhỏ hơn khoảng nhìn trước. Nếu không, hàng đợi sẽ luôn hành động muộn hơn thời điểm cần thiết. Ràng buộc này áp dụng cho cả nhánh Transcript: ASR và classifier văn bản phải hoàn tất trong cùng khoảng nhìn trước. Nhờ cơ chế **Look-ahead Buffering** chạy đón đầu (ví dụ người xem ở `15s`, Extension gửi đoạn `[20s–25s]` từ buffer tải sẵn `25s–30s`), lệnh Hard Block có thể khóa đứng video trước thời điểm cảnh độc hại hiển thị (chi tiết xem tại [04-look-ahead-buffering.md](docs/concepts/architecture/04-look-ahead-buffering.md)).
 
 ### 5.6 Dòng thời gian xử lý một video
 
