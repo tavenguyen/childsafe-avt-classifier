@@ -116,6 +116,8 @@ Bài toán được phát biểu là phân loại đa nhãn (multi-label classif
 | Âm thanh phi ngôn ngữ | Âm thanh không phải lời thoại | Tiếng la hét, tiếng súng nổ, nhạc nền rùng rợn | Bổ trợ và xác nhận ngữ cảnh nguy hiểm |
 | Lời thoại | Văn bản chuyển từ giọng nói, có dấu thời gian cấp từ | Chửi thề, ngôn từ thô tục, lời đe doạ | Nguồn duy nhất cho nhãn ngôn từ độc hại |
 
+Chi tiết quy trình xử lý nhánh âm thanh phi ngôn ngữ ($16\text{ kHz}$ $\rightarrow$ Log-Mel Spectrogram $\rightarrow$ `1 × 768`) và tiêu chí Benchmark chọn Audio Encoder (AST, CLAP, VGGish, Whisper) xem tại [02-audio-log-mel-and-encoder-benchmark.md](docs/concepts/architecture/02-audio-log-mel-and-encoder-benchmark.md).
+
 ### 2.3 Bốn nhãn rủi ro đầu ra
 
 | Nhãn | Nội dung | Luồng phát hiện | Trạng thái phủ sóng | Mức phản ứng |

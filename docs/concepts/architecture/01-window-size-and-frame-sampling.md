@@ -167,6 +167,19 @@ Con số **3** trong `16 × 3 × 224 × 224` là **3 kênh màu RGB (Red, Green,
 
 ![Minh họa 3D Tensor 16x3x224x224 và 3 lớp màu RGB](./assets/fig6_tensor_16x3x224x224_3d.png)
 
+### 5.6 Biến đổi kích thước Tensor qua hai nhánh VideoMAE và CLIP/SigLIP
+
+Sau bước tiền xử lý, cửa sổ video trở thành khối tensor chung kích thước `16 × 3 × 224 × 224` và đi song song vào hai nhánh thị giác:
+
+| Nhánh | Kích thước đầu vào | Đầu ra trung gian | Phép gom (Pooling) | Đầu ra cuối của cửa sổ |
+|---|---|---|---|---|
+| **VideoMAE (Chuyển động)** | `16 × 3 × 224 × 224` (hoặc `3 × 16 × 224 × 224`) | — | Nội tại trong mô hình | **`1 × 768`** (đại diện chuyển động) |
+| **CLIP / SigLIP (Ngữ nghĩa tĩnh)** | `N_CLIP × 3 × 224 × 224` | `N_CLIP × 768` (mỗi ảnh 1 vector 768 chiều) | **Mean Pooling** theo trục khung hình ($\frac{1}{N_{\text{CLIP}}}\sum v_i$) | **`1 × 768`** (đại diện ngữ nghĩa tĩnh) |
+
+Điểm cần lưu ý để tránh nhầm lẫn: **CLIP/SigLIP xử lý từng ảnh độc lập**, nên đầu ra ngay sau encoder là $N_{\text{CLIP}}$ vector 768 chiều chứ chưa phải 1 vector duy nhất. Phép **Mean Pooling** (lấy trung bình cộng theo chiều khung hình) giúp nén $N_{\text{CLIP}}$ vector này về cùng kích thước `1 × 768` để đồng bộ với nhánh VideoMAE trước khi đi qua tầng hợp nhất đa phương thức với Audio.
+
+![Sơ đồ biến đổi kích thước Tensor qua VideoMAE và CLIP/SigLIP](./assets/fig7_dual_branch_tensor_flow.png)
+
 ---
 
 ## 6. Điểm cần kiểm chứng thực nghiệm
