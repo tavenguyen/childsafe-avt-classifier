@@ -28,6 +28,11 @@ Hướng dẫn cho agent khi làm việc trong workspace `/usr/src/app`.
 | `clean-code` | Viết code mới, refactor, xử lý code smell | Có thang điểm 0–10; đọc `references/` khi cần chi tiết |
 | `caveman-commit` | Sinh commit message | Conventional Commits; skill chỉ sinh message, agent tự chạy `git commit` (không push) |
 | `humanizer-vi` | Soát/sửa văn phong AI cho tiểu luận, báo cáo, tóm tắt paper, README | Hỏi mode trước khi sửa (soát / sửa nhẹ / viết lại); giữ fact, citation, thuật ngữ; không auto-apply. Dùng cùng upstream `humanizer` (blader) |
+| `python-core-idioms` | Viết/chuẩn hoá code Core Python (Python 3.10–3.13): data model, iterators, typing, decorators, concurrency | Tập trung mẫu Pythonic tích cực; đối chiếu `python-anti-patterns` khi review |
+| `python-oop-modules` | Thiết kế class, `dataclass`, `Protocol`/`ABC`, composition, DI và kiến trúc `src/` layout | Tránh Java-ization và circular import; giữ `__init__.py` mỏng |
+| `python-frameworks` | Dựng FastAPI + Pydantic v2, `pydantic-settings`, Typer CLI, SQLAlchemy 2.0 async, test `httpx` | Dùng `lifespan`, `ASGITransport`, `Semaphore` + `timeout` khi serving ML |
+| `python-data-science` | EDA, tiền xử lý bảng/manifest bằng NumPy, Pandas 2.x, Polars, DuckDB, Matplotlib/Seaborn | Bật CoW, giữ `NA`/`null` cho nhãn chưa gán, chống data leakage; phối hợp `dataset-audit` |
+| `python-ml-libraries` | Huấn luyện/đánh giá PyTorch 2.x, Scikit-learn, Hugging Face, `faster-whisper`, ONNX Runtime | Masked loss cho nhãn `unknown`, Macro PR-AUC/F-beta, `safetensors`/`weights_only=True` |
 
 ## Quy tắc định tuyến
 
@@ -38,6 +43,11 @@ Hướng dẫn cho agent khi làm việc trong workspace `/usr/src/app`.
 5. Sinh commit message → `caveman-commit`; chạy `git commit` sau khi xong việc, không chạy `git push`.
 6. Khi hai skill chồng lấn: `clean-code` cho *viết/refactor*, `code-review-excellence` cho *review*.
 7. Soát/sửa văn phong tài liệu học tập → `humanizer` + `humanizer-vi`; hỏi mode (soát / sửa nhẹ / viết lại) trước khi sửa.
+8. Viết/tối ưu code Core Python → `python-core-idioms` (+ `clean-code` khi cần refactor).
+9. Thiết kế class, interface hoặc tổ chức package `src/` → `python-oop-modules`.
+10. Dựng API service, ML serving, CLI hoặc DB async → `python-frameworks`.
+11. EDA, xử lý bảng/manifest lớn hoặc vẽ biểu đồ → `python-data-science` (kèm `dataset-audit` khi kiểm tra manifest huấn luyện).
+12. Viết training loop, custom loss, evaluation/calibration hoặc inference runtime ML → `python-ml-libraries`.
 
 ## Quy ước output
 
