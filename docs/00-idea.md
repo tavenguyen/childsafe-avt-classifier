@@ -103,7 +103,7 @@ Các giới hạn kỹ thuật khác — DRM, điều khoản sử dụng nền 
 Bài toán được phát biểu là phân loại đa nhãn (multi-label classification) theo từng cửa sổ thời gian (window-level). Hệ thống không phân loại toàn bộ video trong một lần, cũng không dự đoán ở cấp khung hình.
 
 - Một video được cắt thành các cửa sổ trượt, ký hiệu `W_t`.
-- Mỗi cửa sổ gồm `N` khung hình cố định (ví dụ 16), đoạn âm thanh tương ứng và khoảng transcript phủ cùng mốc thời gian.
+- Mỗi cửa sổ gồm `N` khung hình cố định (ví dụ `16` khung hình $224 \times 224$ cho VideoMAE và `N_CLIP` khung hình tái sử dụng cho nhánh tĩnh), đoạn âm thanh tương ứng và khoảng transcript phủ cùng mốc thời gian. Chi tiết chọn $W \in [2\text{s}, 6\text{s}]$, `N_CLIP`, chuẩn hóa $224 \times 224$ và công cụ Benchmark tối ưu $(W, N_{\text{CLIP}})$ xem tại [01-window-size-and-frame-sampling.md](docs/concepts/architecture/01-window-size-and-frame-sampling.md).
 - Mô hình trả về vector `p = (p_violence, p_disturbing, p_nsfw, p_toxic)`, trong đó mỗi thành phần là xác suất độc lập qua hàm kích hoạt Sigmoid.
 - Cửa sổ được coi là an toàn khi `p_i < τ_i` với mọi nhãn `i` đang ở trạng thái `active`.
 - Video chỉ được coi là an toàn khi mọi cửa sổ đã kiểm tra đều an toàn trong phạm vi các nhãn đang phủ.
@@ -671,7 +671,7 @@ Ghi chú: ý tưởng gốc không chỉ định [P3] làm backbone; đây là t
 | A-02 | Ngưỡng `τ_i` và ràng buộc False Positive cụ thể là bao nhiêu? | Quyết định tỉ lệ chặn nhầm và độ nhạy | Hiệu chỉnh trên validation, báo cáo theo từng thể loại |
 | A-03 | Tạm dừng 1–2 giây có thắng được race với autoplay của trình phát? | Safe Start có thể không kịp che khung hình đầu | Đo trên Chrome và YouTube; phương án dự phòng là phủ lớp che ngay từ khung đầu |
 | A-04 | Trích phân đoạn qua MSE/DASH có vướng DRM (EME/Widevine)? | Không lấy được khung hình từ nội dung được bảo vệ | Khảo sát giới hạn kỹ thuật; giới hạn phạm vi ở nội dung không DRM |
-| A-05 | Throughput GPU và chi phí trên mỗi giờ video? | Tính khả thi kinh tế của backend | Benchmark với 16 khung hình mỗi cửa sổ |
+| A-05 | Throughput GPU và chi phí trên mỗi giờ video? | Tính khả thi kinh tế của backend | Dùng công cụ Benchmark (Macro PR-AUC và hệ số tải $T_{\text{total}}/W$) để tìm cặp $(W, N_{\text{CLIP}})$ tối ưu với 16 khung hình mỗi cửa sổ |
 | A-06 | Phân biệt bạo lực trong trò chơi điện tử với bạo lực người thật? | Nhãn Violence có thể quá rộng | Bổ sung nhãn con hoặc dùng metadata thể loại làm ngữ cảnh |
 | A-07 | Phụ đề là track có sẵn hay ghi cứng vào hình? | Soft Intervention cần che đúng vùng phụ đề | Ưu tiên track phụ đề; dùng OCR khi phụ đề ghi cứng |
 | A-08 | Đánh giá window-level thế nào khi huấn luyện chỉ có nhãn cấp video? | Không đo được F2 theo cửa sổ nếu thiếu ground truth thời gian | Dùng tập test có mốc thời gian; báo cáo song song chỉ số cấp video |
