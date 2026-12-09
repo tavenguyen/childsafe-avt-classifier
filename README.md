@@ -2,12 +2,15 @@
 
 # ChildSafe AVT Classifier
 
-Real-time browser-based detection and blocking of child-unsafe video content, combining three streams (**Audio – Visual – Transcript**) with a **Look-ahead Buffering** sliding-window pipeline.
+Research notes and system design for filtering unsafe video content on web browsers in real time. Instead of scanning an entire video upfront, the browser extension sends short look-ahead buffer windows to a backend GPU service and blocks harmful segments before playback reaches them.
 
-## Architecture Overview
+## How the pipeline works
 
-- **Audio-Visual Branch (trainable fusion):** VideoMAE (`16 × 3 × 224 × 224`) + CLIP/SigLIP (`N_CLIP × 3 × 224 × 224`) + Audio Encoder (`16 kHz` Log-Mel Spectrogram) fused via **Causal Cross-Modal Attention**, with **Top-K MIL Pooling** and **Masked BCE Loss** across three high-severity labels (`Violence`, `Disturbing/Horror`, `NSFW/Sexual`).
-- **Transcript Branch (parallel):** `faster-whisper` (ASR with word-level timestamps) + toxic text classifier for `Toxic Speech`.
+The model runs two parallel paths on each sliding window:
+
+The **Audio-Visual path** freezes pretrained encoders — VideoMAE (`16 × 3 × 224 × 224`), CLIP/SigLIP (`N_CLIP × 3 × 224 × 224`), and an audio encoder on `16 kHz` Log-Mel spectrograms — and trains a **Causal Cross-Modal Attention** fusion head with Top-K MIL pooling and Masked BCE loss for `Violence`, `Disturbing/Horror`, and `NSFW/Sexual`.
+
+The **Transcript path** runs `faster-whisper` for word-level timestamps followed by a toxic text classifier to flag `Toxic Speech`.
 
 ## Documentation (Vietnamese)
 
@@ -23,7 +26,7 @@ Real-time browser-based detection and blocking of child-unsafe video content, co
 ## Datasets & Citations
 
 > [!IMPORTANT]
-> **Copyright & Data Access Protection:** All four research datasets listed below are stored privately for research purposes only, **are not redistributed in this public repository**, and are excluded via [.gitignore](.gitignore). Please request access directly from the original authors before reusing any data.
+> **Data privacy & copyright:** This repository does not host raw videos, audio tracks, extracted feature tensors, or original label files. All four datasets below are kept offline for research only and blocked by [.gitignore](.gitignore). Contact the original authors directly if you need access to the data.
 
 ### 1. XD-Violence
 

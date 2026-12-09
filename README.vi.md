@@ -2,12 +2,15 @@
 
 # ChildSafe AVT Classifier
 
-Hệ thống phát hiện và ngăn chặn nội dung video không an toàn cho trẻ em trên trình duyệt theo thời gian thực, kết hợp ba luồng **Audio – Visual – Transcript** với cơ chế cửa sổ trượt đón đầu (**Look-ahead Buffering**).
+Tài liệu nghiên cứu và thiết kế hệ thống lọc video không an toàn cho trẻ em ngay trên trình duyệt. Thay vì tải cả video về mới quét, extension cắt các cửa sổ đệm nằm trước con trỏ phát gửi lên backend để chấm điểm và chặn kịp trước khi khung hình nguy hiểm hiện ra.
 
-## Tổng quan kiến trúc
+## Cách hệ thống xử lý
 
-- **Luồng Audio-Visual (tự huấn luyện):** VideoMAE (`16 × 3 × 224 × 224`) + CLIP/SigLIP (`N_CLIP × 3 × 224 × 224`) + Audio Encoder (`16 kHz` Log-Mel Spectrogram) hợp nhất qua **Causal Cross-Modal Attention**, phân loại đa nhãn với **Top-K MIL Pooling** và **Masked BCE Loss** cho 3 nhãn nặng (`Violence`, `Disturbing/Horror`, `NSFW/Sexual`).
-- **Luồng Transcript (song song):** `faster-whisper` (ASR có word-level timestamps) + toxic text classifier cho nhãn `Toxic Speech`.
+Mỗi cửa sổ trượt đi qua hai nhánh song song:
+
+Nhánh **Audio-Visual** giữ nguyên (đóng băng) các encoder tiền huấn luyện — VideoMAE (`16 × 3 × 224 × 224`), CLIP/SigLIP (`N_CLIP × 3 × 224 × 224`) và encoder âm thanh trên phổ Log-Mel `16 kHz` — rồi tự huấn luyện khối **Causal Cross-Modal Attention** cùng Top-K MIL pooling và Masked BCE loss cho ba nhãn `Violence`, `Disturbing/Horror`, `NSFW/Sexual`.
+
+Nhánh **Transcript** chạy `faster-whisper` lấy mốc thời gian cấp từ, sau đó đưa qua bộ phân loại văn bản độc hại để bắt nhãn `Toxic Speech`.
 
 ## Tài liệu kỹ thuật
 
@@ -23,7 +26,7 @@ Hệ thống phát hiện và ngăn chặn nội dung video không an toàn cho 
 ## Datasets & Citations
 
 > [!IMPORTANT]
-> **Bảo vệ bản quyền & quyền truy cập dữ liệu:** Toàn bộ 4 bộ dữ liệu huấn luyện dưới đây được lưu trữ riêng tư để phục vụ nghiên cứu, **không được tải lên repository công khai** và bị chặn bởi [.gitignore](.gitignore). Vui lòng liên hệ hoặc xin quyền trực tiếp từ các tác giả gốc nếu sử dụng lại dữ liệu.
+> **Bảo vệ bản quyền & dữ liệu:** Repo này không chứa video, âm thanh, tensor đặc trưng hay file nhãn gốc. Dữ liệu từ 4 bộ sưu tập dưới đây chỉ lưu cục bộ để nghiên cứu và được chặn bởi [.gitignore](.gitignore). Liên hệ trực tiếp tác giả gốc nếu bạn cần xin quyền sử dụng dữ liệu.
 
 ### 1. XD-Violence
 
