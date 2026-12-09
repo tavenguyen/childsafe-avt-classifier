@@ -67,6 +67,7 @@ Hướng dẫn cho agent khi làm việc trong workspace `/usr/src/app`.
 - Không bịa API, số liệu hay kết quả; đánh dấu `[?]` khi chưa kiểm chứng.
 - Được chạy `git add` và `git commit` sau khi viết xong thay đổi. Không chạy `git push`, `git commit --amend`, `git rebase` — push do người dùng tự làm.
 - Không đọc, ghi hoặc gửi secrets, token, nội dung `.env` ra ngoài.
+- Không commit hoặc đẩy lên repo công khai dữ liệu thô (`.mp4`, `.wav`), tensor trích xuất (`.pt`, `.npy`) hay file nhãn gốc của 4 bộ dữ liệu nghiên cứu (đã chặn trong `.gitignore`; xem `docs/datasets-and-citations.md`).
 - Trước khi dùng skill mới hoặc sau khi cập nhật: đọc lại `SKILL.md` và kiểm tra thay đổi.
 - Không tự cài global; mọi skill giữ trong `.agents/skills/` của project.
 - Humanizer chỉ chạy khi được gọi; không tự sửa chat hay tài liệu khác.

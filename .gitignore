@@ -1,0 +1,48 @@
+# Raw datasets and extracted features (copyrighted / restricted access)
+data/
+datasets/
+raw_videos/
+features/
+checkpoints/
+weights/
+cache/
+
+# Media, tensor, and archive files
+*.mp4
+*.mkv
+*.avi
+*.mov
+*.webm
+*.wav
+*.mp3
+*.flac
+*.pt
+*.pth
+*.npy
+*.npz
+*.safetensors
+*.zip
+*.tar.gz
+*.7z
+
+# Dataset-specific metadata, splits, and ground-truth files
+groundtruth_videos.json
+elsagate_related_videos.json
+other_child_related_videos.json
+random_videos.json
+popular_videos.json
+s*_positive_*.txt
+s*_negative_*.txt
+vPorn*.mp4
+vNonPorn*.mp4
+
+# Environment, Python cache, and notebook artifacts
+.env
+.env.*
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.ipynb_checkpoints/
+.pytest_cache/
+.ruff_cache/

@@ -57,7 +57,7 @@ scope: "Ý tưởng nghiên cứu; đặc tả bài toán, dữ liệu, đánh g
 - **Hai nhóm nội dung.** Nội dung trá hình nhắm trẻ em (Disturbing, tiêu biểu là Elsagate) và nội dung hạn chế độ tuổi nói chung (Restricted) mà trẻ có thể vô tình bấm vào.
 - **Đầu ra.** Bốn xác suất độc lập qua Sigmoid — Bạo lực, Kinh dị/Ám ảnh, Nội dung nhạy cảm, Ngôn từ độc hại — tính theo từng cửa sổ thời gian. Một cửa sổ chỉ được coi là an toàn trong phạm vi các nhãn đang kích hoạt.
 - **Kiến trúc AI.** Hai luồng song song: luồng Audio-Visual tự huấn luyện cho ba nhãn nặng; luồng Transcript dùng faster-whisper và classifier văn bản độc hại cho nhãn Toxic Speech.
-- **Dữ liệu.** XD-Violence (4.754 video, 217 giờ) và Pornography-2k (2.000 video, 140 giờ) đã có; Elsagate (1.396 + 1.898 video, 285 giờ) đang xin quyền; Disturbed YouTube for Kids đóng góp nhánh Disturbing. Huấn luyện bằng học giám sát yếu MIL với Top-K pooling, xử lý khuyết thiếu bằng Modality Dropout, Zero-padding và Masked BCE, hợp nhất bằng Cross-Modal Attention.
+- **Dữ liệu.** XD-Violence (4.754 video, 217 giờ), Pornography-2k (2.000 video, 140 giờ), Elsagate (1.396 + 1.898 video, 285 giờ) và Disturbed YouTube for Kids (4.797 video gán tay) đều đã có sẵn dữ liệu và quyền truy cập; chi tiết bản quyền và trích dẫn xem tại [datasets-and-citations.md](docs/datasets-and-citations.md). Huấn luyện bằng học giám sát yếu MIL với Top-K pooling, xử lý khuyết thiếu bằng Modality Dropout, Zero-padding và Masked BCE, hợp nhất bằng Cross-Modal Attention.
 - **Chiến lược dữ liệu.** Mỗi tập chỉ giám sát nhãn mà nó thực sự gán; nhãn không gán là `unknown` và bị mask, không phải âm. Cân bằng lớp và cân bằng miền đo trong từng nhãn, trên đơn vị cửa sổ, không chia đều theo tập.
 - **Trạng thái phủ sóng.** Mỗi nhãn là `active`, `pending` hoặc `external`; nhãn `pending` không xuất xác suất, nhãn `external` do mô hình ngoài đảm nhận và báo cáo chỉ số riêng.
 - **Đánh giá.** Macro PR-AUC và Macro F2 (β = 2); không dùng Accuracy hay ROC-AUC vì dễ lạc quan giả tạo trên dữ liệu mất cân bằng.
@@ -123,7 +123,7 @@ Chi tiết quy trình xử lý nhánh âm thanh phi ngôn ngữ ($16\text{ kHz}$
 | Nhãn | Nội dung | Luồng phát hiện | Trạng thái phủ sóng | Mức phản ứng |
 |---|---|---|---|---|
 | Violence | Bạo lực: đánh nhau, hành hung, vũ khí, máu me | Audio-Visual | `active` | Hard Block |
-| Disturbing/Horror | Kinh dị hoặc gây ám ảnh, kể cả nội dung trá hình nhắm trẻ em | Audio-Visual | `pending` | Hard Block |
+| Disturbing/Horror | Kinh dị hoặc gây ám ảnh, kể cả nội dung trá hình nhắm trẻ em | Audio-Visual | `active` | Hard Block |
 | NSFW/Sexual | Nội dung nhạy cảm, hướng tới người lớn | Audio-Visual | `active` | Hard Block |
 | Toxic Speech | Ngôn từ độc hại, bao gồm chửi thề, miệt thị và đe doạ | Transcript | `external` | Soft Intervention khi là nhãn duy nhất |
 
@@ -225,8 +225,8 @@ Tín hiệu hình ảnh và âm thanh thường không diễn ra đồng thời 
 | Nguồn | Quy mô | Miền | Violence | Disturbing/Horror | NSFW/Sexual | Toxic | Trạng thái |
 |---|---|---|---|---|---|---|---|
 | XD-Violence [P1] | 4.754 video, 217 giờ | Người thật, hoạt hình, game, giám sát | `+` | `–` | `–` | `–` | `active` |
-| Elsagate [P5] | 1.396 + 1.898 video, 285 giờ | Hoạt hình | `–` | `+` | `–` | `–` | `pending`, đang xin quyền |
-| Disturbed YouTube for Kids [P4], nhánh Disturbing | 5K video gán tay theo 4 lớp | YouTube thiếu nhi | `–` | `+` | `–` | `–` | `pending`, cần xác minh ground truth |
+| Elsagate [P5] | 1.396 + 1.898 video, 285 giờ | Hoạt hình | `–` | `+` | `–` | `–` | `active` |
+| Disturbed YouTube for Kids [P4], nhánh Disturbing | 4.797 video gán tay theo 4 lớp | YouTube thiếu nhi | `–` | `+` | `–` | `–` | `active` |
 | Pornography-2k [P6] | 2.000 video, 140 giờ | Người thật | `–` | `–` | `+` | `–` | `active` |
 | Mô hình văn bản độc hại ngoài | `[?]` | Văn bản | `–` | `–` | `–` | `ext` | `external` |
 
@@ -234,7 +234,7 @@ Ký hiệu: `+` có cả mẫu dương và mẫu âm đã xác nhận; `–` kh�
 
 Nhánh Restricted của [P4] không được dùng cho NSFW/Sexual: định nghĩa của tác giả là nội dung tương đương R và NC-17 của MPAA, bao gồm cả bạo lực và ngôn từ thô tục, không chỉ nội dung tình dục. Dùng nhánh này sẽ làm nhiễu ngữ nghĩa của nhãn.
 
-Hiện Violence và NSFW/Sexual đã có dữ liệu; Disturbing/Horror chờ Elsagate và ground truth của [P4]; Toxic Speech chạy bằng mô hình ngoài.
+Hiện cả ba nhãn nặng (**Violence**, **Disturbing/Horror**, **NSFW/Sexual**) đều đã có dữ liệu sẵn sàng; **Toxic Speech** chạy bằng mô hình ngoài. Quy định bảo vệ quyền dữ liệu (không đưa lên Git public) và trích dẫn tác giả xem tại [datasets-and-citations.md](docs/datasets-and-citations.md).
 
 ### 3.8 Chiến lược giám sát đa tập dữ liệu
 
