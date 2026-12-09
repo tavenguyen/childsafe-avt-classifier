@@ -43,8 +43,46 @@ Real-time browser-based detection and blocking of child-unsafe video content, co
 
 ### 3. Elsagate Dataset
 
-- Akari Ishikawa, Edson Bollis and Sandra Avila, *"Combating the Elsagate Phenomenon: Deep Learning Architectures for Disturbing Cartoons"*, 7th IAPR/IEEE International Workshop on Biometrics and Forensics (IWBF), 2019. *(Private access granted by Sandra Avila, `avilas@unicamp.br`).*
+- Akari Ishikawa, Edson Bollis and Sandra Avila, *"Combating the Elsagate Phenomenon: Deep Learning Architectures for Disturbing Cartoons"*, 7th IAPR/IEEE International Workshop on Biometrics and Forensics (IWBF), 2019. *(Private access granted by Sandra Avila, `avilas@unicamp.br`; official repo: [AkariUeda/DLAforElsagate](https://github.com/AkariUeda/DLAforElsagate)).*
+
+```bibtex
+@inproceedings{ishikawa2019dlaelsagate,
+  title={Combating the {Elsagate} Phenomenon: {D}eep Learning Architectures for Disturbing Cartoons},
+  author={Akari Ishikawa and Edson Bollis and Sandra Avila},
+  booktitle={7th IAPR/IEEE International Workshop on Biometrics and Forensics (IWBF)},
+  year={2019}
+}
+```
 
 ### 4. Disturbed YouTube for Kids
 
-- Kostantinos Papadamou et al., *"Dataset for: 'Disturbed YouTube for Kids: Characterizing and Detecting Inappropriate Videos Targeting Young Children'"*, Zenodo, Jan. 31, 2020, DOI: [`10.5281/zenodo.3632781`](https://doi.org/10.5281/zenodo.3632781).
+- Dataset: Kostantinos Papadamou et al., *"Dataset for: 'Disturbed YouTube for Kids: Characterizing and Detecting Inappropriate Videos Targeting Young Children'"*, Zenodo, Jan. 31, 2020, DOI: [`10.5281/zenodo.3632781`](https://doi.org/10.5281/zenodo.3632781).
+- Paper: Kostantinos Papadamou et al., *"Disturbed YouTube for Kids: Characterizing and Detecting Inappropriate Videos Targeting Young Children"*, ICWSM 2020.
+
+## Core Architecture & Method Papers
+
+### 1. VideoMAE (Spatio-Temporal Backbone)
+
+```bibtex
+@inproceedings{tong2022videomae,
+  title={Video{MAE}: Masked Autoencoders are Data-Efficient Learners for Self-Supervised Video Pre-Training},
+  author={Zhan Tong and Yibing Song and Jue Wang and Limin Wang},
+  booktitle={Advances in Neural Information Processing Systems (NeurIPS)},
+  volume={35},
+  pages={10078--10093},
+  year={2022}
+}
+```
+
+### 2. Multimodal Transformer — MulT (Cross-Modal Attention)
+
+```bibtex
+@inproceedings{tsai2019multimodal,
+  title={Multimodal Transformer for Unaligned Multimodal Language Sequences},
+  author={Tsai, Yao-Hung Hubert and Bai, Shaojie and Liang, Paul Pu and Kolter, J. Zico and Morency, Louis-Philippe and Salakhutdinov, Ruslan},
+  booktitle={Proceedings of the 57th Annual Meeting of the Association for Computational Linguistics (ACL)},
+  pages={6558--6569},
+  year={2019},
+  doi={10.18653/v1/P19-1656}
+}
+```

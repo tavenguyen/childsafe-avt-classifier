@@ -54,9 +54,17 @@ Mọi người đóng góp vào dự án phải:
 ### 2.3 Elsagate Dataset
 
 - **Vai trò trong dự án:** Nguồn chính cho nhãn **Disturbing/Horror** trên miền hoạt hình (1.396 video Elsagate + 1.898 video không nhạy cảm, 285 giờ).
-- **Quyền sử dụng:** Được cấp quyền truy cập riêng tư qua Google Drive bởi tác giả **Sandra Avila** (`avilas@unicamp.br`), yêu cầu trích dẫn bắt buộc trên mọi ấn phẩm sử dụng bộ dữ liệu.
-- **Trích dẫn chuẩn:**
-  - Akari Ishikawa, Edson Bollis and Sandra Avila, *"Combating the Elsagate Phenomenon: Deep Learning Architectures for Disturbing Cartoons"*, 7th IAPR/IEEE International Workshop on Biometrics and Forensics (IWBF), 2019.
+- **Quyền sử dụng:** Được cấp quyền truy cập riêng tư qua Google Drive bởi tác giả **Sandra Avila** (`avilas@unicamp.br`), yêu cầu trích dẫn bắt buộc trên mọi ấn phẩm sử dụng bộ dữ liệu. Repo chính thức: [AkariUeda/DLAforElsagate](https://github.com/AkariUeda/DLAforElsagate).
+- **Trích dẫn chuẩn (BibTeX):**
+
+```bibtex
+@inproceedings{ishikawa2019dlaelsagate,
+  title={Combating the {Elsagate} Phenomenon: {D}eep Learning Architectures for Disturbing Cartoons},
+  author={Akari Ishikawa and Edson Bollis and Sandra Avila},
+  booktitle={7th IAPR/IEEE International Workshop on Biometrics and Forensics (IWBF)},
+  year={2019}
+}
+```
 
 ### 2.4 Disturbed YouTube for Kids
 
