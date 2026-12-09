@@ -1,27 +1,29 @@
+[Tiếng Việt](README.vi.md) | **English**
+
 # ChildSafe AVT Classifier
 
-Hệ thống phát hiện và ngăn chặn nội dung video không an toàn cho trẻ em trên trình duyệt theo thời gian thực, kết hợp ba luồng **Audio – Visual – Transcript** với cơ chế cửa sổ trượt đón đầu (**Look-ahead Buffering**).
+Real-time browser-based detection and blocking of child-unsafe video content, combining three streams (**Audio – Visual – Transcript**) with a **Look-ahead Buffering** sliding-window pipeline.
 
-## Tổng quan kiến trúc
+## Architecture Overview
 
-- **Luồng Audio-Visual (tự huấn luyện):** VideoMAE (`16 × 3 × 224 × 224`) + CLIP/SigLIP (`N_CLIP × 3 × 224 × 224`) + Audio Encoder (`16 kHz` Log-Mel Spectrogram) hợp nhất qua **Causal Cross-Modal Attention**, phân loại đa nhãn với **Top-K MIL Pooling** và **Masked BCE Loss** cho 3 nhãn nặng (`Violence`, `Disturbing/Horror`, `NSFW/Sexual`).
-- **Luồng Transcript (song song):** `faster-whisper` (ASR có word-level timestamps) + toxic text classifier cho nhãn `Toxic Speech`.
+- **Audio-Visual Branch (trainable fusion):** VideoMAE (`16 × 3 × 224 × 224`) + CLIP/SigLIP (`N_CLIP × 3 × 224 × 224`) + Audio Encoder (`16 kHz` Log-Mel Spectrogram) fused via **Causal Cross-Modal Attention**, with **Top-K MIL Pooling** and **Masked BCE Loss** across three high-severity labels (`Violence`, `Disturbing/Horror`, `NSFW/Sexual`).
+- **Transcript Branch (parallel):** `faster-whisper` (ASR with word-level timestamps) + toxic text classifier for `Toxic Speech`.
 
-## Tài liệu kỹ thuật
+## Documentation (Vietnamese)
 
-| Tài liệu | Nội dung |
+| Document | Topic |
 |---|---|
-| [00-idea.md](docs/00-idea.md) | Đặc tả bài toán, dữ liệu, kiến trúc hệ thống và nhật ký quyết định |
-| [datasets-and-citations.md](docs/datasets-and-citations.md) | Quy định bảo vệ dữ liệu, cấu trúc kỹ thuật và trích dẫn 4 bộ dữ liệu |
-| [01-window-size-and-frame-sampling.md](docs/concepts/architecture/01-window-size-and-frame-sampling.md) | Chọn cửa sổ $W$, lấy mẫu $N / N_{\text{CLIP}}$, chuẩn hóa $224 \times 224$ và biến đổi Tensor |
-| [02-audio-log-mel-and-encoder-benchmark.md](docs/concepts/architecture/02-audio-log-mel-and-encoder-benchmark.md) | Nhánh Audio $16\text{ kHz}$, Log-Mel Spectrogram và khung Benchmark Encoder |
-| [03-cross-modal-attention.md](docs/concepts/architecture/03-cross-modal-attention.md) | Cross-Modal Attention, Causal Masking và ranh giới Frozen vs Trainable |
-| [04-look-ahead-buffering.md](docs/concepts/architecture/04-look-ahead-buffering.md) | Cơ chế Look-ahead Buffering và Safe Start UX trên Extension |
+| [00-idea.md](docs/00-idea.md) | Problem specification, datasets, system architecture, and design decisions |
+| [datasets-and-citations.md](docs/datasets-and-citations.md) | Dataset copyright protection rules, protocols, and full citations |
+| [01-window-size-and-frame-sampling.md](docs/concepts/architecture/01-window-size-and-frame-sampling.md) | Window size $W$, frame sampling $N / N_{\text{CLIP}}$, $224 \times 224$ normalization, and tensor flow |
+| [02-audio-log-mel-and-encoder-benchmark.md](docs/concepts/architecture/02-audio-log-mel-and-encoder-benchmark.md) | $16\text{ kHz}$ Audio branch, Log-Mel Spectrogram, and encoder benchmark criteria |
+| [03-cross-modal-attention.md](docs/concepts/architecture/03-cross-modal-attention.md) | Cross-Modal Attention, Causal Masking, and Frozen vs. Trainable boundaries |
+| [04-look-ahead-buffering.md](docs/concepts/architecture/04-look-ahead-buffering.md) | Look-ahead Buffering and Safe Start UX on the browser extension |
 
 ## Datasets & Citations
 
 > [!IMPORTANT]
-> **Bảo vệ bản quyền & quyền truy cập dữ liệu:** Toàn bộ 4 bộ dữ liệu huấn luyện dưới đây được lưu trữ riêng tư để phục vụ nghiên cứu, **không được tải lên repository công khai** và bị chặn bởi [.gitignore](.gitignore). Vui lòng liên hệ hoặc xin quyền trực tiếp từ các tác giả gốc nếu sử dụng lại dữ liệu.
+> **Copyright & Data Access Protection:** All four research datasets listed below are stored privately for research purposes only, **are not redistributed in this public repository**, and are excluded via [.gitignore](.gitignore). Please request access directly from the original authors before reusing any data.
 
 ### 1. XD-Violence
 
@@ -37,11 +39,11 @@ Hệ thống phát hiện và ngăn chặn nội dung video không an toàn cho 
 ### 2. Pornography-2k
 
 - D. Moreira, S. Avila, M. Perez, D. Moraes, V. Testoni, E. Valle, S. Goldenstein, A. Rocha, *"Pornography classification: The hidden clues in video space-time"*, Forensic Science International, vol. 268, pp. 46–61, 2016, DOI: [`10.1016/j.forsciint.2016.09.010`](https://doi.org/10.1016/j.forsciint.2016.09.010).
-- Tham chiếu nền tảng (Pornography-800): S. Avila, N. Thome, M. Cord, E. Valle, A. Araújo, *"Pooling in image representation: the visual codeword point of view"*, Computer Vision and Image Understanding (CVIU), vol. 117, pp. 453–465, 2013, DOI: [`10.1016/j.cviu.2012.09.007`](https://doi.org/10.1016/j.cviu.2012.09.007).
+- Related baseline (Pornography-800): S. Avila, N. Thome, M. Cord, E. Valle, A. Araújo, *"Pooling in image representation: the visual codeword point of view"*, Computer Vision and Image Understanding (CVIU), vol. 117, pp. 453–465, 2013, DOI: [`10.1016/j.cviu.2012.09.007`](https://doi.org/10.1016/j.cviu.2012.09.007).
 
 ### 3. Elsagate Dataset
 
-- Akari Ishikawa, Edson Bollis and Sandra Avila, *"Combating the Elsagate Phenomenon: Deep Learning Architectures for Disturbing Cartoons"*, 7th IAPR/IEEE International Workshop on Biometrics and Forensics (IWBF), 2019. *(Dữ liệu được cấp quyền truy cập riêng tư bởi Sandra Avila, `avilas@unicamp.br`).*
+- Akari Ishikawa, Edson Bollis and Sandra Avila, *"Combating the Elsagate Phenomenon: Deep Learning Architectures for Disturbing Cartoons"*, 7th IAPR/IEEE International Workshop on Biometrics and Forensics (IWBF), 2019. *(Private access granted by Sandra Avila, `avilas@unicamp.br`).*
 
 ### 4. Disturbed YouTube for Kids
 
