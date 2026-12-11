@@ -7,7 +7,7 @@ status: draft
 date: "2026-12-06"
 language: vi
 scope: "Giải thích nguyên lý vận hành bộ đệm đón đầu (Look-ahead Buffering), hàng đợi Hard Block và ngoại lệ Safe Start UX ở giây 0s trên Extension"
-related: "docs/00-idea.md (mục 5.3, 5.4, 5.5, DD-06, DD-10), docs/concepts/architecture/03-cross-modal-attention.md"
+related: "docs/00-idea.md (mục 5.3, 5.4, 5.5, DD-06, DD-10, DD-18), docs/concepts/architecture/03-cross-modal-attention.md, docs/concepts/architecture/07-production-bottlenecks-and-runtime-optimization.md"
 ---
 
 # Cơ chế Look-ahead Buffering trên Extension
@@ -40,3 +40,11 @@ Cách chạy đón đầu này giải quyết hai bài toán cùng lúc:
 Ở thời điểm **giây thứ 0s** khi người dùng vừa bấm mở video, phía trước con trỏ phát chưa có khoảng đệm nào được phân tích sẵn. Vì vậy, Extension áp dụng quy trình **Safe Start UX**: tạm dừng trình phát và hiển thị màn hình kiểm tra trong **1–2 giây đầu** để quét xong cửa sổ đầu tiên $W_1$, sau đó mới cho video chạy tiếp hoặc chặn ngay từ đầu.
 
 ![Pipeline Audio-Visual-Transcript và cơ chế Look-ahead Buffering trên Extension](./assets/fig14_online_avt_pipeline_and_lookahead.png)
+
+## 3. Tối ưu băng thông và chống nhiễu khi chạy thực tế
+
+Trong vận hành thực tế, cơ chế Look-ahead Buffering kết hợp thêm ba tối ưu hóa để giữ độ trễ ổn định dù video dài nhiều giờ (xem chi tiết và hình minh họa tại [07-production-bottlenecks-and-runtime-optimization.md](./07-production-bottlenecks-and-runtime-optimization.md)):
+
+- **Gom lô Mini-Batching ($B = 2\text{–}3$):** Ngoại trừ giây `0s` gửi ngay $B = 1$ cho Safe Start UX, Extension gom 2–3 cửa sổ liên tiếp từ Look-ahead Buffer trong mỗi lượt gửi để tăng thông lượng GPU.
+- **FIFO Sliding Buffer trên Server ($L$ cửa sổ):** Extension chỉ gửi đoạn mới nhất $W_t$, Server giữ $L$ vector gần nhất trong hàng đợi trượt (xóa sạch queue nếu user tua video `Seek`).
+- **Bộ lọc Hysteresis / Persistence Check:** Chặn ngay nếu $p_t \ge \tau_{\text{high}}$, hoặc yêu cầu 2 cửa sổ liên tiếp vượt $\tau_{\text{med}}$ để loại bỏ gai nhiễu chuyển cảnh đơn lẻ.

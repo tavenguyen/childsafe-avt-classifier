@@ -7,7 +7,7 @@ status: draft
 date: "2026-12-06"
 language: vi
 scope: "Động lực kiểm chứng chéo, nguyên nhân lệch pha Audio–Visual, quy trình 4 bước Cross-Modal Attention và hai kỹ thuật khóa tương lai khi chạy trực tuyến"
-related: "docs/00-idea.md (mục 3.6, DD-04), docs/concepts/architecture/04-look-ahead-buffering.md, papers/Multimodal Transformer for Unaligned Multimodal Language Sequences (MulT).pdf"
+related: "docs/00-idea.md (mục 3.6, DD-04, DD-17), docs/concepts/architecture/00-architecture-overview.md, docs/concepts/architecture/04-look-ahead-buffering.md, docs/concepts/architecture/05-visual-fusion-and-causal-conv1d.md, docs/concepts/architecture/06-weakly-supervised-mil-and-topk-head.md, papers/Multimodal Transformer for Unaligned Multimodal Language Sequences (MulT).pdf"
 ---
 
 # Cross-Modal Attention: Động lực, Quy trình 4 bước và Ràng buộc trực tuyến
@@ -20,7 +20,7 @@ related: "docs/00-idea.md (mục 3.6, DD-04), docs/concepts/architecture/04-look
 | Đối tượng đọc | Nhóm nghiên cứu và kỹ sư ML |
 | Mục tiêu | Hiểu lý do hai nhánh Visual–Audio phải kiểm chứng chéo, quy trình 4 bước Cross-Modal Attention và cách xử lý khi chạy trực tuyến (không có dữ liệu tương lai) |
 | Phạm vi | Động lực thiết kế, lệch pha thời gian, `Conv1D` + `Positional Encoding`, $Q/K/V$ nhân quả và Teacher–Student Causal Convolution |
-| Liên quan | Cơ chế vận hành bộ đệm đón đầu trên Extension xem tại [04-look-ahead-buffering.md](./04-look-ahead-buffering.md) |
+| Liên quan | Tiền xử lý Visual + Causal `Conv1D`: [05-visual-fusion-and-causal-conv1d.md](./05-visual-fusion-and-causal-conv1d.md) · Đầu ra MIL: [06-weakly-supervised-mil-and-topk-head.md](./06-weakly-supervised-mil-and-topk-head.md) · Look-ahead: [04-look-ahead-buffering.md](./04-look-ahead-buffering.md) |
 
 ### Mục lục
 
@@ -65,9 +65,9 @@ Kiến trúc hợp nhất đa phương thức (tham chiếu MulT, `papers/Multim
 
 ### 3.1 Bước 1 — Đồng bộ chiều và vị trí (`Conv1D` + `Positional Encoding`)
 
-Hai chuỗi đầu vào thường khác nhau cả về độ dài thời gian lẫn số chiều vector: ví dụ $X_V \in \mathbb{R}^{T_V \times 1536}$ (ghép từ VideoMAE `768` và CLIP `768`) và $X_A \in \mathbb{R}^{T_A \times 128}$ (hoặc `768`). Trước khi tương tác, mỗi chuỗi đi qua hai lớp đệm:
+Hai chuỗi đầu vào đã được gộp nội bộ Thị giác và chiếu ở bước trước (chi tiết tại [05-visual-fusion-and-causal-conv1d.md](./05-visual-fusion-and-causal-conv1d.md)): $X_V \in \mathbb{R}^{T \times 1536}$ (ghép `LayerNorm` của VideoMAE `768` và CLIP `768`) và $X_A \in \mathbb{R}^{T \times 768}$ (AST kèm cờ khuyết âm thanh). Trước khi tương tác chéo, mỗi chuỗi đi qua hai lớp đệm:
 
-- **Tích chập 1D ($\text{Conv1D}$):** Lớp này làm hai việc cùng lúc. Thứ nhất, cửa sổ trượt (ví dụ `kernel_size = 3`) gom thông tin của các bước lân cận $[t-1, t, t+1]$ để làm mượt nhiễu cục bộ. Thứ hai, nó chiếu cả hai luồng về cùng một số chiều chuẩn $d$ (chẳng hạn $d = 256$), tạo ra $\tilde{X}_V \in \mathbb{R}^{T_V \times d}$ và $\tilde{X}_A \in \mathbb{R}^{T_A \times d}$ để có thể nhân ma trận với nhau ở các bước sau.
+- **Tích chập 1D nhân quả ($\text{Causal Conv1D}$):** Lớp này làm hai việc cùng lúc. Thứ nhất, cửa sổ trượt (`kernel_size = 3`, **Left Causal Padding** chỉ gom $[t-2, t-1, t]$) làm mượt ngữ cảnh quá khứ lân cận mà không nhìn trộm $t+1$ và giữ nguyên độ dài $T$ (không Max Pooling). Thứ hai, nó chiếu cả hai luồng về cùng một số chiều ẩn chuẩn $d = 256$, tạo ra $\tilde{X}_V, \tilde{X}_A \in \mathbb{R}^{T \times 256}$ để nhân ma trận với nhau ở các bước sau.
 
 ![Bước 1a: Conv1D gom ngữ cảnh lân cận và đồng bộ chiều d](./assets/fig11_conv1d_shape_and_kernel.png)
 

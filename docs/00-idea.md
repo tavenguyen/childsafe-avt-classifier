@@ -2,9 +2,9 @@
 doc_id: IDEA-001
 title: "Phát hiện nội dung video không an toàn cho trẻ em trên trình duyệt"
 subtitle: "Đặc tả bài toán và kiến trúc hệ thống"
-version: "0.4.0"
+version: "0.5.0"
 status: draft
-date: "2026-11-24"
+date: "2026-12-11"
 language: vi
 owner: "[?]"
 scope: "Ý tưởng nghiên cứu; đặc tả bài toán, dữ liệu, đánh giá và kiến trúc mức hệ thống"
@@ -12,7 +12,7 @@ scope: "Ý tưởng nghiên cứu; đặc tả bài toán, dữ liệu, đánh g
 
 # IDEA-001 — Phát hiện nội dung video không an toàn cho trẻ em trên trình duyệt
 
-> Đặc tả bài toán và kiến trúc hệ thống. Bản nháp 0.4.0.
+> Đặc tả bài toán và kiến trúc hệ thống. Bản nháp 0.5.0.
 > Thân tài liệu là bản biên tập lại ý tưởng gốc; nguyên văn được giữ nguyên tại [Phụ lục A](#phụ-lục-a-nguyên-văn-ý-tưởng-gốc).
 
 ## Thông tin tài liệu
@@ -34,6 +34,7 @@ scope: "Ý tưởng nghiên cứu; đặc tả bài toán, dữ liệu, đánh g
 | 0.2.0 | 2026-11-24 | Thu gọn taxonomy từ 4 xuống 3 nhãn; thêm trạng thái nhãn active/pending; thêm chiến lược giám sát đa tập (mục 3.8); thêm DD-11 đến DD-13 và A-11 đến A-13 |
 | 0.3.0 | 2026-11-24 | Quay lại 4 nhãn; thêm trạng thái `external`; chốt nguồn dữ liệu từng nhãn; bổ sung cờ thiếu modality và DD-14 |
 | 0.4.0 | 2026-11-24 | Chốt pipeline Transcript: faster-whisper, classifier tiếng Anh, fine-tune ViSoBERT cho tiếng Việt; đổi tên nhãn thành Toxic Speech; thêm DD-15, DD-16 và A-15, A-16 |
+| 0.5.0 | 2026-12-11 | Tổng quát hóa đặc tả kiến trúc; nhúng sơ đồ toàn hệ thống (`fig23`); gắn link chi tiết tới bộ concepts (`00`–`07`); bổ sung DD-17, DD-18 và A-17, A-18 |
 
 ### Mục lục
 
@@ -57,7 +58,7 @@ scope: "Ý tưởng nghiên cứu; đặc tả bài toán, dữ liệu, đánh g
 - **Hai nhóm nội dung.** Nội dung trá hình nhắm trẻ em (Disturbing, tiêu biểu là Elsagate) và nội dung hạn chế độ tuổi nói chung (Restricted) mà trẻ có thể vô tình bấm vào.
 - **Đầu ra.** Bốn xác suất độc lập qua Sigmoid — Bạo lực, Kinh dị/Ám ảnh, Nội dung nhạy cảm, Ngôn từ độc hại — tính theo từng cửa sổ thời gian. Một cửa sổ chỉ được coi là an toàn trong phạm vi các nhãn đang kích hoạt.
 - **Kiến trúc AI.** Hai luồng song song: luồng Audio-Visual tự huấn luyện cho ba nhãn nặng; luồng Transcript dùng faster-whisper và classifier văn bản độc hại cho nhãn Toxic Speech.
-- **Dữ liệu.** XD-Violence (4.754 video, 217 giờ), Pornography-2k (2.000 video, 140 giờ), Elsagate (1.396 + 1.898 video, 285 giờ) và Disturbed YouTube for Kids (4.797 video gán tay) đều đã có sẵn dữ liệu và quyền truy cập; chi tiết bản quyền và trích dẫn xem tại [datasets-and-citations.md](docs/datasets-and-citations.md). Huấn luyện bằng học giám sát yếu MIL với Top-K pooling, xử lý khuyết thiếu bằng Modality Dropout, Zero-padding và Masked BCE, hợp nhất bằng Cross-Modal Attention.
+- **Dữ liệu.** XD-Violence (4.754 video, 217 giờ), Pornography-2k (2.000 video, 140 giờ), Elsagate (1.396 + 1.898 video, 285 giờ) và Disturbed YouTube for Kids (4.797 video gán tay) đều đã có sẵn dữ liệu và quyền truy cập; chi tiết bản quyền và trích dẫn xem tại [datasets-and-citations.md](datasets-and-citations.md). Huấn luyện bằng học giám sát yếu MIL với Top-K pooling, xử lý khuyết thiếu bằng Modality Dropout, Zero-padding và Masked BCE, hợp nhất bằng kiến trúc 2 luồng Causal Cross-Modal Attention. Toàn bộ bản đồ kiến trúc và các ghi chú chuyên sâu xem tại [00-architecture-overview.md](concepts/architecture/00-architecture-overview.md).
 - **Chiến lược dữ liệu.** Mỗi tập chỉ giám sát nhãn mà nó thực sự gán; nhãn không gán là `unknown` và bị mask, không phải âm. Cân bằng lớp và cân bằng miền đo trong từng nhãn, trên đơn vị cửa sổ, không chia đều theo tập.
 - **Trạng thái phủ sóng.** Mỗi nhãn là `active`, `pending` hoặc `external`; nhãn `pending` không xuất xác suất, nhãn `external` do mô hình ngoài đảm nhận và báo cáo chỉ số riêng.
 - **Đánh giá.** Macro PR-AUC và Macro F2 (β = 2); không dùng Accuracy hay ROC-AUC vì dễ lạc quan giả tạo trên dữ liệu mất cân bằng.
@@ -103,7 +104,7 @@ Các giới hạn kỹ thuật khác — DRM, điều khoản sử dụng nền 
 Bài toán được phát biểu là phân loại đa nhãn (multi-label classification) theo từng cửa sổ thời gian (window-level). Hệ thống không phân loại toàn bộ video trong một lần, cũng không dự đoán ở cấp khung hình.
 
 - Một video được cắt thành các cửa sổ trượt, ký hiệu `W_t`.
-- Mỗi cửa sổ gồm `N` khung hình cố định (ví dụ `16` khung hình $224 \times 224$ cho VideoMAE và `N_CLIP` khung hình tái sử dụng cho nhánh tĩnh), đoạn âm thanh tương ứng và khoảng transcript phủ cùng mốc thời gian. Chi tiết chọn $W \in [2\text{s}, 6\text{s}]$, `N_CLIP`, chuẩn hóa $224 \times 224$ và công cụ Benchmark tối ưu $(W, N_{\text{CLIP}})$ xem tại [01-window-size-and-frame-sampling.md](docs/concepts/architecture/01-window-size-and-frame-sampling.md).
+- Mỗi cửa sổ gồm `N` khung hình cố định (ví dụ `16` khung hình $224 \times 224$ cho VideoMAE và `N_CLIP` khung hình tái sử dụng cho nhánh tĩnh), đoạn âm thanh tương ứng và khoảng transcript phủ cùng mốc thời gian. Chi tiết chọn $W \in [2\text{s}, 6\text{s}]$, `N_CLIP`, chuẩn hóa $224 \times 224$ và công cụ Benchmark tối ưu $(W, N_{\text{CLIP}})$ xem tại [01-window-size-and-frame-sampling.md](concepts/architecture/01-window-size-and-frame-sampling.md).
 - Mô hình trả về vector `p = (p_violence, p_disturbing, p_nsfw, p_toxic)`, trong đó mỗi thành phần là xác suất độc lập qua hàm kích hoạt Sigmoid.
 - Cửa sổ được coi là an toàn khi `p_i < τ_i` với mọi nhãn `i` đang ở trạng thái `active`.
 - Video chỉ được coi là an toàn khi mọi cửa sổ đã kiểm tra đều an toàn trong phạm vi các nhãn đang phủ.
@@ -116,7 +117,7 @@ Bài toán được phát biểu là phân loại đa nhãn (multi-label classif
 | Âm thanh phi ngôn ngữ | Âm thanh không phải lời thoại | Tiếng la hét, tiếng súng nổ, nhạc nền rùng rợn | Bổ trợ và xác nhận ngữ cảnh nguy hiểm |
 | Lời thoại | Văn bản chuyển từ giọng nói, có dấu thời gian cấp từ | Chửi thề, ngôn từ thô tục, lời đe doạ | Nguồn duy nhất cho nhãn ngôn từ độc hại |
 
-Chi tiết quy trình xử lý nhánh âm thanh phi ngôn ngữ ($16\text{ kHz}$ $\rightarrow$ Log-Mel Spectrogram $\rightarrow$ `1 × 768`) và tiêu chí Benchmark chọn Audio Encoder (AST, CLAP, VGGish, Whisper) xem tại [02-audio-log-mel-and-encoder-benchmark.md](docs/concepts/architecture/02-audio-log-mel-and-encoder-benchmark.md).
+Chi tiết quy trình xử lý nhánh âm thanh phi ngôn ngữ ($16\text{ kHz}$ $\rightarrow$ Log-Mel Spectrogram $\rightarrow$ `1 × 768`) và tiêu chí Benchmark chọn Audio Encoder (AST, CLAP, VGGish, Whisper) xem tại [02-audio-log-mel-and-encoder-benchmark.md](concepts/architecture/02-audio-log-mel-and-encoder-benchmark.md).
 
 ### 2.3 Bốn nhãn rủi ro đầu ra
 
@@ -144,29 +145,11 @@ Nếu gộp cả bốn nhãn vào một mô hình video, nhãn ngôn từ độc
 
 Cách tách này mang lại ba lợi ích: không cần dữ liệu video gán nhãn ngôn từ độc hại, tái sử dụng được mô hình văn bản đa ngôn ngữ, và có sẵn mốc thời gian cấp từ để can thiệp cục bộ.
 
-### 2.5 Sơ đồ luồng suy luận
+### 2.5 Sơ đồ kiến trúc tổng thể và luồng suy luận
 
-```text
-Cửa sổ trượt W_t (16 khung hình + audio + khoảng transcript)
-│
-├── Nhánh Audio-Visual (tự huấn luyện)
-│   ├── frames ──► video encoder (không gian-thời gian)
-│   ├── audio  ──► audio encoder
-│   ├── hợp nhất: cross-modal attention
-│   └── đầu ra: 3 xác suất — Violence, Disturbing/Horror, NSFW/Sexual
-│
-├── Nhánh Transcript (tiền huấn luyện)
-│   ├── audio ──► ASR có word-level timestamps
-│   ├── văn bản ──► toxic text classifier đa ngôn ngữ
-│   └── đầu ra: 1 xác suất — Toxic Speech
-│
-└── Hợp nhất quyết định
-    ├── 4 xác suất độc lập qua Sigmoid
-    ├── an toàn khi p_i < τ_i với mọi nhãn active
-    └── nếu không: Hard Block hoặc Soft Intervention
-```
+![Kiến trúc hoàn chỉnh ChildSafe Audio-Visual-Transcript Online Causal](concepts/architecture/assets/fig23_complete_system_architecture.png)
 
-*Hình 1. Luồng suy luận hai nhánh cho một cửa sổ thời gian.*
+*Hình 1. Kiến trúc tổng thể từ Client (Web Extension), 3 Backbones đóng băng, 4 tầng mạng Online Causal Audio-Visual đến nhánh Transcript song song và chính sách phản ứng. Bản đồ chi tiết từng tầng và bảng tra cứu tensor xem tại [00-architecture-overview.md](concepts/architecture/00-architecture-overview.md).*
 
 ## 3. Dữ liệu và chiến lược huấn luyện
 
@@ -197,9 +180,9 @@ Việc tiếp cận, giấy phép và quy mô thực tế của các tập Elsag
 
 ### 3.4 Học đa thực thể giám sát yếu (MIL)
 
-Các bộ dữ liệu quy mô lớn như XD-Violence chỉ cung cấp nhãn ở cấp độ cả video (video-level weak labels) trong tập huấn luyện, không có nhãn gán tay cho từng giây. Khi huấn luyện, mỗi video được coi là một tập hợp các cửa sổ thời gian (bag of instances). Mô hình tính điểm rủi ro cho từng cửa sổ, sau đó lấy trung bình các cửa sổ có điểm kích hoạt cao nhất (Top-K pooling) để tính hàm mất mát đối chiếu với nhãn tổng của video.
+Các bộ dữ liệu quy mô lớn (*XD-Violence*, *Elsagate*, *Pornography-2k*) chỉ cung cấp nhãn yếu ở cấp độ cả video (video-level weak labels), không có nhãn gán tay theo từng giây. Khi huấn luyện, mỗi video được coi là một bag gồm $T$ cửa sổ thời gian; mô hình tính xác suất cho từng cửa sổ rồi chọn trung bình $K = \lfloor \frac{T}{q} \rfloor + 1$ cửa sổ có điểm cao nhất (**$\text{Top-}K$ MIL pooling**) để tính mất mát.
 
-Cơ chế này phù hợp với giả định rằng cảnh độc hại thường chỉ chiếm vài giây trong một video dài: nếu lấy trung bình toàn bộ cửa sổ, tín hiệu của vài giây nguy hiểm sẽ bị pha loãng bởi hàng nghìn giây lành mạnh.
+Cách gom này tránh pha loãng tín hiệu trên video dài có cảnh độc hại ngắn (so với Mean Pooling), tránh chết gradient ở epoch đầu (so với ngưỡng cứng), và đóng vai trò *Hard Negative Mining* trên video sạch ($y=0$) để giảm báo động giả. Khi suy luận trực tuyến, bước $\text{Top-}K$ được bỏ qua để chấm điểm trực tiếp từng cửa sổ. Chi tiết xem tại [06-weakly-supervised-mil-and-topk-head.md](concepts/architecture/06-weakly-supervised-mil-and-topk-head.md).
 
 ### 3.5 Khuyết thiếu luồng tín hiệu và khuyết nhãn
 
@@ -214,11 +197,14 @@ Modality Dropout đóng vai trò điều chuẩn: mô hình học cách đưa ra
 
 Khi suy luận, chỉ đệm số 0 là chưa đủ: mô hình sẽ nhầm "không có track âm thanh" với "âm thanh im lặng". Cần thêm một kênh hoặc token đánh dấu modality bị thiếu để hai trường hợp này tách được trong biểu diễn.
 
-### 3.6 Lệch pha thời gian giữa các modality
+### 3.6 Lệch pha thời gian & Kiến trúc 4 tầng Online Causal
 
-Tín hiệu hình ảnh và âm thanh thường không diễn ra đồng thời từng mili-giây: tiếng la hét có thể vang lên trước hoặc sau khung hình tương ứng trong một khoảng thời gian ngắn. Khối hợp nhất sử dụng cơ chế chú ý chéo (Cross-Modal Attention) để các luồng tự căn chỉnh và trao đổi thông tin qua lại theo chuỗi thời gian, thay vì ghép cứng các đặc trưng cùng chỉ số khung hình. MulT [P2] là tham chiếu cho việc hợp nhất chuỗi đa phương thức chưa căn chỉnh.
+Tín hiệu hình ảnh và âm thanh thường lệch pha (tiếng la hét hoặc tiếng súng có thể xuất hiện trước/sau khung hình bạo lực). Sau bước trích xuất 3 vector đóng băng (`VideoMAE 768`, `CLIP/SigLIP 768`, `AST 768`), mạng lõi tự huấn luyện hợp nhất chúng qua 4 tầng khóa nhân quả (**Online Causal**) để không nhìn trộm tương lai lúc chạy trên trình duyệt:
 
-Để chạy trực tuyến (online) trên trình duyệt mà không phải chờ dữ liệu tương lai, hệ thống khóa việc nhìn trước tương lai bằng hai kỹ thuật: **Causal Attention Masking** (gán $-\infty$ cho các ô tương lai $j > i$ trước Softmax) và **1D Causal Convolution + Knowledge Distillation** (mạng Student chỉ đệm trái quá khứ $[t-k, \dots, t]$, học từ mạng Teacher nhìn toàn cục offline). Chi tiết 4 bước, động lực kiểm chứng chéo và nguyên nhân lệch pha xem tại [03-cross-modal-attention.md](docs/concepts/architecture/03-cross-modal-attention.md).
+1. **Gộp Thị giác & Chiếu nhân quả (`Causal Conv1D` + PE):** Vì đặc trưng động và tĩnh cùng trích từ một khối 16 khung hình (đã đồng bộ sẵn), hai vector được chuẩn hóa (`LayerNorm`), nối thành luồng Visual thống nhất `T × 1536`, rồi cùng luồng Audio `T × 768` đi qua `Causal Conv1D` (đệm `0` bên trái, $k=3$, không Max Pooling) để nén về chiều ẩn $d = 256$ (chi tiết tại [05-visual-fusion-and-causal-conv1d.md](concepts/architecture/05-visual-fusion-and-causal-conv1d.md)).
+2. **Hợp nhất chéo nhân quả (`Causal Cross-Modal Attention`):** Chạy 2 nhánh chú ý chéo đối xứng ($A \rightarrow V$ và $V \rightarrow A$, thay vì 6 nhánh của thiết kế 3 luồng) kèm mặt nạ $-\infty$ khóa tương lai, nối ra `T × 512` (chi tiết tại [03-cross-modal-attention.md](concepts/architecture/03-cross-modal-attention.md)).
+3. **Mô hình hóa chuỗi thời gian nhân quả (`Causal Temporal`):** Tổng hợp diễn biến quá khứ $\rightarrow$ hiện tại qua `1D Causal Conv` / `Causal Transformer`.
+4. **Đầu ra đa nhãn (`Linear + Sigmoid`):** Xuất `T × 3` xác suất độc lập cho *Violence*, *Disturbing/Horror* và *NSFW/Sexual*.
 
 ### 3.7 Ma trận giám sát của các nguồn dữ liệu
 
@@ -234,7 +220,7 @@ Ký hiệu: `+` có cả mẫu dương và mẫu âm đã xác nhận; `–` kh�
 
 Nhánh Restricted của [P4] không được dùng cho NSFW/Sexual: định nghĩa của tác giả là nội dung tương đương R và NC-17 của MPAA, bao gồm cả bạo lực và ngôn từ thô tục, không chỉ nội dung tình dục. Dùng nhánh này sẽ làm nhiễu ngữ nghĩa của nhãn.
 
-Hiện cả ba nhãn nặng (**Violence**, **Disturbing/Horror**, **NSFW/Sexual**) đều đã có dữ liệu sẵn sàng; **Toxic Speech** chạy bằng mô hình ngoài. Quy định bảo vệ quyền dữ liệu (không đưa lên Git public) và trích dẫn tác giả xem tại [datasets-and-citations.md](docs/datasets-and-citations.md).
+Hiện cả ba nhãn nặng (**Violence**, **Disturbing/Horror**, **NSFW/Sexual**) đều đã có dữ liệu sẵn sàng; **Toxic Speech** chạy bằng mô hình ngoài. Quy định bảo vệ quyền dữ liệu (không đưa lên Git public) và trích dẫn tác giả xem tại [datasets-and-citations.md](datasets-and-citations.md).
 
 ### 3.8 Chiến lược giám sát đa tập dữ liệu
 
@@ -404,7 +390,7 @@ Mục tiêu của bước 1 và 2 là tạo ra một khe thời gian đủ để
 
 Trong quá trình phát, Extension liên tục gửi các phân đoạn buffer nằm trước thời điểm phát hiện tại 5 đến 10 giây về Backend API để dự đoán. Kết quả sau đó được ghi vào hàng đợi thực thi (Queue), gắn với mốc thời gian của cửa sổ, để kích hoạt hành động đúng lúc con trỏ phát chạm mốc đó.
 
-Hệ quả trực tiếp: độ trễ end-to-end của một vòng gửi — nhận — quyết định phải nhỏ hơn khoảng nhìn trước. Nếu không, hàng đợi sẽ luôn hành động muộn hơn thời điểm cần thiết. Ràng buộc này áp dụng cho cả nhánh Transcript: ASR và classifier văn bản phải hoàn tất trong cùng khoảng nhìn trước. Nhờ cơ chế **Look-ahead Buffering** chạy đón đầu (ví dụ người xem ở `15s`, Extension gửi đoạn `[20s–25s]` từ buffer tải sẵn `25s–30s`), lệnh Hard Block có thể khóa đứng video trước thời điểm cảnh độc hại hiển thị (chi tiết xem tại [04-look-ahead-buffering.md](docs/concepts/architecture/04-look-ahead-buffering.md)).
+Hệ quả trực tiếp: độ trễ end-to-end của một vòng gửi — nhận — quyết định phải nhỏ hơn khoảng nhìn trước. Để giữ tốc độ suy luận ổn định trên video dài hàng giờ và triệt tiêu nhiễu đơn lẻ khi bỏ $\text{Top-}K$, pipeline online áp dụng thêm ba cơ chế: **FIFO Sliding Buffer** giữ cố định $L$ cửa sổ quá khứ trên Server (đưa chi phí từ $\mathcal{O}(T^2)$ về $\mathcal{O}(L^2)$, kèm cơ chế xóa queue khi người dùng tua video), **Shared Decoding + Mini-Batching** ($B = 2\text{–}3$ cửa sổ trong buffer đón đầu; riêng giây `0s` giữ $B = 1$ cho Safe Start UX), và **Bộ lọc Hysteresis / Persistence Check** hai ngưỡng (chặn ngay ở $\tau_{\text{high}}$ hoặc cần 2 cửa sổ liên tiếp vượt $\tau_{\text{med}}$). Chi tiết xem tại [04-look-ahead-buffering.md](concepts/architecture/04-look-ahead-buffering.md) và [07-production-bottlenecks-and-runtime-optimization.md](concepts/architecture/07-production-bottlenecks-and-runtime-optimization.md).
 
 ### 5.6 Dòng thời gian xử lý một video
 
@@ -663,6 +649,22 @@ Mỗi quyết định dưới đây giữ nguyên kết luận trong ý tưởng
 - **Đánh đổi:** phải bảo trì lexicon theo từng ngôn ngữ; fallback che nhiều hơn mức cần thiết.
 - **Xem xét lại khi:** có bộ phân loại cấp token đủ tin cậy để thay thế lexicon.
 
+### DD-17 — Gộp nội bộ Thị giác thành 2 luồng và khóa Causal Conv1D toàn tuyến
+
+- **Bối cảnh:** có 3 vector đầu vào (`VideoMAE`, `CLIP/SigLIP`, `AST`); cần vừa hợp nhất đa phương thức vừa chạy trực tuyến từ giây `0s` mà không rò rỉ tương lai.
+- **Quyết định:** chuẩn hóa (`LayerNorm`) và nối hai đặc trưng thị giác (cùng trích từ 16 khung hình) thành luồng Visual `1536` trước khi qua `Causal Conv1D` (đệm trái, không Max Pooling), giữ đúng 2 khối chú ý chéo $A \leftrightarrow V$ thay vì 6 khối của kiến trúc 3 luồng.
+- **Lý do:** tránh phình tham số và độ trễ gấp $3\times$ cho cặp động–tĩnh vốn đã đồng bộ; đồng bộ điều kiện giữa Offline Training và Online Inference ngay tại $T = 1$.
+- **Đánh đổi:** phụ thuộc chất lượng căn chỉnh thang đo của `LayerNorm` trước khi nối; không nhìn trước được ngữ cảnh tương lai nên có thể giảm nhẹ trần chính xác so với mô hình offline.
+- **Xem xét lại khi:** các backbone thị giác tách rời số khung hình đầu vào không đồng bộ, hoặc triển khai chế độ quét offline toàn file.
+
+### DD-18 — FIFO Sliding Buffer cố định L, Mini-Batching và Hysteresis Check khi chạy Online
+
+- **Bối cảnh:** chuỗi lịch sử $T$ tăng dài gây bùng nổ $\mathcal{O}(T^2)$; 3 backbone đóng băng có độ trễ suy luận lớn; bỏ $\text{Top-}K$ lúc chạy thật dễ gây báo động giả do gai nhiễu chuyển cảnh đơn lẻ.
+- **Quyết định:** Extension gửi 1 cửa sổ/lượt (hoặc gom lô $B = 2\text{–}3$ trên vùng Look-ahead, giữ $B=1$ ở giây `0s`); Server dùng Shared Decoding và FIFO Sliding Buffer độ dài cố định $L$ (flush khi user Seek); hậu xử lý qua Calibration và bộ lọc Hysteresis hai ngưỡng ($\tau_{\text{med}}$, $\tau_{\text{high}}$).
+- **Lý do:** cố định độ phức tạp $\mathcal{O}(L^2)$, giảm $2\text{–}3\times$ chi phí mạng/GPU và triệt tiêu nhiễu đơn lẻ mà vẫn đảm bảo chặn trước Playhead.
+- **Đánh đổi:** cần quản lý trạng thái phiên (`video_id`) và sự kiện `Seek` trên Server; phải hiệu chỉnh Calibration và hai ngưỡng Hysteresis trên tập validation.
+- **Xem xét lại khi:** chuyển sang mô hình nhẹ hơn đủ chạy hoàn toàn phía trình duyệt (WebGPU) không cần giữ session trên Server.
+
 ## 8. Truy vết tài liệu
 
 Sáu bài báo dưới đây có trong `papers/`. Thông tin thư mục lấy từ trang đầu của từng PDF; riêng [P5] xác nhận mã arXiv trong file.
@@ -698,6 +700,8 @@ Ghi chú: ý tưởng gốc không chỉ định [P3] làm backbone; đây là t
 | A-14 | Disturbing chỉ có hoạt hình, NSFW chỉ có người thật; mô hình có thể học phong cách thay vì nội dung? | PR-AUC trong miền cao nhưng năng lực ngoài miền thấp | Đánh giá chéo miền, thêm domain tag, hoặc head phụ `unsafe visual` dùng chung |
 | A-15 | ViHSD hoặc ViCTSD có giấy phép cho fine-tune và dùng trong sản phẩm không, trong khi ViSoBERT chỉ cho nghiên cứu? | Phase 2 tiếng Việt có thể bị chặn về pháp lý | Xin phép nhóm UIT, hoặc thay bằng encoder có giấy phép thương mại |
 | A-16 | ASR và classifier có kịp trong cửa sổ nhìn trước 5–10 giây? Chọn `large-v3`, `distil-large-v3` hay `medium`? | Nếu không kịp, phải tăng khoảng nhìn trước hoặc giảm kích thước model | Benchmark với int8, đo độ trễ p95 trên GPU mục tiêu |
+| A-17 | Kích thước cửa sổ ngữ cảnh trượt $L$ tối ưu là bao nhiêu (`4`, `8`, `16` hay `32`)? | Ảnh hưởng đồng thời khả năng bắt lệch pha Audio–Visual và độ trễ GPU | Chạy Ablation trên tập test XD-Violence với $L \in \{4, 8, 16, 32\}$, chọn điểm bão hòa Macro PR-AUC |
+| A-18 | Bộ tham số Calibration và cặp ngưỡng Hysteresis ($\tau_{\text{med}}, \tau_{\text{high}}$) tối ưu trên từng nhãn? | Quyết định mức giảm gai nhiễu đơn lẻ so với độ trễ phản ứng Hard Block | Chỉnh Temperature Scaling và quét cặp ngưỡng trên validation không cân bằng |
 
 ## 10. Roadmap
 
@@ -719,6 +723,7 @@ Ghi chú: ý tưởng gốc không chỉ định [P3] làm backbone; đây là t
 | Adaptive Bitrate Streaming (DASH/HLS) | Cách truyền video chia thành nhiều phân đoạn nhỏ; trình phát chọn bitrate và tải đệm trước theo băng thông |
 | Annotation mask | Mặt nạ đánh dấu nhãn có thông tin; nhãn bị mask không đóng góp gradient |
 | Bag / Instance | Trong MIL, bag là một video, instance là một cửa sổ thời gian bên trong video |
+| Causal Conv1D | Tích chập 1D trượt dọc trục thời gian với đệm `0` chỉ ở bên trái (Left Causal Padding), chặn nhìn trộm tương lai |
 | Cross-Modal Attention | Cơ chế chú ý cho phép một modality truy vấn thông tin từ modality khác, dùng để căn chỉnh chuỗi lệch pha |
 | Dataset shortcut | Mô hình học đặc trưng nhận dạng tập dữ liệu thay vì học nội dung |
 | Domain Gap | Khác biệt phân bố dữ liệu giữa các miền, ở đây là người thật, trò chơi điện tử và hoạt hình |
@@ -731,6 +736,8 @@ Ghi chú: ý tưởng gốc không chỉ định [P3] làm backbone; đây là t
 | F2-score | Trung bình điều hoà của precision và recall với β = 2, ưu tiên recall |
 | Faster-whisper | Bản triển khai Whisper trên CTranslate2, hỗ trợ word timestamps và chạy nhanh hơn bản gốc |
 | Hard Block | Chặn toàn bộ video khi phát hiện nhãn rủi ro nặng |
+| Hard Negative Mining | Cơ chế ép các cửa sổ sạch có điểm giả cao nhất (như chơi thể thao mạnh) về `0` khi chạy $\text{Top-}K$ trên video âm ($y=0$) |
+| Hysteresis / Persistence Check | Bộ lọc hậu xử lý hai ngưỡng khi chạy online: chặn ngay ở ngưỡng cao $\tau_{\text{high}}$, hoặc yêu cầu 2 cửa sổ liên tiếp vượt $\tau_{\text{med}}$ |
 | Label status | Trạng thái phủ sóng `active`, `pending` hoặc `external` của một nhãn |
 | Look-ahead Sliding Window | Cửa sổ trượt được gửi đi trước con trỏ phát một khoảng, để kết quả có sẵn trước khi nội dung tới màn hình |
 | Macro averaging | Lấy trung bình chỉ số trên từng nhãn với trọng số bằng nhau, không phụ thuộc tần suất nhãn |
@@ -745,6 +752,7 @@ Ghi chú: ý tưởng gốc không chỉ định [P3] làm backbone; đây là t
 | PR-AUC | Diện tích dưới đường cong precision–recall, tập trung vào lớp dương |
 | Safe Start UX | Quy trình tạm dừng ngắn lúc mở video để chấm điểm cửa sổ đầu trước khi phát |
 | Sigmoid | Hàm kích hoạt đưa từng logit về khoảng (0, 1) một cách độc lập |
+| Sliding Context Buffer ($L$) | Hàng đợi trượt FIFO trên Server giữ cố định $L$ cửa sổ gần nhất $[t-L+1 \dots t]$ để giữ độ phức tạp $\mathcal{O}(L^2)$ |
 | Soft Intervention | Can thiệp cục bộ: tắt tiếng hoặc chèn beep và che phụ đề trong khoảng thời gian vi phạm |
 | Top-K pooling | Lấy trung bình K cửa sổ có điểm cao nhất trong một video để tính mất mát |
 | Transcript | Văn bản chuyển từ lời thoại, kèm dấu thời gian |
