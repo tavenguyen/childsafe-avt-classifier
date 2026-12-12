@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -55,6 +56,10 @@ def _build_auth_opts(cookies: Path | None, cookies_from_browser: str | None) -> 
         opts["cookiefile"] = str(cookies)
     if cookies_from_browser is not None:
         opts["cookiesfrombrowser"] = (cookies_from_browser,)
+    node_path = shutil.which("node")
+    if node_path:
+        opts["js_runtimes"] = {"node": {"path": node_path}}
+        opts["remote_components"] = ["ejs:github"]
     return opts
 
 
@@ -147,22 +152,31 @@ def download_one_video(
     if delay > 0:
         time.sleep(delay)
     url = f"https://www.youtube.com/watch?v={vid}"
-    ydl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "format": f"bestvideo[height<={max_height}]+bestaudio/best[height<={max_height}]/best",
-        "merge_output_format": "mp4",
-        "outtmpl": str(label_dir / "%(id)s.%(ext)s"),
-        "retries": 3,
-        "socket_timeout": 20,
-        **auth_opts,
-    }
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.download([url])
-        return "downloaded"
-    except Exception:  # noqa: BLE001
-        return "failed"
+    format_candidates: list[str | None] = [
+        f"bestvideo[height<={max_height}]+bestaudio/best[height<={max_height}]",
+        "bestvideo+bestaudio/best",
+        "18/22/best",
+        None,
+    ]
+    for fmt in format_candidates:
+        ydl_opts: dict[str, Any] = {
+            "quiet": True,
+            "no_warnings": True,
+            "merge_output_format": "mp4",
+            "outtmpl": str(label_dir / "%(id)s.%(ext)s"),
+            "retries": 2,
+            "socket_timeout": 20,
+            **auth_opts,
+        }
+        if fmt is not None:
+            ydl_opts["format"] = fmt
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.download([url])
+            return "downloaded"
+        except Exception:  # noqa: BLE001
+            continue
+    return "failed"
 
 
 def run_download(
