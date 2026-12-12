@@ -25,7 +25,7 @@ related: "docs/00-idea.md (mục 3.3, 3.7, DD-14), docs/datasets-and-citations.m
 
 ## 1. Ý nghĩa 5 file `.json` trong `disturbed-youtube-kids/`
 
-Toàn bộ 5 file đều ở định dạng **JSON Lines (NDJSON)**, chỉ chứa **metadata + YouTube video `id`** (không chứa sẵn file `.mp4` hay `.wav`).
+Cả 5 file đều dùng định dạng JSON Lines (NDJSON) và chỉ lưu metadata cùng YouTube video `id`, không có sẵn file `.mp4` hay `.wav`.
 
 | File | Dung lượng | Nội dung & Nhãn | Giá trị sử dụng |
 |---|---|---|---|
@@ -39,22 +39,16 @@ Toàn bộ 5 file đều ở định dạng **JSON Lines (NDJSON)**, chỉ chứ
 
 ## 2. Vai trò của 4 file lớn (~881K video)
 
-Trong bài báo [P4], nhóm tác giả tách làm 2 giai đoạn: trích một tập con để gán nhãn thủ công làm chuẩn huấn luyện, và thu thập quy mô lớn để **đo lường hiện trạng trên toàn YouTube**.
+Trong bài báo [P4], nhóm tác giả gán nhãn thủ công một tập nhỏ để huấn luyện, rồi dùng mô hình đó quét trên tập lớn nhằm đo hiện trạng video độc hại trên YouTube.
 
-Bốn file lớn (`elsagate_related_videos.json`, `other_child_related_videos.json`, `random_videos.json`, `popular_videos.json`) được thu thập theo kiểu **"vết dầu loang" (snowball sampling)** từ 12.097 video hạt giống qua 3 bước nhảy gợi ý:
-
-- **Đo tỷ lệ phơi nhiễm của trẻ em:** Dùng mô hình đã huấn luyện để quét ~881K video nhằm trả lời câu hỏi *"Trẻ xem video lành mạnh thì sau bao nhiêu lượt gợi ý sẽ gặp video độc hại?"* (bài báo ghi nhận `1,05%` nhóm Elsagate-related là độc hại và `3,5%` xác suất gặp trong 10 lượt gợi ý).
-- **Kho Metadata quy mô lớn:** Lưu tiêu đề, mô tả, thẻ tag, lượt xem/thích/không thích phục vụ phân tích thuật toán gợi ý YouTube (có thể tham khảo cho bộ lọc Metadata Tầng 2, không dùng huấn luyện Audio-Visual).
+Bốn file lớn (`elsagate_related_videos.json`, `other_child_related_videos.json`, `random_videos.json`, `popular_videos.json`) được gom theo kiểu snowball sampling từ 12.097 video hạt giống qua 3 bước nhảy gợi ý. Tác giả dùng kho dữ liệu này để ước lượng xác suất trẻ gặp nội dung độc hại khi xem theo chuỗi gợi ý (kết quả ghi nhận `1,05%` video nhóm Elsagate-related là độc hại và `3,5%` xác suất gặp trong 10 lượt gợi ý). Ngoài ra, metadata của gần 900K video (tiêu đề, mô tả, thẻ tag, lượt xem, lượt thích/không thích) có thể dùng tham khảo cho bộ lọc Metadata Tầng 2, nhưng không dùng cho nhánh Audio-Visual.
 
 ---
 
 ## 3. Vì sao chỉ huấn luyện trên `groundtruth_videos.json`?
 
-1. **Nhãn thật (Ground Truth) vs Nhãn dự đoán (Pseudo-label):**
-   - `groundtruth_videos.json` là file duy nhất được **con người kiểm duyệt thủ công** (2 tác giả và 76 sinh viên đánh giá chéo, độ đồng thuận Fleiss' $\kappa = 0.60$) tạo ra `classification_label`.
-   - 4 file lớn không được con người xem; trường `prediction` chỉ là kết quả đoán lại của bộ phân loại cũ (độ chính xác `84,3%`). Huấn luyện trên đó sẽ khiến mô hình mới học theo sai số cũ (*confirmation bias / label noise*).
-2. **Bản chất `prediction` cũ chỉ dựa trên Metadata:**
-   - Mô hình cũ chủ yếu dùng tiêu đề, thẻ tag, thumbnail và thống kê lượt xem — không phân tích chuỗi khung hình động và âm thanh theo từng cửa sổ như `VideoMAE + CLIP + AST`.
-3. **Tối ưu chi phí tải `.mp4` và đúng phạm vi nhãn:**
-   - Tải ~881K video qua `yt-dlp` là bất khả thi. Tập `groundtruth_videos.json` cung cấp đúng phần cốt lõi cho nhãn **Disturbing/Horror**: `929 disturbing` (dương) và `1.513 suitable` (âm hoạt hình/thiếu nhi).
-   - **Lưu ý:** Không dùng `419 restricted` cho nhãn `NSFW/Sexual` (xem `DD-14` trong [00-idea.md](../00-idea.md#L642)).
+Chỉ `groundtruth_videos.json` có nhãn `classification_label` do người thật kiểm duyệt (2 tác giả cùng 76 sinh viên đánh giá chéo, độ đồng thuận Fleiss' $\kappa = 0.60$). Bốn file lớn còn lại không qua kiểm duyệt thủ công; trường `prediction` chỉ là kết quả đoán lại của bộ phân loại cũ với độ chính xác `84,3%`. Nếu tải video từ 4 file này về train, mô hình mới sẽ học theo chính sai số của mô hình cũ (*confirmation bias / label noise*).
+
+Hơn nữa, mô hình của Papadamou et al. chủ yếu phân tích tiêu đề, thẻ tag, thumbnail và thống kê lượt xem, nên nhãn `prediction` không phản ánh diễn biến khung hình và âm thanh theo từng cửa sổ thời gian như `VideoMAE + CLIP + AST`.
+
+Về mặt thực tế, việc tải gần 881K video `.mp4` qua `yt-dlp` là bất khả thi về băng thông lẫn dung lượng lưu trữ. Tập `groundtruth_videos.json` cung cấp đúng phần cốt lõi cho nhãn `Disturbing/Horror`: `929 disturbing` (dương) và `1.513 suitable` (âm hoạt hình/thiếu nhi). Lưu ý không dùng `419 restricted` cho nhãn `NSFW/Sexual` theo quyết định `DD-14` trong [00-idea.md](../00-idea.md#L642).
