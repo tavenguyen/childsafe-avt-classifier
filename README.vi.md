@@ -18,6 +18,8 @@ Nhánh **Transcript** chạy `faster-whisper` lấy mốc thời gian cấp từ
 |---|---|
 | [00-idea.md](docs/00-idea.md) | Đặc tả bài toán, dữ liệu, kiến trúc hệ thống và nhật ký quyết định |
 | [datasets-and-citations.md](docs/datasets-and-citations.md) | Quy định bảo vệ dữ liệu, cấu trúc kỹ thuật và trích dẫn 4 bộ dữ liệu |
+| [00-architecture-overview.md](docs/concepts/architecture/00-architecture-overview.md) | Bản đồ kiến trúc tổng thể Audio-Visual-Transcript & danh mục 7 tài liệu kiến trúc |
+| [00-training-pipeline-overview.md](docs/concepts/training/00-training-pipeline-overview.md) | Chiến lược trích xuất & huấn luyện End-to-End (Local Tunnel → Colab T4 → Drive 5TB) |
 | [01-window-size-and-frame-sampling.md](docs/concepts/architecture/01-window-size-and-frame-sampling.md) | Chọn cửa sổ $W$, lấy mẫu $N / N_{\text{CLIP}}$, chuẩn hóa $224 \times 224$ và biến đổi Tensor |
 | [02-audio-log-mel-and-encoder-benchmark.md](docs/concepts/architecture/02-audio-log-mel-and-encoder-benchmark.md) | Nhánh Audio $16\text{ kHz}$, Log-Mel Spectrogram và khung Benchmark Encoder |
 | [03-cross-modal-attention.md](docs/concepts/architecture/03-cross-modal-attention.md) | Cross-Modal Attention, Causal Masking và ranh giới Frozen vs Trainable |
