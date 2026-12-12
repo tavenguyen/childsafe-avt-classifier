@@ -52,3 +52,15 @@ Chỉ `groundtruth_videos.json` có nhãn `classification_label` do người th�
 Hơn nữa, mô hình của Papadamou et al. chủ yếu phân tích tiêu đề, thẻ tag, thumbnail và thống kê lượt xem, nên nhãn `prediction` không phản ánh diễn biến khung hình và âm thanh theo từng cửa sổ thời gian như `VideoMAE + CLIP + AST`.
 
 Về mặt thực tế, việc tải gần 881K video `.mp4` qua `yt-dlp` là bất khả thi về băng thông lẫn dung lượng lưu trữ. Tập `groundtruth_videos.json` cung cấp đúng phần cốt lõi cho nhãn `Disturbing/Horror`: `929 disturbing` (dương) và `1.513 suitable` (âm hoạt hình/thiếu nhi). Lưu ý không dùng `419 restricted` cho nhãn `NSFW/Sexual` theo quyết định `DD-14` trong [00-idea.md](../00-idea.md#L642).
+
+---
+
+## 4. Kết quả kiểm tra video còn khả dụng thực tế
+
+Do dữ liệu thu thập từ giai đoạn 2018–2020, nhiều video đã bị YouTube gỡ bỏ hoặc chuyển sang riêng tư. Khi chạy kiểm tra tự động bằng [prepare_disturbed_yt_kids.py](../../scripts/prepare_disturbed_yt_kids.py) (`mode = check`, ngày 2026-12-12) trên toàn bộ `2.442` video thuộc hai nhãn mục tiêu trong `groundtruth_videos.json`, kết quả ghi nhận **446 video còn khả dụng** (`~18,3%`):
+
+| Nhãn | Còn khả dụng | Không khả dụng | Tổng gốc |
+|---|---|---|---|
+| `disturbing` | **176** | 753 | 929 |
+| `suitable` | **270** | 1.243 | 1.513 |
+| **Tổng cộng** | **446** | **1.996** | **2.442** |
