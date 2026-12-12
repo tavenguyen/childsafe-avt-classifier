@@ -78,3 +78,15 @@ Khi đưa vào pipeline huấn luyện của dự án (nhãn nhị phân `Violen
 
 - **Nhãn `Violence`:** `_label_A` (hoặc `A-0-0`) $\rightarrow$ `0` (âm); có bất kỳ mã nào thuộc `{B1, B2, B4, B5, B6, G}` $\rightarrow$ `1` (dương).
 - **Nhãn `Disturbing/Horror` và `NSFW/Sexual`:** để `null` (`m = 0`), không cập nhật gradient từ tập này.
+
+---
+
+## 5. Kết quả kiểm tra cân bằng dữ liệu thực tế
+
+Khi chạy [audit_xd_violence_labels.py](../../scripts/audit_xd_violence_labels.py) trên `3.754` file `.mp4` hiện có trong `data/raw/xd-violence/`:
+
+- **Cân bằng nhị phân (`Violence` vs `Normal`):** `1.924` video bạo lực (`51,3%`) và `1.830` video bình thường (`48,7%`) — tỷ lệ cân bằng tốt cho bài toán nhị phân `Violence`.
+- **Phân bố từng mã nhãn con:**
+  - `B1` (Fighting): `493` (`13,1%`) · `B6` (Car accident): `451` (`12,0%`) · `B4` (Riot): `436` (`11,6%`) · `G` (Explosion): `383` (`10,2%`) · `B2` (Shooting): `352` (`9,4%`).
+  - `B5` (Abuse) rất hiếm: chỉ `33` video (`0,9%`).
+- **Tương quan đồng xuất hiện:** Cặp hay đi cùng nhau nhất là `B2 + G` (Shooting + Explosion: `78` video), `B1 + B2` (`62` video) và `B2 + B6` (`42` video).
