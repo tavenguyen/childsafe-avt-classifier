@@ -199,41 +199,117 @@ def _extract_audio_pcm_16k(mp4_path: Path) -> np.ndarray | None:
     return pcm
 
 
+def _probe_duration_ffprobe(mp4_path: Path) -> float:
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        str(mp4_path.resolve()),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False, shell=False)  # noqa: S603
+    val = proc.stdout.strip()
+    if not val:
+        raise ValueError(f"ffprobe failed to read duration: {mp4_path}")
+    return max(0.1, float(val))
+
+
+def _decode_video_windows_ffmpeg(
+    mp4_path: Path,
+    window_sec: float,
+    chunk_windows: int,
+) -> tuple[float, int, list[tuple[int, np.ndarray]]]:
+    """Fallback decoder using system ffmpeg for AV1/VP9 or streams unsupported by decord."""
+    duration_sec = _probe_duration_ffprobe(mp4_path)
+    total_windows = max(1, int(duration_sec // window_sec))
+    fps_eff = NUM_VIDEOMAE_FRAMES / window_sec
+    frame_bytes = 224 * 224 * 3
+
+    chunks: list[tuple[int, np.ndarray]] = []
+    for start_w in range(0, total_windows, chunk_windows):
+        end_w = min(total_windows, start_w + chunk_windows)
+        win_arrays: list[np.ndarray] = []
+        for w_idx in range(start_w, end_w):
+            t0 = w_idx * window_sec
+            cmd = [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file",
+                "-ss",
+                f"{t0:.3f}",
+                "-t",
+                f"{window_sec:.3f}",
+                "-i",
+                str(mp4_path.resolve()),
+                "-vf",
+                f"fps={fps_eff:.4f},scale=224:224:flags=bilinear",
+                "-frames:v",
+                str(NUM_VIDEOMAE_FRAMES),
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-",
+            ]
+            proc = subprocess.run(cmd, capture_output=True, timeout=60, check=False, shell=False)  # noqa: S603
+            raw = proc.stdout
+            n_read = len(raw) // frame_bytes
+            if n_read == 0:
+                arr = np.zeros((NUM_VIDEOMAE_FRAMES, 224, 224, 3), dtype=np.uint8)
+            else:
+                arr = np.frombuffer(raw[: n_read * frame_bytes], dtype=np.uint8).reshape(n_read, 224, 224, 3)
+                if n_read < NUM_VIDEOMAE_FRAMES:
+                    pad = np.repeat(arr[-1:], NUM_VIDEOMAE_FRAMES - n_read, axis=0)
+                    arr = np.concatenate([arr, pad], axis=0)
+            win_arrays.append(arr)
+        chunks.append((start_w, np.stack(win_arrays, axis=0)))
+    return duration_sec, total_windows, chunks
+
+
 def _decode_video_windows_chunked(
     mp4_path: Path,
     window_sec: float,
     chunk_windows: int,
 ) -> tuple[float, int, list[tuple[int, np.ndarray]]]:
-    """Generator-style helper returning (duration_sec, total_windows, list_of_chunks)."""
-    # Imported lazily so Windows local tools/tests don't require decord installed.
-    from decord import VideoReader, cpu  # type: ignore[import-not-found]
+    """Decode video into (C_win, 16, 224, 224, 3) chunks using decord with ffmpeg fallback."""
+    try:
+        from decord import VideoReader, cpu  # type: ignore[import-not-found]
 
-    vr = VideoReader(str(mp4_path), ctx=cpu(0), width=224, height=224)
-    total_frames = len(vr)
-    if total_frames <= 0:
-        raise ValueError(f"Empty video stream: {mp4_path}")
-    fps = float(vr.get_avg_fps() or 30.0)
-    duration_sec = total_frames / max(1e-3, fps)
-    total_windows = max(1, int(duration_sec // window_sec))
+        vr = VideoReader(str(mp4_path), ctx=cpu(0), width=224, height=224)
+        total_frames = len(vr)
+        if total_frames <= 0:
+            raise ValueError(f"Empty video stream: {mp4_path}")
+        fps = float(vr.get_avg_fps() or 30.0)
+        duration_sec = total_frames / max(1e-3, fps)
+        total_windows = max(1, int(duration_sec // window_sec))
 
-    chunks: list[tuple[int, np.ndarray]] = []
-    for start_w in range(0, total_windows, chunk_windows):
-        end_w = min(total_windows, start_w + chunk_windows)
-        frame_indices: list[int] = []
-        for w_idx in range(start_w, end_w):
-            t0 = w_idx * window_sec
-            t1 = min(duration_sec, (w_idx + 1) * window_sec)
-            if t1 <= t0:
-                t1 = duration_sec
-            f0 = min(total_frames - 1, max(0, int(round(t0 * fps))))
-            f1 = min(total_frames - 1, max(f0, int(round(t1 * fps)) - 1))
-            lin = np.linspace(f0, f1, num=NUM_VIDEOMAE_FRAMES, dtype=np.int64)
-            frame_indices.extend(lin.tolist())
+        chunks: list[tuple[int, np.ndarray]] = []
+        for start_w in range(0, total_windows, chunk_windows):
+            end_w = min(total_windows, start_w + chunk_windows)
+            frame_indices: list[int] = []
+            for w_idx in range(start_w, end_w):
+                t0 = w_idx * window_sec
+                t1 = min(duration_sec, (w_idx + 1) * window_sec)
+                if t1 <= t0:
+                    t1 = duration_sec
+                f0 = min(total_frames - 1, max(0, int(round(t0 * fps))))
+                f1 = min(total_frames - 1, max(f0, int(round(t1 * fps)) - 1))
+                lin = np.linspace(f0, f1, num=NUM_VIDEOMAE_FRAMES, dtype=np.int64)
+                frame_indices.extend(lin.tolist())
 
-        batch_arr = vr.get_batch(frame_indices).asnumpy()  # (C_win * 16, 224, 224, 3) uint8
-        batch_arr = batch_arr.reshape(end_w - start_w, NUM_VIDEOMAE_FRAMES, 224, 224, 3)
-        chunks.append((start_w, batch_arr))
-    return duration_sec, total_windows, chunks
+            batch_arr = vr.get_batch(frame_indices).asnumpy()  # (C_win * 16, 224, 224, 3) uint8
+            batch_arr = batch_arr.reshape(end_w - start_w, NUM_VIDEOMAE_FRAMES, 224, 224, 3)
+            chunks.append((start_w, batch_arr))
+        return duration_sec, total_windows, chunks
+    except Exception:  # noqa: BLE001
+        return _decode_video_windows_ffmpeg(mp4_path, window_sec, chunk_windows)
 
 
 class FrozenBackboneBundle:
@@ -301,7 +377,11 @@ class FrozenBackboneBundle:
         pixel_values = inputs["pixel_values"].to(self.device, dtype=self.dtype, non_blocking=True)
 
         if hasattr(self.stat_model, "get_image_features"):
-            emb = self.stat_model.get_image_features(pixel_values=pixel_values)
+            emb_out = self.stat_model.get_image_features(pixel_values=pixel_values)
+            if isinstance(emb_out, torch.Tensor):
+                emb = emb_out
+            else:
+                emb = emb_out.pooler_output if getattr(emb_out, "pooler_output", None) is not None else emb_out.last_hidden_state.mean(dim=1)
         elif hasattr(self.stat_model, "vision_model"):
             v_out = self.stat_model.vision_model(pixel_values=pixel_values)
             emb = v_out.pooler_output if getattr(v_out, "pooler_output", None) is not None else v_out.last_hidden_state.mean(dim=1)
