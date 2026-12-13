@@ -224,52 +224,55 @@ def _decode_video_windows_ffmpeg(
     window_sec: float,
     chunk_windows: int,
 ) -> tuple[float, int, list[tuple[int, np.ndarray]]]:
-    """Fallback decoder using system ffmpeg for AV1/VP9 or streams unsupported by decord."""
+    """Single-pass streaming ffmpeg decoder for AV1/VP9 or streams unsupported by decord."""
     duration_sec = _probe_duration_ffprobe(mp4_path)
     total_windows = max(1, int(duration_sec // window_sec))
     fps_eff = NUM_VIDEOMAE_FRAMES / window_sec
     frame_bytes = 224 * 224 * 3
+    win_bytes = NUM_VIDEOMAE_FRAMES * frame_bytes
 
+    cmd = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file",
+        "-i",
+        str(mp4_path.resolve()),
+        "-vf",
+        f"fps={fps_eff:.6f},scale=224:224:flags=bilinear",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-",
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, shell=False)  # noqa: S603
     chunks: list[tuple[int, np.ndarray]] = []
-    for start_w in range(0, total_windows, chunk_windows):
-        end_w = min(total_windows, start_w + chunk_windows)
-        win_arrays: list[np.ndarray] = []
-        for w_idx in range(start_w, end_w):
-            t0 = w_idx * window_sec
-            cmd = [
-                "ffmpeg",
-                "-v",
-                "error",
-                "-protocol_whitelist",
-                "file",
-                "-ss",
-                f"{t0:.3f}",
-                "-t",
-                f"{window_sec:.3f}",
-                "-i",
-                str(mp4_path.resolve()),
-                "-vf",
-                f"fps={fps_eff:.4f},scale=224:224:flags=bilinear",
-                "-frames:v",
-                str(NUM_VIDEOMAE_FRAMES),
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgb24",
-                "-",
-            ]
-            proc = subprocess.run(cmd, capture_output=True, timeout=60, check=False, shell=False)  # noqa: S603
-            raw = proc.stdout
-            n_read = len(raw) // frame_bytes
-            if n_read == 0:
-                arr = np.zeros((NUM_VIDEOMAE_FRAMES, 224, 224, 3), dtype=np.uint8)
-            else:
-                arr = np.frombuffer(raw[: n_read * frame_bytes], dtype=np.uint8).reshape(n_read, 224, 224, 3)
-                if n_read < NUM_VIDEOMAE_FRAMES:
-                    pad = np.repeat(arr[-1:], NUM_VIDEOMAE_FRAMES - n_read, axis=0)
-                    arr = np.concatenate([arr, pad], axis=0)
-            win_arrays.append(arr)
-        chunks.append((start_w, np.stack(win_arrays, axis=0)))
+    try:
+        assert proc.stdout is not None
+        for start_w in range(0, total_windows, chunk_windows):
+            end_w = min(total_windows, start_w + chunk_windows)
+            c_win = end_w - start_w
+            need_bytes = c_win * win_bytes
+            raw = proc.stdout.read(need_bytes)
+            arr = np.zeros((c_win, NUM_VIDEOMAE_FRAMES, 224, 224, 3), dtype=np.uint8)
+            n_frames = len(raw) // frame_bytes
+            if n_frames > 0:
+                flat = np.frombuffer(raw[: n_frames * frame_bytes], dtype=np.uint8).reshape(n_frames, 224, 224, 3)
+                for w_i in range(c_win):
+                    f0 = w_i * NUM_VIDEOMAE_FRAMES
+                    f1 = min(n_frames, f0 + NUM_VIDEOMAE_FRAMES)
+                    if f0 < n_frames:
+                        k = f1 - f0
+                        arr[w_i, :k] = flat[f0:f1]
+                        if k < NUM_VIDEOMAE_FRAMES:
+                            arr[w_i, k:] = flat[f1 - 1 : f1]
+            chunks.append((start_w, arr))
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
+        proc.wait(timeout=30)
     return duration_sec, total_windows, chunks
 
 
@@ -755,7 +758,7 @@ def main() -> None:
     parser.add_argument("--n-clip", type=int, choices=(1, 2, 4, 8), default=DEFAULT_N_CLIP)
     parser.add_argument("--export-all-nclip", action="store_true", help="Export V_stat_1/2/4/8 in a single pass")
     parser.add_argument("--decode-chunk-windows", type=int, default=32)
-    parser.add_argument("--window-batch-size", type=int, default=8)
+    parser.add_argument("--window-batch-size", type=int, default=16)
     parser.add_argument("--sync-batch-size", type=int, default=50)
     parser.add_argument("--videomae-id", type=str, default=DEFAULT_BACKBONES["videomae"])
     parser.add_argument("--clip-id", type=str, default=DEFAULT_BACKBONES["static_vision"])
