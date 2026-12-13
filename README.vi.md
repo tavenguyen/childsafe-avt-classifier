@@ -91,3 +91,39 @@ Nhánh **Transcript** chạy `faster-whisper` lấy mốc thời gian cấp từ
   doi={10.18653/v1/P19-1656}
 }
 ```
+
+### 3. SigLIP (Backbone Hình ảnh tĩnh)
+
+Checkpoint mặc định: `google/siglip-base-patch16-224` (xuất thẳng vector `768`-d đồng bộ với VideoMAE và AST thay vì `512`-d của CLIP-base; tùy biến qua `--clip-id`).
+
+```bibtex
+@inproceedings{zhai2023sigmoid,
+  title={Sigmoid Loss for Language Image Pre-Training},
+  author={Zhai, Xiaohua and Mustafa, Basil and Kolesnikov, Alexander and Beyer, Lucas},
+  booktitle={Proceedings of the IEEE/CVF International Conference on Computer Vision (ICCV)},
+  pages={11975--11986},
+  year={2023}
+}
+```
+
+### 4. AST (Audio Spectrogram Transformer Backbone)
+
+Checkpoint mặc định: `MIT/ast-finetuned-audioset-10-10-0.4593` (phổ Log-Mel `16 kHz`, xuất `768`-d; tùy biến qua `--ast-id`).
+
+```bibtex
+@inproceedings{gong2021ast,
+  title={{AST}: Audio Spectrogram Transformer},
+  author={Gong, Yuan and Chung, Yu-An and Glass, James},
+  booktitle={Proc. Interspeech 2021},
+  pages={571--575},
+  year={2021}
+}
+```
+
+### Bảng 3 Pretrained Backbones mặc định (Giai đoạn 1)
+
+| Luồng tín hiệu | Checkpoint Hugging Face | Chuẩn đầu vào | Chiều vector | Cờ tùy biến CLI |
+|---|---|---|---|---|
+| Hình ảnh động | `MCG-NJU/videomae-base` | `16 × 3 × 224 × 224` | `768` | `--videomae-id` |
+| Hình ảnh tĩnh | `google/siglip-base-patch16-224` | `N_CLIP × 3 × 224 × 224` | `768` | `--clip-id` |
+| Âm thanh phi ngôn ngữ | `MIT/ast-finetuned-audioset-10-10-0.4593` | `16 kHz` mono PCM | `768` | `--ast-id` |
