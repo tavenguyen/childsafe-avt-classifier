@@ -491,6 +491,9 @@ def run_extraction(args: argparse.Namespace) -> None:
                     "audio_valid": [],
                     **({f"V_stat_{k}": [] for k in (1, 2, 4, 8)} if args.export_all_nclip else {"V_stat": []}),
                 }
+            elif vid not in buffers:
+                # Previous chunk of this video failed and was dropped; skip remaining chunks.
+                continue
 
             buf = buffers[vid]
             c_win = chunk.frames_uint8.shape[0]
@@ -566,6 +569,7 @@ def run_extraction(args: argparse.Namespace) -> None:
                         sync_pt_batch_to_drive(pt_dir, drive_out_dir, pending_sync)
                         pending_sync.clear()
             except Exception as exc:  # noqa: BLE001
+                print(f"[gpu_extract] Failed on {vid}: {exc}")
                 failures.append({"video_id": vid, "stage": "gpu_extract", "error": str(exc)})
                 buffers.pop(vid, None)
 
