@@ -34,6 +34,8 @@ scope: "Theo dõi số liệu thực nghiệm trên Google Colab T4 để phục
   - **Tổng ETA dự kiến:** `43,16 giờ` (`DYTK: 6,10h`, `Elsagate: 12,72h`, `Porn-2K: 10,82h`, `XD-Violence: 13,52h`).
 - **Hành động tối ưu:** Chuyển `_decode_video_windows_ffmpeg` sang đọc **1-pass streaming pipe** cho cả video và tăng `--window-batch-size` từ `8` lên `16`.
 
+![Kết quả Pilot Benchmark Lần 1](./assets/pilot_benchmark_v1.png)
+
 ### Lần 2 (2026-12-13 16:49 — sau tối ưu 1-pass `ffmpeg` streaming & batch `16`)
 - **Kết quả:** **20/20 video thành công (0 lỗi)** trong **146,4s (~2,4 phút)** (nhanh hơn **31%** so với Lần 1).
   - $V_{\text{net}} = 6,24\text{ MB/s}$ (kéo cả 161,04 GB mất ~7,34h).
@@ -62,6 +64,8 @@ scope: "Theo dõi số liệu thực nghiệm trên Google Colab T4 để phục
 | $(6\text{s}, 1)$ | `0.9326 ± 0.0124` | `0.8956 ± 0.0300` | 68.8 ms | 0.0115 | 0.9309 |
 | $(4\text{s}, 4)$ | `0.9335 ± 0.0101` | `0.9174 ± 0.0261` | 78.8 ms | 0.0197 | 0.9305 |
 | $(6\text{s}, 4)$ | `0.9308 ± 0.0127` | `0.8978 ± 0.0196` | 78.8 ms | 0.0131 | 0.9288 |
+
+![Kết quả 5-Fold CV Benchmark 12 tổ hợp (W, N_CLIP)](./assets/ablation_w_nclip_5fold_cv.jpg)
 
 ---
 
