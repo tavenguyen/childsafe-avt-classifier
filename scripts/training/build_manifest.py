@@ -48,7 +48,7 @@ class VideoRecord:
 def _make_video_id(dataset: str, rel_path: str) -> str:
     """Generate a deterministic, path-safe identifier without exposing raw filenames."""
     prefix = dataset.replace("-", "_")
-    digest = hashlib.sha1(rel_path.encode("utf-8")).hexdigest()[:12]
+    digest = hashlib.sha256(rel_path.encode("utf-8")).hexdigest()[:12]
     return f"{prefix}__{digest}"
 
 
@@ -74,7 +74,7 @@ def _probe_media(raw_root: Path, path: Path) -> tuple[Path, ProbeResult]:
         str(target),
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False, shell=False)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False, shell=False)  # noqa: S603
         if proc.returncode != 0 or not proc.stdout.strip():
             return path, ProbeResult(duration_sec=None, has_audio=False, size_bytes=size_bytes)
         payload = json.loads(proc.stdout)
@@ -100,7 +100,7 @@ def _is_valid_media_file(path: Path) -> bool:
 
 def _stratified_split_indices(labels: list[int], ratios: tuple[float, ...], seed: int) -> list[int]:
     """Assign split index (0..len(ratios)-1) stratified by binary label."""
-    rng = random.Random(seed)
+    rng = random.Random(seed)  # noqa: S311 - deterministic ML dataset splitting
     assignments = [0] * len(labels)
     by_label: dict[int, list[int]] = collections.defaultdict(list)
     for idx, lbl in enumerate(labels):
@@ -127,7 +127,7 @@ def _stratified_group_split(
     seed: int,
 ) -> list[str]:
     """Assign train/val split keeping all clips of the same group_id together."""
-    rng = random.Random(seed)
+    rng = random.Random(seed)  # noqa: S311 - deterministic ML dataset splitting
     group_to_indices: dict[str, list[int]] = collections.defaultdict(list)
     for idx, gid in enumerate(group_ids):
         group_to_indices[gid].append(idx)
@@ -337,7 +337,7 @@ def _select_stratified_subset(
     prefer_pilot_diversity: bool = False,
 ) -> list[VideoRecord]:
     """Select balanced records per dataset across labels, durations, and audio presence."""
-    rng = random.Random(seed)
+    rng = random.Random(seed)  # noqa: S311 - deterministic ML dataset splitting
     selected: list[VideoRecord] = []
     by_ds: dict[str, list[VideoRecord]] = collections.defaultdict(list)
     for rec in records:

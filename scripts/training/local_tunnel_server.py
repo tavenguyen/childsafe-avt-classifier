@@ -258,7 +258,7 @@ def _spawn_cloudflared(local_url: str) -> subprocess.Popen[str]:
             "cloudflared not found in PATH. Install on Windows via: "
             "winget install --id Cloudflare.cloudflared"
         )
-    proc = subprocess.Popen(
+    proc = subprocess.Popen(  # noqa: S603 - fixed binary path from shutil.which
         [exe, "tunnel", "--url", local_url],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,

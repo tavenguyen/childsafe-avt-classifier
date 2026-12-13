@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import collections
 import json
 import os
 import queue
@@ -166,7 +165,7 @@ def _download_with_resume(
         except (httpx.RequestError, httpx.HTTPStatusError) as exc:
             if attempt == max_retries - 1:
                 raise RuntimeError(f"Failed downloading {url} after {max_retries} retries: {exc}") from exc
-            sleep_sec = (2**attempt) + random.uniform(0.1, 0.8)
+            sleep_sec = (2**attempt) + random.uniform(0.1, 0.8)  # noqa: S311 - retry jitter
             time.sleep(sleep_sec)
     raise RuntimeError(f"Unreachable retry exit for {url}")
 
@@ -191,7 +190,7 @@ def _extract_audio_pcm_16k(mp4_path: Path) -> np.ndarray | None:
         "f32le",
         "-",
     ]
-    proc = subprocess.run(cmd, capture_output=True, timeout=120, check=False, shell=False)
+    proc = subprocess.run(cmd, capture_output=True, timeout=120, check=False, shell=False)  # noqa: S603
     if proc.returncode != 0 or not proc.stdout:
         return None
     pcm = np.frombuffer(proc.stdout, dtype=np.float32)

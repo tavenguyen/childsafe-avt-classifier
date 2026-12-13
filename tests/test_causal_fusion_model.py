@@ -1,0 +1,234 @@
+"""Unit and end-to-end smoke tests for Causal Fusion model, MIL losses, CV benchmark, and training."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+from safetensors.torch import load_file
+
+from scripts.training import FEATURE_DIM, N_CLIP_FRAME_INDICES
+from scripts.training.audit_extracted_pts import audit_pt_directory
+from scripts.training.benchmark_w_nclip import (
+    compute_composite_score,
+    evaluate_5fold_cv_for_w,
+)
+from scripts.training.causal_fusion_model import (
+    CausalMultimodalClassifier,
+    ModelConfig,
+    masked_bce_two_level,
+    mil_topk_pooling,
+    sparsity_loss,
+    temporal_smoothness_loss,
+)
+from scripts.training.colab_extractor import SUPERSET_8_SUBSETS
+from scripts.training.train_fusion import calibrate_on_validation, train_and_evaluate
+
+
+def test_nclip_superset_index_alignment() -> None:
+    superset = N_CLIP_FRAME_INDICES[8]
+    for n_clip in (1, 2, 4, 8):
+        mapped = tuple(superset[i] for i in SUPERSET_8_SUBSETS[n_clip])
+        assert mapped == N_CLIP_FRAME_INDICES[n_clip]
+
+
+def test_causal_invariance_and_history_limit() -> None:
+    torch.manual_seed(0)
+    model = CausalMultimodalClassifier(ModelConfig(d_model=32, num_heads=4, dropout=0.0, max_history=4))
+    model.eval()
+
+    vd = torch.randn(1, 10, FEATURE_DIM)
+    vs = torch.randn(1, 10, FEATURE_DIM)
+    au = torch.randn(1, 10, FEATURE_DIM)
+    sm = torch.ones(1, 10, dtype=torch.bool)
+    av = torch.ones(1, 10, dtype=torch.bool)
+
+    with torch.inference_mode():
+        out_base = model(vd, vs, au, sm, av, max_history=4)
+
+        # Future perturbations at t >= 5 must not affect t <= 4
+        vd_fut = vd.clone()
+        vs_fut = vs.clone()
+        au_fut = au.clone()
+        vd_fut[:, 5:, :] += 10.0
+        vs_fut[:, 5:, :] -= 8.0
+        au_fut[:, 5:, :] += 5.0
+        out_fut = model(vd_fut, vs_fut, au_fut, sm, av, max_history=4)
+        assert torch.allclose(out_base[:, :5, :], out_fut[:, :5, :], atol=1e-5)
+
+        # Perturbations at t = 0 are outside max_history=4 AND causal conv k=3 at t >= 6
+        vd_past = vd.clone()
+        vd_past[:, 0, :] += 15.0
+        out_past = model(vd_past, vs, au, sm, av, max_history=4)
+        assert torch.allclose(out_base[:, 6:, :], out_past[:, 6:, :], atol=1e-5)
+
+
+def test_all_masked_silent_audio_no_nan() -> None:
+    torch.manual_seed(1)
+    model = CausalMultimodalClassifier(ModelConfig(d_model=32, num_heads=4, dropout=0.1, max_history=4))
+    model.train()
+
+    vd = torch.randn(2, 6, FEATURE_DIM, requires_grad=True)
+    vs = torch.randn(2, 6, FEATURE_DIM)
+    au = torch.zeros(2, 6, FEATURE_DIM)
+    sm = torch.ones(2, 6, dtype=torch.bool)
+    av = torch.zeros(2, 6, dtype=torch.bool)  # 100% silent batch
+
+    logits = model(vd, vs, au, sm, av)
+    assert torch.isfinite(logits).all()
+    pooled = mil_topk_pooling(logits, torch.tensor([6, 4]))
+    loss, _ = masked_bce_two_level(pooled, torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]), torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]))
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert vd.grad is not None and torch.isfinite(vd.grad).all()
+
+
+def test_mil_topk_padding_and_masked_bce_nan_targets() -> None:
+    win_logits = torch.zeros((2, 5, 3), dtype=torch.float32)
+    win_logits[0, :3, 0] = torch.tensor([1.0, 3.0, 2.0])
+    win_logits[0, 3:, 0] = 1e5  # Padded positions must be ignored
+    pooled = mil_topk_pooling(win_logits, lengths=torch.tensor([3, 2]), q=16)
+    assert torch.isclose(pooled[0, 0], torch.tensor(3.0))
+
+    targets = torch.tensor([[1.0, float("nan"), float("nan")], [0.0, float("nan"), float("nan")]])
+    masks = torch.tensor([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    loss, per_lbl = masked_bce_two_level(pooled, targets, masks)
+    assert torch.isfinite(loss)
+    assert per_lbl["disturbing"] == 0.0
+    assert per_lbl["nsfw"] == 0.0
+
+    # Smoothness & sparsity must also ignore padding
+    sm_loss = temporal_smoothness_loss(win_logits, torch.tensor([3, 2]))
+    sp_loss = sparsity_loss(win_logits, torch.tensor([3, 2]))
+    assert torch.isfinite(sm_loss) and torch.isfinite(sp_loss)
+
+
+def test_composite_score_constraints() -> None:
+    rtf, score, ok = compute_composite_score(0.82, latency_ms=230.0, window_sec=4.0, lam=0.15)
+    assert ok is True
+    assert np.isclose(rtf, 0.0575)
+    assert np.isclose(score, 0.82 - 0.15 * 0.0575)
+
+    _, _, fail_lat = compute_composite_score(0.90, latency_ms=520.0, window_sec=4.0)
+    assert fail_lat is False
+
+    _, _, fail_rtf = compute_composite_score(0.90, latency_ms=400.0, window_sec=2.0)
+    assert fail_rtf is False  # 0.4 / 2.0 = 0.20 > 0.15
+
+
+def _write_synthetic_pt_dataset(pt_dir: Path, include_all_nclip: bool = False) -> None:
+    pt_dir.mkdir(parents=True, exist_ok=True)
+    rng = torch.Generator().manual_seed(123)
+    specs = [
+        ("xd-violence", 0, [1, 0, 0]),
+        ("elsagate", 1, [0, 1, 0]),
+        ("pornography-2k", 2, [0, 0, 1]),
+    ]
+    splits = ["train", "train", "train", "train", "val", "val", "test", "test"]
+    for ds, c_idx, mask_vec in specs:
+        for idx, split in enumerate(splits):
+            y_val = idx % 2
+            lbl = [0, 0, 0]
+            lbl[c_idx] = y_val
+            t_len = 6 + (idx % 3)
+            signal = 1.2 if y_val == 1 else -1.2
+            v_dyn = torch.randn((t_len, FEATURE_DIM), generator=rng) * 0.3 + signal
+            v_stat = torch.randn((t_len, FEATURE_DIM), generator=rng) * 0.3 + signal
+            audio = torch.randn((t_len, FEATURE_DIM), generator=rng) * 0.3
+            vid = f"{ds.replace('-', '_')}__{split}_{idx}"
+            payload = {
+                "V_dyn": v_dyn.to(torch.float16),
+                "V_stat": v_stat.to(torch.float16),
+                "A": audio.to(torch.float16),
+                "audio_valid": torch.ones(t_len, dtype=torch.bool) if ds != "pornography-2k" else torch.zeros(t_len, dtype=torch.bool),
+                "label": torch.tensor(lbl, dtype=torch.float32),
+                "mask": torch.tensor(mask_vec, dtype=torch.float32),
+                "meta": {
+                    "video_id": vid,
+                    "dataset": ds,
+                    "split": split,
+                    "group_id": f"grp_{vid}",
+                    "domain": "animation" if ds == "elsagate" else "live_action",
+                    "duration_sec": float(t_len * 4.0),
+                    "window_sec": 4.0,
+                    "n_clip": 4,
+                    "num_windows": t_len,
+                },
+            }
+            if include_all_nclip:
+                for k in (1, 2, 4, 8):
+                    payload[f"V_stat_{k}"] = v_stat.to(torch.float16)
+            torch.save(payload, pt_dir / f"{vid}.pt")
+
+
+def test_end_to_end_audit_cv_and_training(tmp_path: Path) -> None:
+    pt_dir = tmp_path / "pts"
+    _write_synthetic_pt_dataset(pt_dir, include_all_nclip=True)
+
+    # 1. Audit extracted .pt files
+    audit = audit_pt_directory(pt_dir)
+    assert audit.total_files == 24
+    assert audit.errors == []
+    assert audit.leakage_groups == []
+
+    # 2. CV benchmark (2 folds on 24 synthetic samples)
+    cv_res = evaluate_5fold_cv_for_w(
+        pt_dir=pt_dir,
+        window_sec=4.0,
+        n_clip_values=(1, 4),
+        cv_folds=2,
+        epochs=2,
+        batch_size=8,
+    )
+    assert len(cv_res) == 2
+
+    # 3. Full training + Negative-Quantile Hysteresis + Shortcut Probe + L ablation
+    out_dir = tmp_path / "run_out"
+    args = argparse.Namespace(
+        pt_dir=pt_dir,
+        cache_dir=pt_dir,
+        out_dir=out_dir,
+        epochs=2,
+        batch_size=8,
+        lr=1e-3,
+        weight_decay=1e-2,
+        d_model=32,
+        num_heads=4,
+        dropout=0.1,
+        max_history=8,
+        audio_dropout=0.25,
+        smoothness_weight=0.01,
+        sparsity_weight=0.01,
+        label_weight_mode="sqrt_inv",
+        no_pos_weight=False,
+        max_fpr=0.20,
+        hysteresis_q_med=0.90,
+        hysteresis_q_high=0.98,
+        xd_annotations=None,
+        ablation_L=[4, 8],
+        seed=42,
+    )
+    report = train_and_evaluate(args)
+
+    cal = json.loads((out_dir / "calibration.json").read_text(encoding="utf-8"))
+    for cname in ("violence", "disturbing", "nsfw"):
+        assert cal["tau_med"][cname] <= cal["tau_high"][cname]
+
+    assert (out_dir / "model_fp16.safetensors").exists()
+    loaded_weights = load_file(str(out_dir / "model_fp16.safetensors"))
+    assert all(t.dtype == torch.float16 for t in loaded_weights.values())
+    assert len(report["ablation_L"]) == 2
+    assert "balanced_accuracy" in report["shortcut_probe"]
+
+    # Explicit negative-quantile calibration sanity check
+    fake_preds = {
+        "video_logits": np.array([[-2.0, 0.0, 0.0], [2.0, 0.0, 0.0]]),
+        "labels": np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+        "masks": np.array([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+        "window_logits": [np.array([[-3.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [-2.5, 0.0, 0.0]]), np.array([[4.0, 0.0, 0.0]])],
+    }
+    q_cal = calibrate_on_validation(fake_preds)
+    assert q_cal["tau_med"]["violence"] <= q_cal["tau_high"]["violence"]

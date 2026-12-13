@@ -144,7 +144,7 @@ def _train_eval_one_fold(
     model = CausalMultimodalClassifier(ModelConfig(d_model=128, num_heads=4, dropout=0.2, max_history=8)).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=1e-2)
 
-    rng = random.Random(seed)
+    rng = random.Random(seed)  # noqa: S311 - deterministic ML batch shuffling
     for _ in range(epochs):
         model.train()
         shuffled = list(train_samples)
