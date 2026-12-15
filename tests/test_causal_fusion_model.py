@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import tarfile
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 from safetensors.torch import load_file
 
@@ -19,13 +21,22 @@ from scripts.training.benchmark_w_nclip import (
 from scripts.training.causal_fusion_model import (
     CausalMultimodalClassifier,
     ModelConfig,
+    SafeCausalCrossModalAttention,
+    build_causal_band_mask,
     masked_bce_two_level,
     mil_topk_pooling,
     sparsity_loss,
     temporal_smoothness_loss,
 )
 from scripts.training.colab_extractor import SUPERSET_8_SUBSETS
-from scripts.training.train_fusion import calibrate_on_validation, train_and_evaluate
+from scripts.training.train_fusion import (
+    LengthBucketBatchSampler,
+    _discover_and_index_samples,
+    calibrate_on_validation,
+    evaluate_predictions,
+    prepare_local_pt_cache,
+    train_and_evaluate,
+)
 
 
 def test_nclip_superset_index_alignment() -> None:
@@ -84,6 +95,53 @@ def test_all_masked_silent_audio_no_nan() -> None:
     assert torch.isfinite(loss)
     loss.backward()
     assert vd.grad is not None and torch.isfinite(vd.grad).all()
+    assert model.missing_audio_emb.grad is not None
+    assert model.missing_audio_emb.grad.abs().sum().item() > 0.0
+
+
+def test_local_band_attention_matches_dense_and_scales_long_seq() -> None:
+    torch.manual_seed(7)
+    attn = SafeCausalCrossModalAttention(d_model=32, num_heads=4, dropout=0.0)
+    attn.eval()
+
+    q = torch.randn(2, 12, 32)
+    kv = torch.randn(2, 12, 32)
+    q_v = torch.ones(2, 12, dtype=torch.bool)
+    q_v[1, 9:] = False
+    kv_v = torch.ones(2, 12, dtype=torch.bool)
+    kv_v[0, :4] = False  # Early rows have 0 valid KV tokens
+    kv_v[1, :] = False   # Entire sample silent
+
+    with torch.inference_mode():
+        local_out = attn(q, kv, q_v, kv_v, max_history=4)
+
+        # Reference dense O(T^2) band attention
+        q_n = attn.norm_q(q)
+        kv_n = attn.norm_kv(kv)
+        qh = attn.q_proj(q_n).view(2, 12, 4, 8).transpose(1, 2)
+        kh = attn.k_proj(kv_n).view(2, 12, 4, 8).transpose(1, 2)
+        vh = attn.v_proj(kv_n).view(2, 12, 4, 8).transpose(1, 2)
+        band = build_causal_band_mask(12, max_history=4, device=q.device)
+        allowed = band.unsqueeze(0) & kv_v.unsqueeze(1)
+        row_has = allowed.any(dim=-1)
+        diag = torch.eye(12, dtype=torch.bool).unsqueeze(0)
+        safe_allowed = torch.where(row_has.unsqueeze(-1), allowed, diag)
+        scores = torch.matmul(qh, kh.transpose(-2, -1)) * attn.scale
+        scores = scores.masked_fill(~safe_allowed[:, None, :, :], torch.finfo(scores.dtype).min)
+        probs = torch.softmax(scores, dim=-1)
+        dense_attn = torch.matmul(probs, vh).transpose(1, 2).contiguous().view(2, 12, 32)
+        dense_attn = attn.out_proj(dense_attn) * (row_has & q_v).unsqueeze(-1).float()
+        ref = q + dense_attn
+        ref = (ref + attn.ffn(attn.norm_ffn(ref))) * q_v.unsqueeze(-1).float()
+
+        assert torch.allclose(local_out, ref, atol=1e-5)
+
+        # Stress test long sequence T=5408 (3h video at W=2s)
+        q_long = torch.randn(1, 5408, 32)
+        kv_long = torch.randn(1, 5408, 32)
+        mask_long = torch.ones(1, 5408, dtype=torch.bool)
+        long_out = attn(q_long, kv_long, mask_long, mask_long, max_history=8)
+        assert long_out.shape == (1, 5408, 32) and torch.isfinite(long_out).all()
 
 
 def test_mil_topk_padding_and_masked_bce_nan_targets() -> None:
@@ -217,18 +275,75 @@ def test_end_to_end_audit_cv_and_training(tmp_path: Path) -> None:
     for cname in ("violence", "disturbing", "nsfw"):
         assert cal["tau_med"][cname] <= cal["tau_high"][cname]
 
+    assert (out_dir / "best_model_fp32.safetensors").exists()
+    assert (out_dir / "history.json").exists()
     assert (out_dir / "model_fp16.safetensors").exists()
     loaded_weights = load_file(str(out_dir / "model_fp16.safetensors"))
     assert all(t.dtype == torch.float16 for t in loaded_weights.values())
     assert len(report["ablation_L"]) == 2
     assert "balanced_accuracy" in report["shortcut_probe"]
+    assert "by_domain" in report["test_metrics"]
 
-    # Explicit negative-quantile calibration sanity check
+    # Explicit negative-quantile calibration & NaN-safe cross_domain_fpr sanity check
     fake_preds = {
         "video_logits": np.array([[-2.0, 0.0, 0.0], [2.0, 0.0, 0.0]]),
-        "labels": np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+        "labels": np.array([[0.0, float("nan"), float("nan")], [1.0, float("nan"), float("nan")]]),
         "masks": np.array([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
         "window_logits": [np.array([[-3.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [-2.5, 0.0, 0.0]]), np.array([[4.0, 0.0, 0.0]])],
+        "metas": [{"dataset": "xd-violence", "domain": "live_action"}, {"dataset": "xd-violence", "domain": "live_action"}],
     }
     q_cal = calibrate_on_validation(fake_preds)
     assert q_cal["tau_med"]["violence"] <= q_cal["tau_high"]["violence"]
+    ev = evaluate_predictions(fake_preds, q_cal)
+    assert "xd-violence" in ev["cross_domain_fpr"]
+
+
+def test_cache_excludes_pilot_and_bucket_sampler(tmp_path: Path) -> None:
+    pt_dir = tmp_path / "drive_features"
+    cache_dir = tmp_path / "local_cache"
+
+    def _make_pt(path: Path, vid: str, split: str, w_sec: float) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "V_dyn": torch.zeros((4, FEATURE_DIM), dtype=torch.float16),
+                "V_stat": torch.zeros((4, FEATURE_DIM), dtype=torch.float16),
+                "A": torch.zeros((4, FEATURE_DIM), dtype=torch.float16),
+                "audio_valid": torch.ones(4, dtype=torch.bool),
+                "label": torch.tensor([1.0, 0.0, 0.0]),
+                "mask": torch.tensor([1.0, 0.0, 0.0]),
+                "meta": {
+                    "video_id": vid,
+                    "dataset": "xd-violence",
+                    "split": split,
+                    "group_id": f"grp_{vid}",
+                    "window_sec": w_sec,
+                    "n_clip": 4,
+                },
+            },
+            path,
+        )
+
+    # Create official dataset tar (W=2.0) and pilot tar (W=4.0) with same video_id
+    tmp_raw = tmp_path / "raw_stage"
+    p_off = tmp_raw / "xd.pt"
+    _make_pt(p_off, "xd__001", "train", 2.0)
+    (pt_dir / "xd-violence").mkdir(parents=True)
+    with tarfile.open(pt_dir / "xd-violence" / "shard_0001.tar", "w") as tf:
+        tf.add(p_off, arcname="xd__001.pt")
+
+    p_pil = tmp_raw / "pilot.pt"
+    _make_pt(p_pil, "xd__001", "train", 4.0)
+    (pt_dir / "pilot").mkdir(parents=True)
+    with tarfile.open(pt_dir / "pilot" / "shard_0001.tar", "w") as tf:
+        tf.add(p_pil, arcname="xd__001.pt")
+
+    roots = prepare_local_pt_cache(pt_dir, cache_dir)
+    recs = _discover_and_index_samples(roots, cache_dir=cache_dir)
+    assert len(recs) == 1
+    assert recs[0].meta["window_sec"] == pytest.approx(2.0)
+
+    sampler = LengthBucketBatchSampler([10, 5000, 12, 4800, 8], batch_size=4, max_batch_windows=6000, shuffle=False)
+    batches = list(sampler)
+    for b in batches:
+        assert len(b) * max([10, 5000, 12, 4800, 8][i] for i in b) <= 6000 or len(b) == 1
