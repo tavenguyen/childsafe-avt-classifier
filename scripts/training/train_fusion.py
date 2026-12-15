@@ -5,20 +5,24 @@ from __future__ import annotations
 import argparse
 import collections
 import json
+import os
 import random
 import tarfile
+from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
-import torch.nn as nn
 from safetensors.torch import save_file
+from scipy.optimize import minimize_scalar
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import average_precision_score, balanced_accuracy_score, f1_score
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
-from torch.utils.data import DataLoader, Dataset
+from torch import nn
+from torch.utils.data import DataLoader, Dataset, Sampler
 
 from scripts.training import DEFAULT_WINDOW_SEC, FEATURE_DIM, LABEL_NAMES, NUM_CLASSES
 from scripts.training.causal_fusion_model import (
@@ -30,9 +34,29 @@ from scripts.training.causal_fusion_model import (
     temporal_smoothness_loss,
 )
 
+OFFICIAL_DATASETS: tuple[str, ...] = (
+    "disturbed-youtube-kids",
+    "elsagate",
+    "pornography-2k",
+    "xd-violence",
+)
+EXCLUDED_TOP_DIRS: frozenset[str] = frozenset({"pilot", "ablation_pts"})
+
+
+@dataclass(frozen=True)
+class SampleRecord:
+    """Lightweight index entry for a pre-extracted .pt sample."""
+
+    path: Path
+    length: int
+    label: np.ndarray
+    mask: np.ndarray
+    meta: dict[str, Any]
+
 
 def seed_everything(seed: int) -> None:
-    """Set deterministic seeds across random, NumPy, and PyTorch."""
+    """Set deterministic seeds across Python, NumPy, and PyTorch."""
+    os.environ["PYTHONHASHSEED"] = str(seed)
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -46,42 +70,215 @@ def _seed_worker(worker_id: int) -> None:
     random.seed(worker_seed + worker_id)
 
 
-def prepare_local_pt_cache(pt_dir: Path, cache_dir: Path | None) -> Path:
-    """Extract shard_*.tar safely (filter='data') into local SSD cache_dir if needed."""
-    tar_files = sorted(pt_dir.rglob("*.tar"))
-    if not tar_files or cache_dir is None or cache_dir.resolve() == pt_dir.resolve():
-        return pt_dir
+def _resolve_dataset_dirs(pt_dir: Path, datasets: list[str] | None) -> list[Path]:
+    """Resolve dataset roots under pt_dir, excluding pilot/ablation_pts by default."""
+    if datasets:
+        dirs = [pt_dir / name for name in datasets]
+        missing = [str(d) for d in dirs if not d.exists()]
+        if missing:
+            raise FileNotFoundError(f"Requested dataset directories not found: {missing}")
+        return dirs
+
+    official_present = [pt_dir / name for name in OFFICIAL_DATASETS if (pt_dir / name).is_dir()]
+    if official_present:
+        return official_present
+    return [pt_dir]
+
+
+def prepare_local_pt_cache(
+    pt_dir: Path,
+    cache_dir: Path | None,
+    datasets: list[str] | None = None,
+) -> list[Path]:
+    """Extract shard_*.tar safely (filter='data') per dataset into local SSD cache_dir."""
+    source_dirs = _resolve_dataset_dirs(pt_dir, datasets)
+    if cache_dir is None or cache_dir.resolve() == pt_dir.resolve():
+        return source_dirs
 
     cache_dir.mkdir(parents=True, exist_ok=True)
     marker = cache_dir / ".extracted_shards.json"
     done_shards = set(json.loads(marker.read_text(encoding="utf-8"))) if marker.exists() else set()
+    resolved_roots: list[Path] = []
 
-    for tar_path in tar_files:
-        key = str(tar_path.relative_to(pt_dir))
-        if key in done_shards:
+    for src_dir in source_dirs:
+        rel_sub = src_dir.relative_to(pt_dir)
+        target_dir = cache_dir / rel_sub if str(rel_sub) != "." else cache_dir
+        tar_files = sorted(src_dir.rglob("*.tar"))
+        if not tar_files:
+            resolved_roots.append(src_dir)
             continue
-        with tarfile.open(tar_path, "r") as tf:
-            tf.extractall(path=cache_dir, filter="data")
-        done_shards.add(key)
 
-    marker.write_text(json.dumps(sorted(done_shards), indent=2), encoding="utf-8")
-    return cache_dir
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for tar_path in tar_files:
+            key = tar_path.relative_to(pt_dir).as_posix()
+            if key in done_shards:
+                continue
+            with tarfile.open(tar_path, "r") as tf:
+                tf.extractall(path=target_dir, filter="data")
+            done_shards.add(key)
+            marker.write_text(json.dumps(sorted(done_shards), indent=2), encoding="utf-8")
+        resolved_roots.append(target_dir)
+
+    return resolved_roots
+
+
+def _discover_and_index_samples(
+    pt_roots: list[Path],
+    cache_dir: Path | None = None,
+) -> list[SampleRecord]:
+    """Index .pt files once, verify window_sec/n_clip consistency, and check zero group leakage."""
+    all_pts: list[Path] = []
+    for root in pt_roots:
+        for p in sorted(root.rglob("*.pt")):
+            rel_parts = set(p.relative_to(root).parts[:-1])
+            if rel_parts & EXCLUDED_TOP_DIRS:
+                continue
+            all_pts.append(p)
+
+    if not all_pts:
+        raise FileNotFoundError(f"No .pt files found in {[str(r) for r in pt_roots]}")
+
+    index_path = (cache_dir / ".pt_index_v1.json") if cache_dir is not None else None
+    cached_index: dict[str, dict[str, Any]] = {}
+    if index_path is not None and index_path.exists():
+        try:
+            cached_index = json.loads(index_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            cached_index = {}
+
+    records: list[SampleRecord] = []
+    updated_cache = False
+    win_secs: set[float] = set()
+    n_clips: set[int] = set()
+    group_splits: dict[str, set[str]] = collections.defaultdict(set)
+
+    for path in all_pts:
+        key = str(path)
+        entry = cached_index.get(key)
+        if entry is None:
+            payload = torch.load(path, map_location="cpu", weights_only=True)
+            entry = {
+                "length": int(payload["V_dyn"].shape[0]),
+                "label": payload["label"].float().tolist(),
+                "mask": payload["mask"].float().tolist(),
+                "meta": dict(payload.get("meta", {})),
+            }
+            cached_index[key] = entry
+            updated_cache = True
+
+        meta = entry["meta"]
+        if "window_sec" in meta:
+            win_secs.add(round(float(meta["window_sec"]), 4))
+        if "n_clip" in meta:
+            n_clips.add(int(meta["n_clip"]))
+
+        split = str(meta.get("split", "train"))
+        gid = str(meta.get("group_id", meta.get("video_id", path.stem)))
+        group_splits[gid].add(split)
+
+        records.append(
+            SampleRecord(
+                path=path,
+                length=int(entry["length"]),
+                label=np.asarray(entry["label"], dtype=np.float32),
+                mask=np.asarray(entry["mask"], dtype=np.float32),
+                meta=meta,
+            )
+        )
+
+    if index_path is not None and updated_cache:
+        index_path.parent.mkdir(parents=True, exist_ok=True)
+        index_path.write_text(json.dumps(cached_index), encoding="utf-8")
+
+    if len(win_secs) > 1:
+        raise ValueError(f"Inconsistent window_sec across .pt files: {sorted(win_secs)}")
+    if len(n_clips) > 1:
+        raise ValueError(f"Inconsistent n_clip across .pt files: {sorted(n_clips)}")
+
+    leaks = [f"{gid}: {sorted(sps)}" for gid, sps in sorted(group_splits.items()) if len(sps) > 1]
+    if leaks:
+        raise ValueError(f"Detected group_id split leakage (first 5): {leaks[:5]}")
+
+    return records
 
 
 class ExtractedFeatureDataset(Dataset[dict[str, Any]]):
-    """Dataset loading pre-extracted .pt files with weights_only=True."""
+    """Dataset loading pre-extracted .pt files lazily from SSD or optionally in RAM."""
 
-    def __init__(self, pt_paths: list[Path]) -> None:
-        self.samples: list[dict[str, Any]] = []
-        for path in pt_paths:
-            payload = torch.load(path, map_location="cpu", weights_only=True)
-            self.samples.append(payload)
+    def __init__(self, records: list[SampleRecord], in_memory: bool = False) -> None:
+        self.records = records
+        self.in_memory = in_memory
+        self._cache: list[dict[str, Any]] | None = None
+        if in_memory:
+            keep_keys = ("V_dyn", "V_stat", "A", "audio_valid", "label", "mask", "meta")
+            self._cache = []
+            for rec in records:
+                payload = torch.load(rec.path, map_location="cpu", weights_only=True)
+                self._cache.append({k: payload[k] for k in keep_keys if k in payload})
 
     def __len__(self) -> int:
-        return len(self.samples)
+        return len(self.records)
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
-        return self.samples[idx]
+        if self._cache is not None:
+            return self._cache[idx]
+        return torch.load(self.records[idx].path, map_location="cpu", weights_only=True)
+
+
+class LengthBucketBatchSampler(Sampler[list[int]]):
+    """Group sequences of similar length T into batches capped by max_batch_windows."""
+
+    def __init__(
+        self,
+        lengths: list[int],
+        batch_size: int,
+        max_batch_windows: int = 8192,
+        shuffle: bool = True,
+        seed: int = 42,
+    ) -> None:
+        self.lengths = lengths
+        self.batch_size = max(1, batch_size)
+        self.max_batch_windows = max(1, max_batch_windows)
+        self.shuffle = shuffle
+        self.seed = seed
+        self.epoch = 0
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = epoch
+
+    def __iter__(self) -> Iterator[list[int]]:
+        rng = random.Random(self.seed + self.epoch)
+        indices = list(range(len(self.lengths)))
+        if self.shuffle:
+            # Add small relative jitter so same-length items mix across epochs
+            indices.sort(key=lambda i: self.lengths[i] * (1.0 + rng.uniform(-0.1, 0.1)))
+        else:
+            indices.sort(key=lambda i: self.lengths[i])
+
+        batches: list[list[int]] = []
+        cur_batch: list[int] = []
+        cur_max_t = 0
+        for idx in indices:
+            t_i = self.lengths[idx]
+            next_max_t = max(cur_max_t, t_i)
+            next_len = len(cur_batch) + 1
+            if cur_batch and (next_len > self.batch_size or next_len * next_max_t > self.max_batch_windows):
+                batches.append(cur_batch)
+                cur_batch = [idx]
+                cur_max_t = t_i
+            else:
+                cur_batch.append(idx)
+                cur_max_t = next_max_t
+        if cur_batch:
+            batches.append(cur_batch)
+
+        if self.shuffle:
+            rng.shuffle(batches)
+        return iter(batches)
+
+    def __len__(self) -> int:
+        # Approximate count using deterministic pass
+        return sum(1 for _ in self.__iter__())
 
 
 def collate_variable_length(batch: list[dict[str, Any]]) -> dict[str, Any]:
@@ -142,7 +339,7 @@ def _build_adamw_param_groups(model: nn.Module, lr: float, weight_decay: float) 
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
-        if param.ndim < 2 or "bias" in name or "norm" in name.lower():
+        if param.ndim < 2 or "bias" in name or "norm" in name.lower() or "missing_audio_emb" in name:
             no_decay_params.append(param)
         else:
             decay_params.append(param)
@@ -156,15 +353,15 @@ def _build_adamw_param_groups(model: nn.Module, lr: float, weight_decay: float) 
 
 
 def _compute_label_and_pos_weights(
-    samples: list[dict[str, Any]],
+    records: list[SampleRecord],
     mode: str = "sqrt_inv",
     use_pos_weight: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     valid_counts = np.zeros(NUM_CLASSES, dtype=np.float64)
     pos_counts = np.zeros(NUM_CLASSES, dtype=np.float64)
-    for s in samples:
-        msk = s["mask"].numpy()
-        lbl = s["label"].numpy()
+    for rec in records:
+        msk = (rec.mask > 0.5).astype(np.float64)
+        lbl = np.where(msk > 0.5, rec.label.astype(np.float64), 0.0)
         valid_counts += msk
         pos_counts += msk * lbl
 
@@ -188,6 +385,7 @@ def collect_predictions(
     loader: DataLoader[dict[str, Any]],
     device: torch.device,
     max_history: int | None = None,
+    mil_q: int = 16,
 ) -> dict[str, Any]:
     """Run eval pass collecting video_logits, window_logits list, labels, masks, metas, and fused embeddings."""
     model.eval()
@@ -199,17 +397,17 @@ def collect_predictions(
     metas_all: list[dict[str, Any]] = []
 
     for batch in loader:
-        vd = batch["v_dyn"].to(device)
-        vs = batch["v_stat"].to(device)
-        au = batch["audio"].to(device)
-        sm = batch["seq_mask"].to(device)
-        av = batch["audio_valid"].to(device)
-        ln = batch["lengths"].to(device)
+        vd = batch["v_dyn"].to(device, non_blocking=True)
+        vs = batch["v_stat"].to(device, non_blocking=True)
+        au = batch["audio"].to(device, non_blocking=True)
+        sm = batch["seq_mask"].to(device, non_blocking=True)
+        av = batch["audio_valid"].to(device, non_blocking=True)
+        ln = batch["lengths"].to(device, non_blocking=True)
 
         win_logits, fused = model(
             vd, vs, au, seq_mask=sm, audio_valid=av, max_history=max_history, return_features=True
         )
-        vid_logits = mil_topk_pooling(win_logits, ln)
+        vid_logits = mil_topk_pooling(win_logits, ln, q=mil_q)
 
         vid_logits_all.append(vid_logits.cpu().numpy())
         labels_all.append(batch["label"].numpy())
@@ -267,24 +465,19 @@ def calibrate_on_validation(
             tau_highs[cname] = 0.85
             continue
 
-        z_c = torch.tensor(logits[valid, c_idx], dtype=torch.float32)
-        y_c = torch.tensor(labels[valid, c_idx], dtype=torch.float32)
-        temp_param = nn.Parameter(torch.ones(1, dtype=torch.float32))
-        opt = torch.optim.LBFGS([temp_param], lr=0.05, max_iter=50)
+        z_np = logits[valid, c_idx].astype(np.float64)
+        y_np = labels[valid, c_idx].astype(np.float64)
 
-        def _closure() -> torch.Tensor:
-            opt.zero_grad()
-            t_clamped = temp_param.clamp(0.25, 5.0)
-            loss = torch.nn.functional.binary_cross_entropy_with_logits(z_c / t_clamped, y_c)
-            loss.backward()
-            return loss
+        def _nll(temp: float, logits_arr: np.ndarray = z_np, labels_arr: np.ndarray = y_np) -> float:
+            scaled = logits_arr / temp
+            # Numerically stable BCE with logits: max(x, 0) - x*y + log(1 + exp(-|x|))
+            return float(np.mean(np.maximum(scaled, 0.0) - scaled * labels_arr + np.log1p(np.exp(-np.abs(scaled)))))
 
-        opt.step(_closure)
-        t_val = float(temp_param.detach().clamp(0.25, 5.0).item())
+        res = minimize_scalar(_nll, bounds=(0.25, 5.0), method="bounded")
+        t_val = float(np.clip(res.x, 0.25, 5.0))
         temperatures[cname] = round(t_val, 4)
 
-        probs_c = _sigmoid_np(logits[valid, c_idx] / t_val)
-        y_np = labels[valid, c_idx]
+        probs_c = _sigmoid_np(z_np / t_val)
 
         # Sweep video-level threshold maximizing F2 under FPR <= max_fpr
         best_thr = 0.5
@@ -396,27 +589,61 @@ def evaluate_predictions(
         ds_idx = np.array([i for i, m in enumerate(metas) if m.get("dataset") == ds], dtype=np.int64)
         ds_mask = masks[ds_idx]
         active_c = int(np.argmax(ds_mask.sum(axis=0)))
+        valid_ds = ds_mask[:, active_c] > 0.5
+        if not np.any(valid_ds):
+            continue
         thr = float(calibration["tau"][LABEL_NAMES[active_c]])
-        y_t = labels[ds_idx, active_c]
-        y_p = scaled_probs[ds_idx, active_c]
+        y_t = labels[ds_idx[valid_ds], active_c]
+        y_p = scaled_probs[ds_idx[valid_ds], active_c]
         pred = (y_p >= thr).astype(np.int32)
         tp = float(np.sum((pred == 1) & (y_t == 1)))
         fp = float(np.sum((pred == 1) & (y_t == 0)))
         fn = float(np.sum((pred == 0) & (y_t == 1)))
+        tn = float(np.sum((pred == 0) & (y_t == 0)))
         by_dataset[ds] = {
             "target_label": LABEL_NAMES[active_c],
-            "count": int(len(ds_idx)),
+            "count": int(np.sum(valid_ds)),
             "pr_auc": round(float(average_precision_score(y_t, y_p)), 4) if len(np.unique(y_t)) >= 2 else None,
             "f2": round(_f2_from_counts(tp, fp, fn), 4),
+            "precision": round(tp / max(1.0, tp + fp), 4),
             "recall": round(tp / max(1.0, tp + fn), 4),
+            "fpr": round(fp / max(1.0, fp + tn), 4),
         }
+
+    # Per-domain breakdown (live_action vs animation vs etc.)
+    by_domain: dict[str, dict[str, Any]] = {}
+    domain_names = sorted({str(m.get("domain", "unknown")) for m in metas})
+    for dom in domain_names:
+        dom_idx = np.array([i for i, m in enumerate(metas) if m.get("domain", "unknown") == dom], dtype=np.int64)
+        dom_metrics: dict[str, Any] = {"count": len(dom_idx), "labels": {}}
+        for c_idx, cname in enumerate(LABEL_NAMES):
+            valid_dom = masks[dom_idx, c_idx] > 0.5
+            if not np.any(valid_dom):
+                continue
+            y_t = labels[dom_idx[valid_dom], c_idx]
+            y_p = scaled_probs[dom_idx[valid_dom], c_idx]
+            thr = float(calibration["tau"][cname])
+            pred = (y_p >= thr).astype(np.int32)
+            tp = float(np.sum((pred == 1) & (y_t == 1)))
+            fp = float(np.sum((pred == 1) & (y_t == 0)))
+            fn = float(np.sum((pred == 0) & (y_t == 1)))
+            tn = float(np.sum((pred == 0) & (y_t == 0)))
+            dom_metrics["labels"][cname] = {
+                "support": int(np.sum(valid_dom)),
+                "pr_auc": round(float(average_precision_score(y_t, y_p)), 4) if len(np.unique(y_t)) >= 2 else None,
+                "f2": round(_f2_from_counts(tp, fp, fn), 4),
+                "fpr": round(fp / max(1.0, fp + tn), 4),
+            }
+        by_domain[dom] = dom_metrics
 
     # Cross-Domain FPR Matrix: false positive rate of every label on safe videos (y == 0) of each dataset
     cross_domain_fpr: dict[str, dict[str, float]] = {}
     for ds in ds_names:
         safe_idx = [
             i for i, m in enumerate(metas)
-            if m.get("dataset") == ds and float(labels[i].sum()) < 0.5
+            if m.get("dataset") == ds
+            and float(masks[i].sum()) > 0.5
+            and float(np.sum(np.where(masks[i] > 0.5, labels[i], 0.0))) < 0.5
         ]
         if not safe_idx:
             continue
@@ -431,6 +658,7 @@ def evaluate_predictions(
         "macro_f2": round(float(np.mean(f2s)) if f2s else 0.0, 4),
         "per_label": per_label,
         "by_dataset": by_dataset,
+        "by_domain": by_domain,
         "cross_domain_fpr": cross_domain_fpr,
     }
 
@@ -465,6 +693,7 @@ def evaluate_xd_window_level(
     preds: dict[str, Any],
     annotations_path: Path,
     calibration: dict[str, Any],
+    manifest_path: Path | None = None,
     window_sec: float = DEFAULT_WINDOW_SEC,
     fps_assumed: float = 24.0,
 ) -> dict[str, Any] | None:
@@ -481,6 +710,11 @@ def evaluate_xd_window_level(
         intervals = [(coords[i], coords[i + 1]) for i in range(0, len(coords) - 1, 2)]
         ann_map[stem] = intervals
 
+    vid_to_stem: dict[str, str] = {}
+    if manifest_path is not None and manifest_path.exists():
+        for row in json.loads(manifest_path.read_text(encoding="utf-8")):
+            vid_to_stem[str(row["video_id"])] = Path(str(row["rel_path"])).stem
+
     temp = float(calibration["temperature"]["violence"])
     tau = float(calibration["tau"]["violence"])
     t_med = float(calibration["tau_med"]["violence"])
@@ -494,19 +728,19 @@ def evaluate_xd_window_level(
             continue
         win_probs = _sigmoid_np(preds["window_logits"][idx][:, 0] / temp)
         t_len = win_probs.shape[0]
-        # Match by optional stem if preserved, else treat normal videos (label=0) as all-zero windows
+        w_sec = float(meta.get("window_sec", window_sec))
         is_pos_vid = float(preds["labels"][idx, 0]) > 0.5
         if not is_pos_vid:
             gt = np.zeros(t_len, dtype=np.int32)
         else:
-            # Without explicit original filename stem in meta, skip positive video unless matched
-            stem = str(meta.get("source_stem", ""))
+            vid = str(meta.get("video_id", ""))
+            stem = str(meta.get("source_stem") or vid_to_stem.get(vid, ""))
             if stem not in ann_map:
                 continue
             gt = np.zeros(t_len, dtype=np.int32)
             for t in range(t_len):
-                f_start = t * window_sec * fps_assumed
-                f_end = (t + 1) * window_sec * fps_assumed
+                f_start = t * w_sec * fps_assumed
+                f_end = (t + 1) * w_sec * fps_assumed
                 if any(max(f_start, s) < min(f_end, e) for s, e in ann_map[stem]):
                     gt[t] = 1
 
@@ -525,7 +759,7 @@ def evaluate_xd_window_level(
     single_pred = (y_p >= tau).astype(np.int32)
     hyst_pred = np.array(hyst_pred_all)
     return {
-        "matched_windows": int(len(y_t)),
+        "matched_windows": len(y_t),
         "window_pr_auc": round(float(average_precision_score(y_t, y_p)), 4),
         "single_thr_f2": round(
             _f2_from_counts(
@@ -546,80 +780,137 @@ def evaluate_xd_window_level(
     }
 
 
+def _build_scheduler(
+    optimizer: torch.optim.Optimizer,
+    epochs: int,
+    warmup_epochs: int,
+) -> torch.optim.lr_scheduler.LRScheduler:
+    if warmup_epochs > 0 and epochs > warmup_epochs:
+        warmup = torch.optim.lr_scheduler.LinearLR(
+            optimizer, start_factor=0.1, end_factor=1.0, total_iters=warmup_epochs
+        )
+        cosine = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs - warmup_epochs))
+        return torch.optim.lr_scheduler.SequentialLR(optimizer, schedulers=[warmup, cosine], milestones=[warmup_epochs])
+    return torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
+
+
 def train_and_evaluate(args: argparse.Namespace) -> dict[str, Any]:
     """Full training, validation calibration, test evaluation, shortcut probe, and L ablation."""
     seed_everything(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = device.type == "cuda"
 
-    pt_root = prepare_local_pt_cache(args.pt_dir, args.cache_dir)
-    all_pts = sorted(pt_root.rglob("*.pt"))
-    if not all_pts:
-        raise FileNotFoundError(f"No .pt files found in {pt_root}")
+    datasets = getattr(args, "datasets", None)
+    pt_roots = prepare_local_pt_cache(args.pt_dir, args.cache_dir, datasets=datasets)
+    all_records = _discover_and_index_samples(pt_roots, cache_dir=args.cache_dir)
 
-    split_paths: dict[str, list[Path]] = collections.defaultdict(list)
-    for p in all_pts:
-        meta = torch.load(p, map_location="cpu", weights_only=True)["meta"]
-        split_paths[str(meta.get("split", "train"))].append(p)
+    split_records: dict[str, list[SampleRecord]] = collections.defaultdict(list)
+    for rec in all_records:
+        split_records[str(rec.meta.get("split", "train"))].append(rec)
 
-    train_ds = ExtractedFeatureDataset(split_paths["train"])
-    val_ds = ExtractedFeatureDataset(split_paths["val"] if split_paths["val"] else split_paths["train"])
-    test_ds = ExtractedFeatureDataset(split_paths["test"] if split_paths["test"] else split_paths["val"])
+    allow_missing = bool(getattr(args, "allow_missing_splits", False))
+    for req_split in ("train", "val", "test"):
+        if not split_records[req_split] and not allow_missing:
+            raise ValueError(f"Missing or empty split '{req_split}' in {pt_roots}")
 
-    gen = torch.Generator().manual_seed(args.seed)
-    train_loader = DataLoader(
-        train_ds,
+    train_recs = split_records["train"]
+    val_recs = split_records["val"] if split_records["val"] else train_recs
+    test_recs = split_records["test"] if split_records["test"] else val_recs
+
+    in_memory = bool(getattr(args, "in_memory", False))
+    num_workers = int(getattr(args, "num_workers", 2)) if not in_memory else 0
+    pin_memory = device.type == "cuda"
+    max_batch_windows = int(getattr(args, "max_batch_windows", 8192))
+    mil_q = int(getattr(args, "mil_q", 16))
+    warmup_epochs = int(getattr(args, "warmup_epochs", 2))
+    patience = int(getattr(args, "early_stopping_patience", 0))
+
+    train_ds = ExtractedFeatureDataset(train_recs, in_memory=in_memory)
+    val_ds = ExtractedFeatureDataset(val_recs, in_memory=in_memory)
+    test_ds = ExtractedFeatureDataset(test_recs, in_memory=in_memory)
+
+    train_sampler = LengthBucketBatchSampler(
+        [r.length for r in train_recs],
         batch_size=args.batch_size,
+        max_batch_windows=max_batch_windows,
         shuffle=True,
-        collate_fn=collate_variable_length,
-        worker_init_fn=_seed_worker,
-        generator=gen,
+        seed=args.seed,
     )
-    val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, collate_fn=collate_variable_length)
-    test_loader = DataLoader(test_ds, batch_size=args.batch_size, shuffle=False, collate_fn=collate_variable_length)
+    val_sampler = LengthBucketBatchSampler(
+        [r.length for r in val_recs],
+        batch_size=args.batch_size,
+        max_batch_windows=max_batch_windows,
+        shuffle=False,
+        seed=args.seed,
+    )
+    test_sampler = LengthBucketBatchSampler(
+        [r.length for r in test_recs],
+        batch_size=args.batch_size,
+        max_batch_windows=max_batch_windows,
+        shuffle=False,
+        seed=args.seed,
+    )
+
+    loader_kwargs: dict[str, Any] = {
+        "collate_fn": collate_variable_length,
+        "num_workers": num_workers,
+        "pin_memory": pin_memory,
+        "persistent_workers": num_workers > 0,
+    }
+    train_loader = DataLoader(train_ds, batch_sampler=train_sampler, worker_init_fn=_seed_worker, **loader_kwargs)
+    val_loader = DataLoader(val_ds, batch_sampler=val_sampler, **loader_kwargs)
+    test_loader = DataLoader(test_ds, batch_sampler=test_sampler, **loader_kwargs)
 
     label_weights, pos_weights = _compute_label_and_pos_weights(
-        train_ds.samples, mode=args.label_weight_mode, use_pos_weight=not args.no_pos_weight
+        train_recs, mode=args.label_weight_mode, use_pos_weight=not args.no_pos_weight
     )
     label_weights = label_weights.to(device)
     if pos_weights is not None:
         pos_weights = pos_weights.to(device)
 
+    sample_meta = train_recs[0].meta
     cfg = ModelConfig(
         d_model=args.d_model,
         num_heads=args.num_heads,
         dropout=args.dropout,
         max_history=args.max_history,
+        window_sec=float(sample_meta["window_sec"]) if "window_sec" in sample_meta else None,
+        n_clip=int(sample_meta["n_clip"]) if "n_clip" in sample_meta else None,
     )
     model = CausalMultimodalClassifier(cfg).to(device)
     optimizer = _build_adamw_param_groups(model, lr=args.lr, weight_decay=args.weight_decay)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, args.epochs))
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    scheduler = _build_scheduler(optimizer, epochs=args.epochs, warmup_epochs=warmup_epochs)
+    scaler = torch.amp.GradScaler(device.type, enabled=use_amp)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     best_val_pr = -1.0
     best_state: dict[str, torch.Tensor] | None = None
+    no_improve_epochs = 0
     history: list[dict[str, Any]] = []
 
     for epoch in range(1, args.epochs + 1):
+        train_sampler.set_epoch(epoch)
         model.train()
         epoch_losses: list[float] = []
         per_lbl_accum: collections.Counter[str] = collections.Counter()
+        per_lbl_steps: collections.Counter[str] = collections.Counter()
 
         for batch in train_loader:
-            vd = batch["v_dyn"].to(device)
-            vs = batch["v_stat"].to(device)
-            au = batch["audio"].to(device)
-            sm = batch["seq_mask"].to(device)
-            av = _apply_audio_modality_dropout(batch["audio_valid"].to(device), args.audio_dropout, training=True)
-            lb = batch["label"].to(device)
-            mk = batch["mask"].to(device)
-            ln = batch["lengths"].to(device)
+            vd = batch["v_dyn"].to(device, non_blocking=True)
+            vs = batch["v_stat"].to(device, non_blocking=True)
+            au = batch["audio"].to(device, non_blocking=True)
+            sm = batch["seq_mask"].to(device, non_blocking=True)
+            av = _apply_audio_modality_dropout(
+                batch["audio_valid"].to(device, non_blocking=True), args.audio_dropout, training=True
+            )
+            lb = batch["label"].to(device, non_blocking=True)
+            mk = batch["mask"].to(device, non_blocking=True)
+            ln = batch["lengths"].to(device, non_blocking=True)
 
             optimizer.zero_grad(set_to_none=True)
-            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+            with torch.amp.autocast(device.type, dtype=torch.float16, enabled=use_amp):
                 win_logits = model(vd, vs, au, seq_mask=sm, audio_valid=av)
-                vid_logits = mil_topk_pooling(win_logits, ln)
+                vid_logits = mil_topk_pooling(win_logits, ln, q=mil_q)
                 bce_loss, per_lbl = masked_bce_two_level(
                     vid_logits, lb, mk, label_weights=label_weights, pos_weights=pos_weights
                 )
@@ -636,44 +927,77 @@ def train_and_evaluate(args: argparse.Namespace) -> dict[str, Any]:
             scaler.update()
 
             epoch_losses.append(float(loss.detach().item()))
-            for k, v in per_lbl.items():
-                per_lbl_accum[k] += v
+            for c_idx, cname in enumerate(LABEL_NAMES):
+                if bool((mk[:, c_idx] > 0.5).any().item()):
+                    per_lbl_accum[cname] += per_lbl[cname]
+                    per_lbl_steps[cname] += 1
 
         scheduler.step()
-        val_preds = collect_predictions(model, val_loader, device)
+        val_preds = collect_predictions(model, val_loader, device, mil_q=mil_q)
         val_cal = calibrate_on_validation(val_preds, max_fpr=args.max_fpr)
         val_metrics = evaluate_predictions(val_preds, val_cal)
 
+        train_per_lbl = {
+            cname: round(per_lbl_accum[cname] / per_lbl_steps[cname], 4)
+            for cname in LABEL_NAMES
+            if per_lbl_steps[cname] > 0
+        }
         row = {
             "epoch": epoch,
+            "lr": round(float(optimizer.param_groups[0]["lr"]), 6),
             "train_loss": round(float(np.mean(epoch_losses)), 4),
+            "train_loss_per_label": train_per_lbl,
             "val_macro_pr_auc": val_metrics["macro_pr_auc"],
             "val_macro_f2": val_metrics["macro_f2"],
         }
         history.append(row)
-        print(f"Epoch {epoch:02d}/{args.epochs} | loss={row['train_loss']:.4f} | val_PR-AUC={row['val_macro_pr_auc']:.4f} | val_F2={row['val_macro_f2']:.4f}")
+        lbl_msg = " ".join(f"{k}={v:.4f}" for k, v in train_per_lbl.items())
+        print(
+            f"Epoch {epoch:02d}/{args.epochs} | loss={row['train_loss']:.4f} ({lbl_msg}) | "
+            f"val_PR-AUC={row['val_macro_pr_auc']:.4f} | val_F2={row['val_macro_f2']:.4f}"
+        )
 
-        if val_metrics["macro_pr_auc"] >= best_val_pr:
+        if best_state is None or val_metrics["macro_pr_auc"] > best_val_pr:
             best_val_pr = val_metrics["macro_pr_auc"]
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            save_file(
+                {k: v.contiguous() for k, v in best_state.items()},
+                str(args.out_dir / "best_model_fp32.safetensors"),
+            )
+            no_improve_epochs = 0
+        else:
+            no_improve_epochs += 1
+
+        (args.out_dir / "history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
+        if patience > 0 and no_improve_epochs >= patience:
+            print(f"Early stopping at epoch {epoch} (no val_PR-AUC improvement for {patience} epochs).")
+            break
 
     if best_state is None:
         raise RuntimeError("Training completed without producing a valid checkpoint")
     model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
 
     # Final validation calibration + single-pass test evaluation
-    train_eval_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=False, collate_fn=collate_variable_length)
-    train_preds = collect_predictions(model, train_eval_loader, device)
-    val_preds = collect_predictions(model, val_loader, device)
+    train_eval_sampler = LengthBucketBatchSampler(
+        [r.length for r in train_recs],
+        batch_size=args.batch_size,
+        max_batch_windows=max_batch_windows,
+        shuffle=False,
+        seed=args.seed,
+    )
+    train_eval_loader = DataLoader(train_ds, batch_sampler=train_eval_sampler, **loader_kwargs)
+    train_preds = collect_predictions(model, train_eval_loader, device, mil_q=mil_q)
+    val_preds = collect_predictions(model, val_loader, device, mil_q=mil_q)
     calibration = calibrate_on_validation(
         val_preds, max_fpr=args.max_fpr, q_med=args.hysteresis_q_med, q_high=args.hysteresis_q_high
     )
-    test_preds = collect_predictions(model, test_loader, device)
+    test_preds = collect_predictions(model, test_loader, device, mil_q=mil_q)
     test_metrics = evaluate_predictions(test_preds, calibration)
     shortcut_probe = run_dataset_shortcut_probe(train_preds, val_preds, seed=args.seed)
 
+    manifest_path = getattr(args, "manifest", None)
     xd_win_metrics = (
-        evaluate_xd_window_level(test_preds, args.xd_annotations, calibration)
+        evaluate_xd_window_level(test_preds, args.xd_annotations, calibration, manifest_path=manifest_path)
         if args.xd_annotations is not None
         else None
     )
@@ -681,12 +1005,23 @@ def train_and_evaluate(args: argparse.Namespace) -> dict[str, Any]:
     ablation_l: list[dict[str, Any]] = []
     if args.ablation_L:
         for l_val in args.ablation_L:
-            p_l = collect_predictions(model, test_loader, device, max_history=l_val)
+            p_l = collect_predictions(model, test_loader, device, max_history=l_val, mil_q=mil_q)
             m_l = evaluate_predictions(p_l, calibration)
-            ablation_l.append({"L": l_val, "macro_pr_auc": m_l["macro_pr_auc"], "macro_f2": m_l["macro_f2"]})
+            ablation_l.append(
+                {
+                    "L": l_val,
+                    "macro_pr_auc": m_l["macro_pr_auc"],
+                    "macro_f2": m_l["macro_f2"],
+                    "per_label": m_l["per_label"],
+                    "by_dataset": m_l["by_dataset"],
+                }
+            )
         (args.out_dir / "ablation_L_report.json").write_text(json.dumps(ablation_l, indent=2), encoding="utf-8")
 
-    # Export FP16 safetensors + config + calibration + report
+    # Export FP16 safetensors (after finite check) + config + calibration + report
+    for name, ten in best_state.items():
+        if not torch.isfinite(ten).all():
+            raise ValueError(f"Non-finite parameter detected in best_state: {name}")
     fp16_state = {k: v.to(dtype=torch.float16).contiguous() for k, v in best_state.items()}
     save_file(fp16_state, str(args.out_dir / "model_fp16.safetensors"))
     (args.out_dir / "model_config.json").write_text(json.dumps(cfg.to_dict(), indent=2), encoding="utf-8")
@@ -711,16 +1046,24 @@ def train_and_evaluate(args: argparse.Namespace) -> dict[str, Any]:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train Online Causal Multimodal Classifier.")
     parser.add_argument("--pt-dir", type=Path, required=True)
+    parser.add_argument("--datasets", nargs="*", default=None, help="Optional dataset subdirs under --pt-dir")
+    parser.add_argument("--manifest", type=Path, default=None, help="Optional manifest.json for XD source_stem lookup")
     parser.add_argument("--cache-dir", type=Path, default=Path("/content/pt_cache"))
     parser.add_argument("--out-dir", type=Path, default=Path("runs/causal_fusion"))
     parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--warmup-epochs", type=int, default=2)
+    parser.add_argument("--early-stopping-patience", type=int, default=0)
     parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--max-batch-windows", type=int, default=8192)
+    parser.add_argument("--num-workers", type=int, default=2)
+    parser.add_argument("--in-memory", action="store_true")
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-2)
     parser.add_argument("--d-model", type=int, default=256)
     parser.add_argument("--num-heads", type=int, default=4)
     parser.add_argument("--dropout", type=float, default=0.2)
-    parser.add_argument("--max-history", type=int, default=8)
+    parser.add_argument("--max-history", type=int, default=16, help="Causal history windows L (16 * 2s = 32s)")
+    parser.add_argument("--mil-q", type=int, default=16)
     parser.add_argument("--audio-dropout", type=float, default=0.25)
     parser.add_argument("--smoothness-weight", type=float, default=0.0)
     parser.add_argument("--sparsity-weight", type=float, default=0.0)
@@ -731,6 +1074,7 @@ def main() -> None:
     parser.add_argument("--hysteresis-q-high", type=float, default=0.995)
     parser.add_argument("--xd-annotations", type=Path, default=None)
     parser.add_argument("--ablation-L", nargs="*", type=int, default=[4, 8, 16, 32])
+    parser.add_argument("--allow-missing-splits", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
     train_and_evaluate(args)
