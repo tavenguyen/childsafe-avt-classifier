@@ -1,0 +1,25 @@
+{
+  "temperature": {
+    "violence": 1.2904,
+    "disturbing": 2.156,
+    "nsfw": 0.8822
+  },
+  "tau": {
+    "violence": 0.06,
+    "disturbing": 0.49,
+    "nsfw": 0.67
+  },
+  "tau_med": {
+    "violence": 0.05,
+    "disturbing": 0.2365,
+    "nsfw": 0.05
+  },
+  "tau_high": {
+    "violence": 0.0687,
+    "disturbing": 0.6683,
+    "nsfw": 0.05
+  },
+  "max_fpr": 0.1,
+  "q_med": 0.97,
+  "q_high": 0.995
+}

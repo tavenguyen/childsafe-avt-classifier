@@ -1,0 +1,12 @@
+{
+  "visual_dim": 1536,
+  "audio_dim": 768,
+  "d_model": 256,
+  "num_heads": 4,
+  "conv_kernel_size": 3,
+  "dropout": 0.2,
+  "max_history": 16,
+  "num_classes": 3,
+  "window_sec": 2.0,
+  "n_clip": 4
+}
