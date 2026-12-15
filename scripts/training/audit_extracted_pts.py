@@ -7,13 +7,22 @@ import collections
 import io
 import json
 import tarfile
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 import torch
 
 from scripts.training import FEATURE_DIM, LABEL_NAMES, NUM_CLASSES
+
+OFFICIAL_DATASETS: tuple[str, ...] = (
+    "disturbed-youtube-kids",
+    "elsagate",
+    "pornography-2k",
+    "xd-violence",
+)
+EXCLUDED_TOP_DIRS: frozenset[str] = frozenset({"pilot", "ablation_pts"})
 
 
 @dataclass
@@ -29,25 +38,43 @@ class AuditSummary:
     silent_window_ratio_by_dataset: dict[str, float] = field(default_factory=dict)
     label_positive_counts: dict[str, int] = field(default_factory=dict)
     label_valid_counts: dict[str, int] = field(default_factory=dict)
+    window_secs: list[float] = field(default_factory=list)
+    n_clips: list[int] = field(default_factory=list)
 
 
-def iter_extracted_samples(pt_root: Path) -> Iterator[tuple[str, dict[str, Any]]]:
+def _resolve_scan_roots(pt_root: Path, datasets: list[str] | None = None) -> list[Path]:
+    if datasets:
+        return [pt_root / d for d in datasets if (pt_root / d).exists()]
+    official = [pt_root / d for d in OFFICIAL_DATASETS if (pt_root / d).is_dir()]
+    return official if official else [pt_root]
+
+
+def iter_extracted_samples(
+    pt_root: Path,
+    datasets: list[str] | None = None,
+) -> Iterator[tuple[str, dict[str, Any]]]:
     """Yield (sample_name, loaded_dict) safely from standalone .pt files and shard_*.tar archives."""
-    for pt_path in sorted(pt_root.rglob("*.pt")):
-        payload = torch.load(pt_path, map_location="cpu", weights_only=True)
-        yield pt_path.stem, payload
+    scan_roots = _resolve_scan_roots(pt_root, datasets=datasets)
+    for root in scan_roots:
+        for pt_path in sorted(root.rglob("*.pt")):
+            if set(pt_path.relative_to(root).parts[:-1]) & EXCLUDED_TOP_DIRS:
+                continue
+            payload = torch.load(pt_path, map_location="cpu", weights_only=True)
+            yield pt_path.stem, payload
 
-    for tar_path in sorted(pt_root.rglob("*.tar")):
-        with tarfile.open(tar_path, "r") as tf:
-            for member in tf.getmembers():
-                if not member.isfile() or not member.name.endswith(".pt"):
-                    continue
-                fh = tf.extractfile(member)
-                if fh is None:
-                    continue
-                buf = io.BytesIO(fh.read())
-                payload = torch.load(buf, map_location="cpu", weights_only=True)
-                yield Path(member.name).stem, payload
+        for tar_path in sorted(root.rglob("*.tar")):
+            if set(tar_path.relative_to(root).parts[:-1]) & EXCLUDED_TOP_DIRS:
+                continue
+            with tarfile.open(tar_path, "r") as tf:
+                for member in tf.getmembers():
+                    if not member.isfile() or not member.name.endswith(".pt"):
+                        continue
+                    fh = tf.extractfile(member)
+                    if fh is None:
+                        continue
+                    buf = io.BytesIO(fh.read())
+                    payload = torch.load(buf, map_location="cpu", weights_only=True)
+                    yield Path(member.name).stem, payload
 
 
 def _validate_sample_schema(name: str, data: dict[str, Any]) -> str | None:
@@ -84,6 +111,7 @@ def _validate_sample_schema(name: str, data: dict[str, Any]) -> str | None:
 def audit_pt_directory(
     pt_root: Path,
     manifest_path: Path | None = None,
+    datasets: list[str] | None = None,
 ) -> AuditSummary:
     """Validate all .pt features under pt_root and check split/group leakage."""
     summary = AuditSummary()
@@ -96,14 +124,20 @@ def audit_pt_directory(
 
     seen_ids: set[str] = set()
     group_splits: dict[str, set[str]] = collections.defaultdict(set)
+    win_secs: set[float] = set()
+    n_clips: set[int] = set()
 
-    for sample_name, data in iter_extracted_samples(pt_root):
+    for sample_name, data in iter_extracted_samples(pt_root, datasets=datasets):
         err = _validate_sample_schema(sample_name, data)
         if err is not None:
             summary.errors.append(err)
             continue
 
         meta = data["meta"]
+        if "window_sec" in meta:
+            win_secs.add(round(float(meta["window_sec"]), 4))
+        if "n_clip" in meta:
+            n_clips.add(int(meta["n_clip"]))
         vid = str(meta.get("video_id", sample_name))
         ds = str(meta.get("dataset", "unknown"))
         split = str(meta.get("split", "unknown"))
@@ -148,20 +182,29 @@ def audit_pt_directory(
     }
     summary.label_positive_counts = {name: pos_counts[name] for name in LABEL_NAMES}
     summary.label_valid_counts = {name: valid_counts[name] for name in LABEL_NAMES}
+    summary.window_secs = sorted(win_secs)
+    summary.n_clips = sorted(n_clips)
+    if len(win_secs) > 1:
+        summary.errors.append(f"Mixed window_sec detected: {summary.window_secs}")
+    if len(n_clips) > 1:
+        summary.errors.append(f"Mixed n_clip detected: {summary.n_clips}")
     return summary
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Audit extracted .pt tensors and shard archives.")
     parser.add_argument("--pt-dir", type=Path, required=True)
+    parser.add_argument("--datasets", nargs="*", default=None)
     parser.add_argument("--manifest", type=Path, default=None)
     parser.add_argument("--out-json", type=Path, default=None)
     args = parser.parse_args()
 
-    summary = audit_pt_directory(args.pt_dir, manifest_path=args.manifest)
+    summary = audit_pt_directory(args.pt_dir, manifest_path=args.manifest, datasets=args.datasets)
     report = {
         "total_files": summary.total_files,
         "total_windows": summary.total_windows,
+        "window_secs": summary.window_secs,
+        "n_clips": summary.n_clips,
         "dataset_counts": summary.dataset_counts,
         "split_counts": summary.split_counts,
         "silent_window_ratio_by_dataset": summary.silent_window_ratio_by_dataset,
