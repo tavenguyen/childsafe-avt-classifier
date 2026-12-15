@@ -2,9 +2,9 @@
 doc_id: LOG-TRAIN-001
 title: "Nhật ký Thực nghiệm Trích xuất & Huấn luyện (Training Log)"
 subtitle: "Ghi chép liên tục kết quả Pilot Benchmark, chọn (W*, N_CLIP*), trích xuất 4 phiên và huấn luyện mô hình lõi"
-version: "0.1.0"
+version: "0.2.0"
 status: active
-date: "2026-12-13"
+date: "2026-12-15"
 language: vi
 scope: "Theo dõi số liệu thực nghiệm trên Google Colab T4 để phục vụ báo cáo khoa học và tối ưu hiệu năng"
 ---
@@ -69,17 +69,83 @@ scope: "Theo dõi số liệu thực nghiệm trên Google Colab T4 để phục
 
 ---
 
-## 4. Bước 2 — Trích xuất Toàn bộ 4 Phiên Độc lập
+## 4. Bước 2 — Trích xuất Toàn bộ 4 Phiên Độc lập (Hoàn tất 100%)
 
-| Phiên | Tập dữ liệu | Trạng thái | Số tệp `.pt` | Số shard `.tar` | Ghi chú |
-|---|---|---|---|---|---|
-| 1 | `disturbed-youtube-kids` | Chờ | 0 / 446 | — | |
-| 2 | `elsagate` | Chờ | 0 / 3.295 | — | |
-| 3 | `pornography-2k` | Chờ | 0 / 2.000 | — | |
-| 4 | `xd-violence` | Chờ | 0 / 3.754 | — | |
+- **Cấu hình trích xuất:** `W* = 2.0s`, `N_CLIP* = 4`, 3-Stage Pipeline (`Downloader -> CPU Preprocessor -> GPU Extractor FP16`), batch sync `25` tệp `.pt` vào `shard_*.tar`.
+- **Tổng hợp Audit (`pt_audit_report.json`):**
+  - **Tổng tệp `.pt`:** **`9.495 / 9.495`** (`train: 7.035`, `val: 807`, `test: 1.653`).
+  - **Tổng số cửa sổ `2.0s`:** **`1.007.690` cửa sổ**.
+  - **Rò rỉ nhóm (`leakage_groups`) & Lỗi (`errors`):** **`[]` (0 rò rỉ, 0 lỗi)**.
+  - **Tỷ lệ cửa sổ câm (`silent_window_ratio`):** `pornography-2k = 0.0075` (23 video câm), 3 tập còn lại `0.0`.
+
+| Phiên | Tập dữ liệu | Trạng thái | Số tệp `.pt` | Ghi chú |
+|---|---|---|---|---|
+| 1 | `disturbed-youtube-kids` | Hoàn tất | `446 / 446` | Đã resume bù xong phần lỗi `ffmpeg`/`decord` |
+| 2 | `elsagate` | Hoàn tất | `3.295 / 3.295` | 0 lỗi |
+| 3 | `pornography-2k` | Hoàn tất | `2.000 / 2.000` | Đã resume bù 1 video lỗi còn lại |
+| 4 | `xd-violence` | Hoàn tất | `3.754 / 3.754` | Resume qua 2 lần ngắt Colab/Tunnel thành công |
 
 ---
 
-## 5. Bước 3 — Huấn luyện `train_fusion.py`, Chẩn đoán & Ablation $L$
+## 5. Bước 3 — Huấn luyện `causal_fusion_v1`, Chẩn đoán & Ablation $L$
 
-- *Đang chờ hoàn tất trích xuất.*
+> Kết quả gốc lưu tại [training_report.json](file:///d:/Scripting/childsafe-avt-classfier/runs/causal_fusion_v1/training_report.json), [calibration.json](file:///d:/Scripting/childsafe-avt-classfier/runs/causal_fusion_v1/calibration.json), và [ablation_L_report.json](file:///d:/Scripting/childsafe-avt-classfier/runs/causal_fusion_v1/ablation_L_report.json).
+
+### 5.1 Diễn biến Huấn luyện (`epochs = 25`, `max_history = 16`, `lr = 3e-4`, `dropout = 0.2`)
+
+| Epoch | LR | `train_loss` | `loss (vio / dist / nsfw)` | `val_PR-AUC` | `val_F2` |
+|---|---|---|---|---|---|
+| 01 | `0.000165` | `0.3714` | `0.4200 / 0.5361 / 0.1750` | `0.9870` | `0.9666` |
+| 04 | `0.000294` | `0.1160` | `0.1607 / 0.1808 / 0.0311` | **`0.9939`** | `0.9787` |
+| 07 | `0.000266` | `0.0449` | `0.0685 / 0.0782 / 0.0013` | **`0.9939`** | `0.9788` |
+| 15 | `0.000119` | `0.0048` | `0.0117 / 0.0043 / 0.0000` | `0.9932` | `0.9825` |
+| 24 | `0.000001` | **`0.0003`** | `0.0009 / 0.0000 / 0.0000` | `0.9920` | `0.9838` |
+| 25 | `0.000000` | `0.0004` | `0.0011 / 0.0001 / 0.0000` | `0.9920` | `0.9838` |
+
+### 5.2 Đánh giá trên Tập Test (`1.653` video) & Hiệu chuẩn (`calibration.json`)
+
+- **Tổng hợp:** **`Macro PR-AUC = 0.9796`** | **`Macro F2 = 0.8827`**
+
+| Nhãn | Support (Positives) | PR-AUC | $F_2$ | Precision | Recall | FPR | Temperature $T$ | Ngưỡng $\tau$ |
+|---|---|---|---|---|---|---|---|---|
+| `violence` | 800 (500) | `0.9982` | `0.9796` | `0.9704` | `0.9820` | `0.0500` | `1.2904` | `0.0600` |
+| `disturbing` | 653 (295) | `0.9406` | `0.6706` | `0.9583` | **`0.6237`** | `0.0223` | **`2.1560`** | `0.4900` |
+| `nsfw` | 200 (100) | `1.0000` | `0.9980` | `0.9901` | `1.0000` | `0.0100` | `0.8822` | `0.6700` |
+
+| Tập dữ liệu (Test) | Nhãn mục tiêu | Count | PR-AUC | $F_2$ | Precision | Recall | FPR |
+|---|---|---|---|---|---|---|---|
+| `disturbed-youtube-kids` | `disturbing` | 44 | `0.7985` | `0.6977` | `0.6667` | `0.7059` | `0.2222` |
+| `elsagate` | `disturbing` | 609 | `0.9543` | `0.6687` | `0.9885` | `0.6187` | `0.0060` |
+| `pornography-2k` | `nsfw` | 200 | `1.0000` | `0.9980` | `0.9901` | `1.0000` | `0.0100` |
+| `xd-violence` | `violence` | 800 | `0.9982` | `0.9796` | `0.9704` | `0.9820` | `0.0500` |
+
+### 5.3 Chẩn đoán Cross-Domain FPR & Dataset Shortcut Probe (`v1`)
+
+- **Dataset Shortcut Probe:** `balanced_accuracy = 0.9206` | `macro_f1 = 0.9353` | **`warning_high_shortcut = true`**.
+
+| Nguồn video Safe (Test) | `pred_violence_on_safe` | `pred_disturbing_on_safe` | `pred_nsfw_on_safe` |
+|---|---|---|---|
+| `disturbed-youtube-kids` | `0.0741` | `0.2222` | `0.0000` |
+| `elsagate` | **`0.3565`** | `0.0060` | `0.0000` |
+| `pornography-2k` | `0.1800` | **`0.4900`** | `0.0100` |
+| `xd-violence` | `0.0500` | **`0.2500`** | `0.0000` |
+
+### 5.4 Ablation Chiều dài Lịch sử Nhân quả $L \in \{4, 8, 16, 32\}$ (`v1`)
+
+| $L$ (cửa sổ $2.0\text{s}$) | Thời gian quá khứ | Macro PR-AUC | Macro $F_2$ | `disturbing` $F_2$ (Recall) | `violence` $F_2$ | `nsfw` $F_2$ |
+|---|---|---|---|---|---|---|
+| **`4`** | `8s` | `0.9798` | **`0.8979`** | **`0.7148` (`0.6746`)** | `0.9809` | `0.9980` |
+| **`8`** | `16s` | `0.9798` | `0.8932` | `0.7004` (`0.6576`) | **`0.9813`** | `0.9980` |
+| `16` | `32s` | `0.9796` | `0.8827` | `0.6706` (`0.6237`) | `0.9796` | `0.9980` |
+| `32` | `64s` | **`0.9800`** | `0.8819` | `0.6674` (`0.6203`) | `0.9804` | `0.9980` |
+
+### 5.5 Nhận xét & Định hướng sang `causal_fusion_v2`
+
+- Xem phân tích chi tiết cơ chế và 3 đòn bẩy khắc phục tại [05-post-training-diagnostics-and-v2-strategy.md](file:///d:/Scripting/childsafe-avt-classfier/docs/concepts/training/05-post-training-diagnostics-and-v2-strategy.md).
+- Các mục tiêu cần xử lý ở `v2`: (1) Chia sẻ mẫu Safe `[0, 0, 0]` / `[1, 1, 1]` trên `train` để triệt tiêu `cross_domain_fpr` (`0.49` / `0.3565`), (2) Early Stopping + Weight Decay + Feature/Modality Dropout + Label Smoothing chống overfitting/overconfidence, (3) Calibration ràng buộc FPR chéo miền để tránh `tau["violence"] = 0.06` và cải thiện Recall nhánh `disturbing`.
+
+---
+
+## 6. Bước 4 — Huấn luyện `causal_fusion_v2` (Chờ thực nghiệm)
+
+- *Đang chuẩn bị chạy trên Google Colab T4 với `--share-safe-negatives`, `--calibrate-cross-domain-fpr`, Feature/Modality Dropout và Label Smoothing.*
