@@ -22,6 +22,8 @@ class ModelConfig:
     num_heads: int = 4
     conv_kernel_size: int = 3
     dropout: float = 0.2
+    feature_dropout: float = 0.0
+    feature_noise_std: float = 0.0
     max_history: int | None = 8
     num_classes: int = NUM_CLASSES
     window_sec: float | None = None
@@ -245,6 +247,7 @@ class CausalMultimodalClassifier(nn.Module):
         self.norm_vdyn = nn.LayerNorm(FEATURE_DIM)
         self.norm_vstat = nn.LayerNorm(FEATURE_DIM)
         self.norm_audio = nn.LayerNorm(FEATURE_DIM)
+        self.feat_drop = nn.Dropout(cfg.feature_dropout)
         self.missing_audio_emb = nn.Parameter(torch.zeros(1, 1, FEATURE_DIM))
         nn.init.normal_(self.missing_audio_emb, mean=0.0, std=0.02)
 
@@ -265,6 +268,16 @@ class CausalMultimodalClassifier(nn.Module):
 
         self.classifier = nn.Linear(fused_dim, cfg.num_classes)
 
+    def _regularize_features(self, x: torch.Tensor) -> torch.Tensor:
+        if not self.training:
+            return x
+        noise_std = self.config.feature_noise_std
+        if noise_std > 0.0:
+            x = x + torch.randn_like(x) * noise_std
+        if self.config.feature_dropout > 0.0:
+            x = self.feat_drop(x)
+        return x
+
     def forward(
         self,
         v_dyn: torch.Tensor,
@@ -274,15 +287,24 @@ class CausalMultimodalClassifier(nn.Module):
         audio_valid: torch.Tensor,
         max_history: int | None = None,
         return_features: bool = False,
+        v_dyn_valid: torch.Tensor | None = None,
+        v_stat_valid: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Forward pass returning raw window logits (B, T, 3) and optionally fused features."""
         seq_v = seq_mask.to(dtype=torch.bool)
         aud_v = audio_valid.to(dtype=torch.bool) & seq_v
 
-        v_cat = torch.cat([self.norm_vdyn(v_dyn), self.norm_vstat(v_stat)], dim=-1)
+        vd_n = self._regularize_features(self.norm_vdyn(v_dyn))
+        vs_n = self._regularize_features(self.norm_vstat(v_stat))
+        if v_dyn_valid is not None:
+            vd_n = vd_n * (v_dyn_valid.to(dtype=torch.bool) & seq_v).unsqueeze(-1).to(dtype=vd_n.dtype)
+        if v_stat_valid is not None:
+            vs_n = vs_n * (v_stat_valid.to(dtype=torch.bool) & seq_v).unsqueeze(-1).to(dtype=vs_n.dtype)
+
+        v_cat = torch.cat([vd_n, vs_n], dim=-1)
         v_cat = v_cat * seq_v.unsqueeze(-1).to(dtype=v_cat.dtype)
 
-        a_norm = self.norm_audio(audio)
+        a_norm = self._regularize_features(self.norm_audio(audio))
         aud_f = aud_v.unsqueeze(-1).to(dtype=a_norm.dtype)
         missing_tok = self.missing_audio_emb.to(dtype=a_norm.dtype)
         a_clean = a_norm * aud_f + missing_tok * (1.0 - aud_f)
@@ -334,10 +356,16 @@ def masked_bce_two_level(
     valid_mask: torch.Tensor,
     label_weights: torch.Tensor | None = None,
     pos_weights: torch.Tensor | None = None,
+    label_smoothing: float = 0.0,
+    sample_weights: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Two-level label-normalized Masked BCE loss per DD-11 of docs/00-idea.md."""
+    """Two-level label-normalized Masked BCE loss with optional label smoothing (y*(1-eps)+0.5*eps) and sample weights."""
+    if not (0.0 <= label_smoothing < 1.0):
+        raise ValueError(f"label_smoothing must be in [0.0, 1.0), got {label_smoothing}")
     mask = valid_mask.to(dtype=torch.bool)
     safe_targets = torch.where(mask, targets.to(dtype=video_logits.dtype), 0.0)
+    if label_smoothing > 0.0:
+        safe_targets = safe_targets * (1.0 - label_smoothing) + 0.5 * label_smoothing
     per_elem = F.binary_cross_entropy_with_logits(
         video_logits,
         safe_targets,
@@ -353,6 +381,12 @@ def masked_bce_two_level(
     else:
         w = label_weights.to(dtype=video_logits.dtype, device=video_logits.device)
 
+    sw = (
+        sample_weights.to(dtype=per_elem.dtype, device=per_elem.device)
+        if sample_weights is not None
+        else None
+    )
+
     total_weighted = video_logits.sum() * 0.0
     active_weight_sum = 0.0
     per_label_dict: dict[str, float] = {}
@@ -364,7 +398,11 @@ def masked_bce_two_level(
         if count == 0:
             per_label_dict[name] = 0.0
             continue
-        loss_c = (per_elem[:, c_idx] * col_mask.to(dtype=per_elem.dtype)).sum() / float(count)
+        elem_w = col_mask.to(dtype=per_elem.dtype)
+        if sw is not None:
+            elem_w = elem_w * sw[:, c_idx]
+        denom = elem_w.sum().clamp_min(1e-6)
+        loss_c = (per_elem[:, c_idx] * elem_w).sum() / denom
         w_c = float(w[c_idx].item())
         total_weighted = total_weighted + w[c_idx] * loss_c
         active_weight_sum += w_c
