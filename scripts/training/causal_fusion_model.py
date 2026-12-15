@@ -6,8 +6,8 @@ import math
 from dataclasses import asdict, dataclass
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 from scripts.training import FEATURE_DIM, LABEL_NAMES, NUM_CLASSES
 
@@ -24,6 +24,8 @@ class ModelConfig:
     dropout: float = 0.2
     max_history: int | None = 8
     num_classes: int = NUM_CLASSES
+    window_sec: float | None = None
+    n_clip: int | None = None
 
     def to_dict(self) -> dict[str, int | float | None]:
         return asdict(self)
@@ -100,19 +102,24 @@ def build_causal_band_mask(
 
 
 class SafeCausalCrossModalAttention(nn.Module):
-    """Pre-LN Causal Cross-Modal Attention guarded against all-masked NaN rows."""
+    """Pre-LN Local Causal Cross-Modal Attention with O(B*H*T*L) memory and all-masked NaN guard."""
 
     def __init__(self, d_model: int, num_heads: int, dropout: float = 0.2) -> None:
         super().__init__()
+        if d_model % num_heads != 0:
+            raise ValueError(f"d_model ({d_model}) must be divisible by num_heads ({num_heads})")
+        self.d_model = d_model
         self.num_heads = num_heads
+        self.head_dim = d_model // num_heads
+        self.scale = 1.0 / math.sqrt(self.head_dim)
+
         self.norm_q = nn.LayerNorm(d_model)
         self.norm_kv = nn.LayerNorm(d_model)
-        self.attn = nn.MultiheadAttention(
-            embed_dim=d_model,
-            num_heads=num_heads,
-            dropout=dropout,
-            batch_first=True,
-        )
+        self.q_proj = nn.Linear(d_model, d_model)
+        self.k_proj = nn.Linear(d_model, d_model)
+        self.v_proj = nn.Linear(d_model, d_model)
+        self.out_proj = nn.Linear(d_model, d_model)
+        self.attn_drop = nn.Dropout(dropout)
         self.drop = nn.Dropout(dropout)
         self.norm_ffn = nn.LayerNorm(d_model)
         self.ffn = nn.Sequential(
@@ -122,6 +129,78 @@ class SafeCausalCrossModalAttention(nn.Module):
             nn.Linear(d_model * 2, d_model),
             nn.Dropout(dropout),
         )
+
+    def _local_band_attention(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        q_v: torch.Tensor,
+        kv_v: torch.Tensor,
+        max_history: int,
+    ) -> torch.Tensor:
+        """Compute O(B*H*T*L) causal band attention without materializing (T, T) matrices."""
+        if max_history < 1:
+            raise ValueError(f"max_history must be >= 1 or None, got {max_history}")
+        batch_size, _, seq_len, _ = q.shape
+        win_len = min(max_history, seq_len)
+
+        k_pad = F.pad(k, (0, 0, win_len - 1, 0))
+        v_pad = F.pad(v, (0, 0, win_len - 1, 0))
+        # unfold -> (B, H, T, D_h, L) -> (B, H, T, L, D_h)
+        k_win = k_pad.unfold(dimension=2, size=win_len, step=1).permute(0, 1, 2, 4, 3)
+        v_win = v_pad.unfold(dimension=2, size=win_len, step=1).permute(0, 1, 2, 4, 3)
+
+        kv_pad = F.pad(kv_v, (win_len - 1, 0), value=False)
+        kv_win = kv_pad.unfold(dimension=1, size=win_len, step=1)  # (B, T, L)
+        row_has_kv = kv_win.any(dim=-1)  # (B, T)
+
+        safe_kv_win = kv_win
+        if (~row_has_kv).any():
+            # Unmask self-position (last slot in window) temporarily to prevent softmax(-inf) -> NaN
+            safe_kv_win = kv_win.clone()
+            safe_kv_win[:, :, -1] = safe_kv_win[:, :, -1] | (~row_has_kv)
+
+        scores = torch.einsum("bhtd,bhtld->bhtl", q, k_win) * self.scale
+        neg_inf = torch.finfo(scores.dtype).min
+        scores = scores.masked_fill(~safe_kv_win[:, None, :, :], neg_inf)
+
+        probs = F.softmax(scores, dim=-1)
+        probs = self.attn_drop(probs)
+        attn_out = torch.einsum("bhtl,bhtld->bhtd", probs, v_win)
+        attn_out = attn_out.transpose(1, 2).contiguous().view(batch_size, seq_len, self.d_model)
+        attn_out = self.out_proj(attn_out)
+        return attn_out * (row_has_kv & q_v).unsqueeze(-1).to(dtype=attn_out.dtype)
+
+    def _full_causal_attention(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        q_v: torch.Tensor,
+        kv_v: torch.Tensor,
+    ) -> torch.Tensor:
+        """Fallback O(B*H*T^2) causal attention when max_history is None."""
+        batch_size, _, seq_len, _ = q.shape
+        band_allowed = build_causal_band_mask(seq_len, max_history=None, device=q.device)
+        allowed = band_allowed.unsqueeze(0) & kv_v.unsqueeze(1)  # (B, T, T)
+        row_has_kv = allowed.any(dim=-1)  # (B, T)
+
+        safe_allowed = allowed
+        if (~row_has_kv).any():
+            diag_mask = torch.eye(seq_len, dtype=torch.bool, device=q.device).unsqueeze(0)
+            safe_allowed = torch.where(row_has_kv.unsqueeze(-1), allowed, diag_mask)
+
+        scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale
+        neg_inf = torch.finfo(scores.dtype).min
+        scores = scores.masked_fill(~safe_allowed[:, None, :, :], neg_inf)
+
+        probs = F.softmax(scores, dim=-1)
+        probs = self.attn_drop(probs)
+        attn_out = torch.matmul(probs, v)
+        attn_out = attn_out.transpose(1, 2).contiguous().view(batch_size, seq_len, self.d_model)
+        attn_out = self.out_proj(attn_out)
+        return attn_out * (row_has_kv & q_v).unsqueeze(-1).to(dtype=attn_out.dtype)
 
     def forward(
         self,
@@ -138,31 +217,17 @@ class SafeCausalCrossModalAttention(nn.Module):
 
         q_norm = self.norm_q(query)
         kv_norm = self.norm_kv(kv)
-
-        band_allowed = build_causal_band_mask(seq_len, max_history=max_history, device=query.device)
-        kv_v = kv_valid.to(dtype=torch.bool)
         q_v = query_valid.to(dtype=torch.bool)
+        kv_v = kv_valid.to(dtype=torch.bool)
 
-        # allowed: (B, T_q, T_kv), True = attendable
-        allowed = band_allowed.unsqueeze(0) & kv_v.unsqueeze(1)
-        row_has_kv = allowed.any(dim=-1)  # (B, T_q)
+        q = self.q_proj(q_norm).view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(kv_norm).view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(kv_norm).view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
 
-        safe_allowed = allowed.clone()
-        if (~row_has_kv).any():
-            # Unmask diagonal temporarily so softmax never divides 0/0 -> NaN, then zero-out output.
-            diag_mask = torch.eye(seq_len, dtype=torch.bool, device=query.device).unsqueeze(0)
-            safe_allowed = torch.where(row_has_kv.unsqueeze(-1), safe_allowed, diag_mask)
-
-        # nn.MultiheadAttention interprets True in boolean attn_mask as IGNORED.
-        mha_ignore_mask = (~safe_allowed).repeat_interleave(self.num_heads, dim=0)
-        attn_out, _ = self.attn(
-            q_norm,
-            kv_norm,
-            kv_norm,
-            attn_mask=mha_ignore_mask,
-            need_weights=False,
-        )
-        attn_out = attn_out * (row_has_kv & q_v).unsqueeze(-1).to(dtype=attn_out.dtype)
+        if max_history is not None:
+            attn_out = self._local_band_attention(q, k, v, q_v, kv_v, max_history=max_history)
+        else:
+            attn_out = self._full_causal_attention(q, k, v, q_v, kv_v)
 
         x = query + self.drop(attn_out)
         x = x + self.ffn(self.norm_ffn(x))
@@ -229,10 +294,11 @@ class CausalMultimodalClassifier(nn.Module):
         h_a = self.pos_enc(h_a) * seq_v.unsqueeze(-1).to(dtype=h_a.dtype)
 
         hist = self.config.max_history if max_history is None else max_history
-        # Keep missing audio tokens attendable via missing_audio_emb or restrict strictly to valid audio;
-        # restricting kv_valid to aud_v tests SafeCausalCrossModalAttention under 100% silent videos.
+        # Keep Visual from attending to missing audio tokens (kv_valid=aud_v), while allowing
+        # the audio stream carrying missing_audio_emb to query Visual (query_valid=seq_v) so
+        # missing_audio_emb receives gradients and distinguishes silent vs missing-audio tracks.
         out_v = self.cross_a_to_v(h_v, h_a, query_valid=seq_v, kv_valid=aud_v, max_history=hist)
-        out_a = self.cross_v_to_a(h_a, h_v, query_valid=aud_v, kv_valid=seq_v, max_history=hist)
+        out_a = self.cross_v_to_a(h_a, h_v, query_valid=seq_v, kv_valid=seq_v, max_history=hist)
 
         fused = torch.cat([out_v, out_a], dim=-1)
         temporal = self.temporal_drop(self.temporal_act(self.temporal_conv(self.temporal_norm(fused))))
@@ -251,13 +317,14 @@ def mil_topk_pooling(
 ) -> torch.Tensor:
     """Aggregate window logits (B, T, C) into video logits (B, C) using Top-K mean pooling."""
     batch_size, _, num_classes = window_logits.shape
+    lengths_list = lengths.tolist()
     pooled: list[torch.Tensor] = []
-    for i in range(batch_size):
-        t_i = max(1, int(lengths[i].item()))
+    for i, raw_len in enumerate(lengths_list):
+        t_i = max(1, int(raw_len))
         k_i = min(t_i, t_i // q + 1)
         valid_logits = window_logits[i, :t_i, :]  # (t_i, C)
         topk_vals = torch.topk(valid_logits, k=k_i, dim=0).values
-        pooled.append(topk_vals.mean(dim=0))
+        pooled.append(topk_vals.float().mean(dim=0))
     return torch.stack(pooled, dim=0).view(batch_size, num_classes)
 
 
@@ -311,31 +378,29 @@ def masked_bce_two_level(
 
 
 def temporal_smoothness_loss(window_logits: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
-    """Mean squared probability difference between consecutive valid windows."""
-    probs = torch.sigmoid(window_logits)
-    total = window_logits.sum() * 0.0
-    valid_pairs = 0
-    for i in range(window_logits.shape[0]):
-        t_i = int(lengths[i].item())
-        if t_i > 1:
-            diff = probs[i, 1:t_i, :] - probs[i, : t_i - 1, :]
-            total = total + (diff * diff).sum()
-            valid_pairs += (t_i - 1) * probs.shape[2]
-    if valid_pairs == 0:
-        return window_logits.sum() * 0.0
-    return total / float(valid_pairs)
+    """Mean squared probability difference between consecutive valid windows (FP32-safe)."""
+    seq_len = window_logits.shape[1]
+    if seq_len <= 1:
+        return window_logits.sum().float() * 0.0
+    probs = torch.sigmoid(window_logits.float())
+    pos = torch.arange(seq_len, device=window_logits.device).unsqueeze(0)
+    pair_valid = (pos[:, 1:] < lengths.unsqueeze(1)).unsqueeze(-1)  # (B, T-1, 1)
+    valid_elems = int(pair_valid.sum().item()) * probs.shape[2]
+    if valid_elems == 0:
+        return window_logits.sum().float() * 0.0
+    diff = (probs[:, 1:, :] - probs[:, :-1, :]) * pair_valid.to(dtype=probs.dtype)
+    return (diff * diff).sum() / float(valid_elems)
 
 
 def sparsity_loss(window_logits: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
-    """Mean probability across valid windows to encourage sparse detections."""
-    probs = torch.sigmoid(window_logits)
-    total = window_logits.sum() * 0.0
-    valid_elems = 0
-    for i in range(window_logits.shape[0]):
-        t_i = int(lengths[i].item())
-        if t_i > 0:
-            total = total + probs[i, :t_i, :].sum()
-            valid_elems += t_i * probs.shape[2]
+    """Mean probability across valid windows to encourage sparse detections (FP32-safe)."""
+    seq_len = window_logits.shape[1]
+    if seq_len == 0:
+        return window_logits.sum().float() * 0.0
+    probs = torch.sigmoid(window_logits.float())
+    pos = torch.arange(seq_len, device=window_logits.device).unsqueeze(0)
+    valid_mask = (pos < lengths.unsqueeze(1)).unsqueeze(-1)  # (B, T, 1)
+    valid_elems = int(valid_mask.sum().item()) * probs.shape[2]
     if valid_elems == 0:
-        return window_logits.sum() * 0.0
-    return total / float(valid_elems)
+        return window_logits.sum().float() * 0.0
+    return (probs * valid_mask.to(dtype=probs.dtype)).sum() / float(valid_elems)
