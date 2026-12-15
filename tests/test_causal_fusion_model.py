@@ -31,6 +31,9 @@ from scripts.training.causal_fusion_model import (
 from scripts.training.colab_extractor import SUPERSET_8_SUBSETS
 from scripts.training.train_fusion import (
     LengthBucketBatchSampler,
+    SampleRecord,
+    _apply_safe_negative_sharing,
+    _apply_visual_modality_dropout,
     _discover_and_index_samples,
     calibrate_on_validation,
     evaluate_predictions,
@@ -347,3 +350,122 @@ def test_cache_excludes_pilot_and_bucket_sampler(tmp_path: Path) -> None:
     batches = list(sampler)
     for b in batches:
         assert len(b) * max([10, 5000, 12, 4800, 8][i] for i in b) <= 6000 or len(b) == 1
+
+
+def test_masked_bce_label_smoothing_and_sample_weights() -> None:
+    logits = torch.tensor([[12.0, -12.0, 0.0], [-12.0, 12.0, -12.0]], dtype=torch.float32)
+    targets = torch.tensor([[1.0, float("nan"), 0.0], [0.0, 1.0, float("nan")]], dtype=torch.float32)
+    masks = torch.tensor([[1.0, 0.0, 1.0], [1.0, 1.0, 0.0]], dtype=torch.float32)
+
+    raw_loss, _ = masked_bce_two_level(logits, targets, masks, label_smoothing=0.0)
+    smooth_loss, _ = masked_bce_two_level(logits, targets, masks, label_smoothing=0.10)
+    assert torch.isfinite(smooth_loss)
+    assert smooth_loss.item() > raw_loss.item()  # Smoothing keeps loss bounded away from 0.0
+
+    sw = torch.tensor([[1.0, 0.0, 0.5], [1.0, 1.0, 0.0]], dtype=torch.float32)
+    weighted_loss, _ = masked_bce_two_level(logits, targets, masks, label_smoothing=0.10, sample_weights=sw)
+    assert torch.isfinite(weighted_loss)
+
+
+def test_safe_negative_sharing_preserves_positives_and_excludes() -> None:
+    recs = [
+        SampleRecord(
+            path=Path("safe_porn.pt"),
+            length=4,
+            label=np.array([0.0, 0.0, 0.0], dtype=np.float32),
+            mask=np.array([0.0, 0.0, 1.0], dtype=np.float32),
+            meta={"dataset": "pornography-2k", "split": "train"},
+        ),
+        SampleRecord(
+            path=Path("pos_xd.pt"),
+            length=4,
+            label=np.array([1.0, 0.0, 0.0], dtype=np.float32),
+            mask=np.array([1.0, 0.0, 0.0], dtype=np.float32),
+            meta={"dataset": "xd-violence", "split": "train"},
+        ),
+        SampleRecord(
+            path=Path("safe_excl.pt"),
+            length=4,
+            label=np.array([0.0, 0.0, 0.0], dtype=np.float32),
+            mask=np.array([0.0, 1.0, 0.0], dtype=np.float32),
+            meta={"dataset": "elsagate", "split": "train"},
+        ),
+    ]
+    shared = _apply_safe_negative_sharing(recs, cross_domain_neg_weight=0.5, exclude_datasets={"elsagate"})
+    assert np.allclose(shared[0].label, [0.0, 0.0, 0.0])
+    assert np.allclose(shared[0].mask, [1.0, 1.0, 1.0])
+    assert shared[0].sample_weight is not None
+    assert np.allclose(shared[0].sample_weight, [0.5, 0.5, 1.0])
+
+    # Positive & excluded samples keep original 1-hot mask
+    assert np.allclose(shared[1].mask, [1.0, 0.0, 0.0])
+    assert np.allclose(shared[2].mask, [0.0, 1.0, 0.0])
+
+
+def test_feature_regularization_and_visual_modality_dropout() -> None:
+    torch.manual_seed(0)
+    model = CausalMultimodalClassifier(
+        ModelConfig(d_model=32, num_heads=4, dropout=0.0, feature_dropout=0.5, feature_noise_std=0.1, max_history=4)
+    )
+    vd = torch.randn(4, 5, FEATURE_DIM)
+    vs = torch.randn(4, 5, FEATURE_DIM)
+    au = torch.randn(4, 5, FEATURE_DIM)
+    sm = torch.ones(4, 5, dtype=torch.bool)
+    av = torch.ones(4, 5, dtype=torch.bool)
+
+    model.eval()
+    with torch.inference_mode():
+        out1 = model(vd, vs, au, sm, av)
+        out2 = model(vd, vs, au, sm, av)
+    assert torch.allclose(out1, out2)
+
+    vd_valid, vs_valid = _apply_visual_modality_dropout(sm, drop_prob=1.0, training=True)
+    assert vd_valid is not None and vs_valid is not None
+    # Never drop both visual streams simultaneously
+    assert torch.all(vd_valid | vs_valid)
+
+
+def test_v2_end_to_end_training_and_cross_domain_calibration(tmp_path: Path) -> None:
+    pt_dir = tmp_path / "pts_v2"
+    _write_synthetic_pt_dataset(pt_dir, include_all_nclip=False)
+    out_dir = tmp_path / "run_v2"
+    args = argparse.Namespace(
+        pt_dir=pt_dir,
+        cache_dir=pt_dir,
+        out_dir=out_dir,
+        epochs=2,
+        warmup_epochs=1,
+        early_stopping_patience=2,
+        batch_size=8,
+        lr=2e-4,
+        weight_decay=3e-2,
+        d_model=32,
+        num_heads=4,
+        dropout=0.3,
+        feature_dropout=0.2,
+        feature_noise_std=0.02,
+        max_history=8,
+        audio_dropout=0.25,
+        visual_modality_dropout=0.15,
+        label_smoothing=0.10,
+        smoothness_weight=0.01,
+        sparsity_weight=0.01,
+        share_safe_negatives=True,
+        safe_share_exclude=[],
+        cross_domain_neg_weight=1.0,
+        calibrate_cross_domain_fpr=True,
+        label_weight_mode="sqrt_inv",
+        no_pos_weight=False,
+        max_fpr=0.20,
+        hysteresis_q_med=0.90,
+        hysteresis_q_high=0.98,
+        xd_annotations=None,
+        ablation_L=[4],
+        seed=42,
+    )
+    report = train_and_evaluate(args)
+    assert report["train_config"]["share_safe_negatives"] is True
+    assert report["train_config"]["label_smoothing"] == 0.10
+    assert "raw_input" in report["shortcut_probe"]
+    assert "fused_embedding" in report["shortcut_probe"]
+    assert "val_cross_domain_fpr_max" in report["history"][0]

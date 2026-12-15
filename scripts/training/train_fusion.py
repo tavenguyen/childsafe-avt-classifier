@@ -52,6 +52,7 @@ class SampleRecord:
     label: np.ndarray
     mask: np.ndarray
     meta: dict[str, Any]
+    sample_weight: np.ndarray | None = None
 
 
 def seed_everything(seed: int) -> None:
@@ -210,11 +211,21 @@ class ExtractedFeatureDataset(Dataset[dict[str, Any]]):
         self.in_memory = in_memory
         self._cache: list[dict[str, Any]] | None = None
         if in_memory:
-            keep_keys = ("V_dyn", "V_stat", "A", "audio_valid", "label", "mask", "meta")
+            keep_keys = ("V_dyn", "V_stat", "A", "audio_valid", "meta")
             self._cache = []
             for rec in records:
                 payload = torch.load(rec.path, map_location="cpu", weights_only=True)
-                self._cache.append({k: payload[k] for k in keep_keys if k in payload})
+                item = {k: payload[k] for k in keep_keys if k in payload}
+                self._attach_record_targets(item, rec)
+                self._cache.append(item)
+
+    @staticmethod
+    def _attach_record_targets(item: dict[str, Any], rec: SampleRecord) -> dict[str, Any]:
+        item["label"] = torch.from_numpy(rec.label.copy())
+        item["mask"] = torch.from_numpy(rec.mask.copy())
+        sw = rec.sample_weight if rec.sample_weight is not None else np.ones(NUM_CLASSES, dtype=np.float32)
+        item["sample_weight"] = torch.from_numpy(sw.copy())
+        return item
 
     def __len__(self) -> int:
         return len(self.records)
@@ -222,7 +233,9 @@ class ExtractedFeatureDataset(Dataset[dict[str, Any]]):
     def __getitem__(self, idx: int) -> dict[str, Any]:
         if self._cache is not None:
             return self._cache[idx]
-        return torch.load(self.records[idx].path, map_location="cpu", weights_only=True)
+        rec = self.records[idx]
+        payload = torch.load(rec.path, map_location="cpu", weights_only=True)
+        return self._attach_record_targets(payload, rec)
 
 
 class LengthBucketBatchSampler(Sampler[list[int]]):
@@ -293,6 +306,7 @@ def collate_variable_length(batch: list[dict[str, Any]]) -> dict[str, Any]:
     audio_valid = torch.zeros((bsz, max_t), dtype=torch.bool)
     labels = torch.zeros((bsz, NUM_CLASSES), dtype=torch.float32)
     masks = torch.zeros((bsz, NUM_CLASSES), dtype=torch.float32)
+    sample_weights = torch.ones((bsz, NUM_CLASSES), dtype=torch.float32)
     lengths = torch.zeros((bsz,), dtype=torch.long)
     metas: list[dict[str, Any]] = []
 
@@ -305,6 +319,8 @@ def collate_variable_length(batch: list[dict[str, Any]]) -> dict[str, Any]:
         audio_valid[i, :t_i] = item["audio_valid"].bool()
         labels[i] = item["label"].float()
         masks[i] = item["mask"].float()
+        if "sample_weight" in item:
+            sample_weights[i] = item["sample_weight"].float()
         lengths[i] = t_i
         metas.append(dict(item.get("meta", {})))
 
@@ -316,6 +332,7 @@ def collate_variable_length(batch: list[dict[str, Any]]) -> dict[str, Any]:
         "audio_valid": audio_valid,
         "label": labels,
         "mask": masks,
+        "sample_weight": sample_weights,
         "lengths": lengths,
         "meta": metas,
     }
@@ -329,8 +346,63 @@ def _apply_audio_modality_dropout(
     if not training or drop_prob <= 0.0:
         return audio_valid
     bsz = audio_valid.shape[0]
-    keep = (torch.rand((bsz, 1), device=audio_valid.device) >= drop_prob)
+    keep = torch.rand((bsz, 1), device=audio_valid.device) >= drop_prob
     return audio_valid & keep
+
+
+def _apply_visual_modality_dropout(
+    seq_mask: torch.Tensor,
+    drop_prob: float,
+    training: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Randomly drop either V_dyn or V_stat (never both) per sample during training."""
+    if not training or drop_prob <= 0.0:
+        return None, None
+    bsz = seq_mask.shape[0]
+    device = seq_mask.device
+    trigger = torch.rand((bsz, 1), device=device) < drop_prob
+    drop_dyn = trigger & (torch.rand((bsz, 1), device=device) < 0.5)
+    drop_stat = trigger & (~drop_dyn)
+    v_dyn_valid = seq_mask.bool() & (~drop_dyn)
+    v_stat_valid = seq_mask.bool() & (~drop_stat)
+    return v_dyn_valid, v_stat_valid
+
+
+def _apply_safe_negative_sharing(
+    records: list[SampleRecord],
+    cross_domain_neg_weight: float = 1.0,
+    exclude_datasets: set[str] | None = None,
+) -> list[SampleRecord]:
+    """Share 100%-safe train videos across all 3 heads (label=[0,0,0], mask=[1,1,1]) without modifying .pt files."""
+    excluded = exclude_datasets or set()
+    updated: list[SampleRecord] = []
+    shared_count = 0
+    for rec in records:
+        ds = str(rec.meta.get("dataset", "unknown"))
+        is_safe = bool(rec.mask.sum() > 0.5 and float(np.sum(np.where(rec.mask > 0.5, rec.label, 0.0))) < 0.5)
+        if is_safe and ds not in excluded:
+            sw = np.where(rec.mask > 0.5, 1.0, float(cross_domain_neg_weight)).astype(np.float32)
+            updated.append(
+                SampleRecord(
+                    path=rec.path,
+                    length=rec.length,
+                    label=np.zeros(NUM_CLASSES, dtype=np.float32),
+                    mask=np.ones(NUM_CLASSES, dtype=np.float32),
+                    meta=rec.meta,
+                    sample_weight=sw,
+                )
+            )
+            shared_count += 1
+        else:
+            updated.append(rec)
+
+    valid_counts = np.sum([np.where(r.mask > 0.5, 1, 0) for r in updated], axis=0)
+    pos_counts = np.sum([np.where(r.mask > 0.5, r.label, 0) for r in updated], axis=0)
+    print(
+        f"Safe negative sharing enabled: expanded {shared_count}/{len(updated)} train videos | "
+        f"valid={valid_counts.astype(int).tolist()} | pos={pos_counts.astype(int).tolist()}"
+    )
+    return updated
 
 
 def _build_adamw_param_groups(model: nn.Module, lr: float, weight_decay: float) -> torch.optim.AdamW:
@@ -394,6 +466,7 @@ def collect_predictions(
     masks_all: list[np.ndarray] = []
     win_logits_list: list[np.ndarray] = []
     pooled_feats_all: list[np.ndarray] = []
+    raw_feats_all: list[np.ndarray] = []
     metas_all: list[dict[str, Any]] = []
 
     for batch in loader:
@@ -417,6 +490,11 @@ def collect_predictions(
             t_i = int(ln[i].item())
             win_logits_list.append(win_logits[i, :t_i, :].cpu().numpy())
             pooled_feats_all.append(fused[i, :t_i, :].mean(dim=0).cpu().numpy())
+            raw_vec = torch.cat(
+                [vd[i, :t_i, :].mean(dim=0), vs[i, :t_i, :].mean(dim=0), au[i, :t_i, :].mean(dim=0)],
+                dim=0,
+            )
+            raw_feats_all.append(raw_vec.cpu().numpy())
             metas_all.append(batch["meta"][i])
 
     return {
@@ -425,6 +503,7 @@ def collect_predictions(
         "masks": np.concatenate(masks_all, axis=0),
         "window_logits": win_logits_list,
         "pooled_features": np.stack(pooled_feats_all, axis=0),
+        "raw_pooled_features": np.stack(raw_feats_all, axis=0),
         "metas": metas_all,
     }
 
@@ -444,12 +523,15 @@ def calibrate_on_validation(
     max_fpr: float = 0.10,
     q_med: float = 0.97,
     q_high: float = 0.995,
+    enforce_cross_domain_fpr: bool = False,
 ) -> dict[str, Any]:
     """Fit per-label Temperature Scaling, constrained video tau, and negative-quantile Hysteresis thresholds."""
     logits = val_preds["video_logits"]
     labels = val_preds["labels"]
     masks = val_preds["masks"]
     win_logits_list: list[np.ndarray] = val_preds["window_logits"]
+
+    safe_all_mask = (masks.sum(axis=1) > 0.5) & (np.sum(np.where(masks > 0.5, labels, 0.0), axis=1) < 0.5)
 
     temperatures: dict[str, float] = {}
     taus: dict[str, float] = {}
@@ -478,8 +560,14 @@ def calibrate_on_validation(
         temperatures[cname] = round(t_val, 4)
 
         probs_c = _sigmoid_np(z_np / t_val)
+        cross_safe_mask = safe_all_mask & (~valid)
+        cross_safe_probs = (
+            _sigmoid_np(logits[cross_safe_mask, c_idx].astype(np.float64) / t_val)
+            if (enforce_cross_domain_fpr and np.any(cross_safe_mask))
+            else None
+        )
 
-        # Sweep video-level threshold maximizing F2 under FPR <= max_fpr
+        # Sweep video-level threshold maximizing F2 under FPR <= max_fpr (and optional cross-domain safe FPR)
         best_thr = 0.5
         best_f2 = -1.0
         fallback_thr = 0.5
@@ -491,12 +579,14 @@ def calibrate_on_validation(
             fn = float(np.sum((pred == 0) & (y_np == 1)))
             tn = float(np.sum((pred == 0) & (y_np == 0)))
             fpr = fp / max(1.0, fp + tn)
+            cross_fpr = float(np.mean(cross_safe_probs >= thr)) if cross_safe_probs is not None else 0.0
+            worst_fpr = max(fpr, cross_fpr)
             f2 = _f2_from_counts(tp, fp, fn)
-            if fpr <= max_fpr and f2 > best_f2:
+            if worst_fpr <= max_fpr and f2 > best_f2:
                 best_f2 = f2
                 best_thr = float(thr)
-            if fpr < fallback_fpr:
-                fallback_fpr = fpr
+            if worst_fpr < fallback_fpr:
+                fallback_fpr = worst_fpr
                 fallback_thr = float(thr)
         taus[cname] = round(best_thr if best_f2 >= 0.0 else fallback_thr, 4)
 
@@ -663,23 +753,13 @@ def evaluate_predictions(
     }
 
 
-def run_dataset_shortcut_probe(
-    train_preds: dict[str, Any],
-    val_preds: dict[str, Any],
-    seed: int = 42,
-) -> dict[str, Any]:
-    """Train a linear probe predicting source dataset from fused embeddings (A-13)."""
-    y_tr = [str(m.get("dataset", "unknown")) for m in train_preds["metas"]]
-    y_va = [str(m.get("dataset", "unknown")) for m in val_preds["metas"]]
-    if len(set(y_tr)) < 2 or len(set(y_va)) < 2:
-        return {"status": "skipped", "reason": "fewer than 2 datasets"}
-
+def _fit_probe(x_tr: np.ndarray, y_tr: list[str], x_va: np.ndarray, y_va: list[str], seed: int) -> dict[str, Any]:
     pipe = Pipeline([
         ("scaler", StandardScaler()),
         ("clf", LogisticRegression(max_iter=500, random_state=seed)),
     ])
-    pipe.fit(train_preds["pooled_features"], y_tr)
-    pred_va = pipe.predict(val_preds["pooled_features"])
+    pipe.fit(x_tr, y_tr)
+    pred_va = pipe.predict(x_va)
     bal_acc = float(balanced_accuracy_score(y_va, pred_va))
     macro_f1 = float(f1_score(y_va, pred_va, average="macro"))
     return {
@@ -687,6 +767,29 @@ def run_dataset_shortcut_probe(
         "macro_f1": round(macro_f1, 4),
         "warning_high_shortcut": bal_acc > 0.70,
     }
+
+
+def run_dataset_shortcut_probe(
+    train_preds: dict[str, Any],
+    val_preds: dict[str, Any],
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Train linear probes predicting source dataset from raw input and fused embeddings (A-13)."""
+    y_tr = [str(m.get("dataset", "unknown")) for m in train_preds["metas"]]
+    y_va = [str(m.get("dataset", "unknown")) for m in val_preds["metas"]]
+    if len(set(y_tr)) < 2 or len(set(y_va)) < 2:
+        return {"status": "skipped", "reason": "fewer than 2 datasets"}
+
+    fused_res = _fit_probe(train_preds["pooled_features"], y_tr, val_preds["pooled_features"], y_va, seed)
+    result: dict[str, Any] = {
+        **fused_res,
+        "fused_embedding": fused_res,
+    }
+    if "raw_pooled_features" in train_preds and "raw_pooled_features" in val_preds:
+        result["raw_input"] = _fit_probe(
+            train_preds["raw_pooled_features"], y_tr, val_preds["raw_pooled_features"], y_va, seed
+        )
+    return result
 
 
 def evaluate_xd_window_level(
@@ -817,6 +920,16 @@ def train_and_evaluate(args: argparse.Namespace) -> dict[str, Any]:
     val_recs = split_records["val"] if split_records["val"] else train_recs
     test_recs = split_records["test"] if split_records["test"] else val_recs
 
+    share_safe = bool(getattr(args, "share_safe_negatives", False))
+    safe_share_exclude = set(getattr(args, "safe_share_exclude", None) or ())
+    cross_domain_neg_weight = float(getattr(args, "cross_domain_neg_weight", 1.0))
+    if share_safe:
+        train_recs = _apply_safe_negative_sharing(
+            train_recs,
+            cross_domain_neg_weight=cross_domain_neg_weight,
+            exclude_datasets=safe_share_exclude,
+        )
+
     in_memory = bool(getattr(args, "in_memory", False))
     num_workers = int(getattr(args, "num_workers", 2)) if not in_memory else 0
     pin_memory = device.type == "cuda"
@@ -869,10 +982,18 @@ def train_and_evaluate(args: argparse.Namespace) -> dict[str, Any]:
         pos_weights = pos_weights.to(device)
 
     sample_meta = train_recs[0].meta
+    feature_dropout = float(getattr(args, "feature_dropout", 0.0))
+    feature_noise_std = float(getattr(args, "feature_noise_std", 0.0))
+    visual_modality_dropout = float(getattr(args, "visual_modality_dropout", 0.0))
+    label_smoothing = float(getattr(args, "label_smoothing", 0.0))
+    enforce_cross_domain_fpr = bool(getattr(args, "calibrate_cross_domain_fpr", False))
+
     cfg = ModelConfig(
         d_model=args.d_model,
         num_heads=args.num_heads,
         dropout=args.dropout,
+        feature_dropout=feature_dropout,
+        feature_noise_std=feature_noise_std,
         max_history=args.max_history,
         window_sec=float(sample_meta["window_sec"]) if "window_sec" in sample_meta else None,
         n_clip=int(sample_meta["n_clip"]) if "n_clip" in sample_meta else None,
@@ -905,14 +1026,30 @@ def train_and_evaluate(args: argparse.Namespace) -> dict[str, Any]:
             )
             lb = batch["label"].to(device, non_blocking=True)
             mk = batch["mask"].to(device, non_blocking=True)
+            sw = batch["sample_weight"].to(device, non_blocking=True)
             ln = batch["lengths"].to(device, non_blocking=True)
+            vd_valid, vs_valid = _apply_visual_modality_dropout(sm, visual_modality_dropout, training=True)
 
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast(device.type, dtype=torch.float16, enabled=use_amp):
-                win_logits = model(vd, vs, au, seq_mask=sm, audio_valid=av)
+                win_logits = model(
+                    vd,
+                    vs,
+                    au,
+                    seq_mask=sm,
+                    audio_valid=av,
+                    v_dyn_valid=vd_valid,
+                    v_stat_valid=vs_valid,
+                )
                 vid_logits = mil_topk_pooling(win_logits, ln, q=mil_q)
                 bce_loss, per_lbl = masked_bce_two_level(
-                    vid_logits, lb, mk, label_weights=label_weights, pos_weights=pos_weights
+                    vid_logits,
+                    lb,
+                    mk,
+                    label_weights=label_weights,
+                    pos_weights=pos_weights,
+                    label_smoothing=label_smoothing,
+                    sample_weights=sw,
                 )
                 loss = bce_loss
                 if args.smoothness_weight > 0.0:
@@ -934,8 +1071,17 @@ def train_and_evaluate(args: argparse.Namespace) -> dict[str, Any]:
 
         scheduler.step()
         val_preds = collect_predictions(model, val_loader, device, mil_q=mil_q)
-        val_cal = calibrate_on_validation(val_preds, max_fpr=args.max_fpr)
+        val_cal = calibrate_on_validation(
+            val_preds, max_fpr=args.max_fpr, enforce_cross_domain_fpr=enforce_cross_domain_fpr
+        )
         val_metrics = evaluate_predictions(val_preds, val_cal)
+
+        cd_fpr_vals = [
+            v
+            for ds_dict in val_metrics.get("cross_domain_fpr", {}).values()
+            for v in ds_dict.values()
+        ]
+        val_cd_fpr_max = round(max(cd_fpr_vals), 4) if cd_fpr_vals else 0.0
 
         train_per_lbl = {
             cname: round(per_lbl_accum[cname] / per_lbl_steps[cname], 4)
@@ -949,12 +1095,14 @@ def train_and_evaluate(args: argparse.Namespace) -> dict[str, Any]:
             "train_loss_per_label": train_per_lbl,
             "val_macro_pr_auc": val_metrics["macro_pr_auc"],
             "val_macro_f2": val_metrics["macro_f2"],
+            "val_cross_domain_fpr_max": val_cd_fpr_max,
         }
         history.append(row)
         lbl_msg = " ".join(f"{k}={v:.4f}" for k, v in train_per_lbl.items())
         print(
             f"Epoch {epoch:02d}/{args.epochs} | loss={row['train_loss']:.4f} ({lbl_msg}) | "
-            f"val_PR-AUC={row['val_macro_pr_auc']:.4f} | val_F2={row['val_macro_f2']:.4f}"
+            f"val_PR-AUC={row['val_macro_pr_auc']:.4f} | val_F2={row['val_macro_f2']:.4f} | "
+            f"val_max_CDFPR={val_cd_fpr_max:.4f}"
         )
 
         if best_state is None or val_metrics["macro_pr_auc"] > best_val_pr:
@@ -989,7 +1137,11 @@ def train_and_evaluate(args: argparse.Namespace) -> dict[str, Any]:
     train_preds = collect_predictions(model, train_eval_loader, device, mil_q=mil_q)
     val_preds = collect_predictions(model, val_loader, device, mil_q=mil_q)
     calibration = calibrate_on_validation(
-        val_preds, max_fpr=args.max_fpr, q_med=args.hysteresis_q_med, q_high=args.hysteresis_q_high
+        val_preds,
+        max_fpr=args.max_fpr,
+        q_med=args.hysteresis_q_med,
+        q_high=args.hysteresis_q_high,
+        enforce_cross_domain_fpr=enforce_cross_domain_fpr,
     )
     test_preds = collect_predictions(model, test_loader, device, mil_q=mil_q)
     test_metrics = evaluate_predictions(test_preds, calibration)
@@ -1027,7 +1179,31 @@ def train_and_evaluate(args: argparse.Namespace) -> dict[str, Any]:
     (args.out_dir / "model_config.json").write_text(json.dumps(cfg.to_dict(), indent=2), encoding="utf-8")
     (args.out_dir / "calibration.json").write_text(json.dumps(calibration, indent=2), encoding="utf-8")
 
+    train_config = {
+        "epochs": args.epochs,
+        "warmup_epochs": warmup_epochs,
+        "early_stopping_patience": patience,
+        "batch_size": args.batch_size,
+        "lr": args.lr,
+        "weight_decay": args.weight_decay,
+        "dropout": args.dropout,
+        "feature_dropout": feature_dropout,
+        "feature_noise_std": feature_noise_std,
+        "audio_dropout": args.audio_dropout,
+        "visual_modality_dropout": visual_modality_dropout,
+        "label_smoothing": label_smoothing,
+        "smoothness_weight": args.smoothness_weight,
+        "sparsity_weight": args.sparsity_weight,
+        "share_safe_negatives": share_safe,
+        "safe_share_exclude": sorted(safe_share_exclude),
+        "cross_domain_neg_weight": cross_domain_neg_weight,
+        "calibrate_cross_domain_fpr": enforce_cross_domain_fpr,
+        "max_history": args.max_history,
+        "mil_q": mil_q,
+        "seed": args.seed,
+    }
     full_report = {
+        "train_config": train_config,
         "history": history,
         "calibration": calibration,
         "test_metrics": test_metrics,
@@ -1062,11 +1238,19 @@ def main() -> None:
     parser.add_argument("--d-model", type=int, default=256)
     parser.add_argument("--num-heads", type=int, default=4)
     parser.add_argument("--dropout", type=float, default=0.2)
+    parser.add_argument("--feature-dropout", type=float, default=0.0)
+    parser.add_argument("--feature-noise-std", type=float, default=0.0)
     parser.add_argument("--max-history", type=int, default=16, help="Causal history windows L (16 * 2s = 32s)")
     parser.add_argument("--mil-q", type=int, default=16)
     parser.add_argument("--audio-dropout", type=float, default=0.25)
+    parser.add_argument("--visual-modality-dropout", type=float, default=0.0)
+    parser.add_argument("--label-smoothing", type=float, default=0.0)
     parser.add_argument("--smoothness-weight", type=float, default=0.0)
     parser.add_argument("--sparsity-weight", type=float, default=0.0)
+    parser.add_argument("--share-safe-negatives", action="store_true")
+    parser.add_argument("--safe-share-exclude", nargs="*", default=[])
+    parser.add_argument("--cross-domain-neg-weight", type=float, default=1.0)
+    parser.add_argument("--calibrate-cross-domain-fpr", action="store_true")
     parser.add_argument("--label-weight-mode", choices=("sqrt_inv", "uniform"), default="sqrt_inv")
     parser.add_argument("--no-pos-weight", action="store_true")
     parser.add_argument("--max-fpr", type=float, default=0.10)
