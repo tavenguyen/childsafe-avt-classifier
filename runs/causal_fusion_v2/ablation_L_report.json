@@ -1,0 +1,290 @@
+[
+  {
+    "L": 4,
+    "macro_pr_auc": 0.9794,
+    "macro_f2": 0.912,
+    "per_label": {
+      "violence": {
+        "pr_auc": 0.9981,
+        "f2": 0.98,
+        "precision": 0.9723,
+        "recall": 0.982,
+        "fpr": 0.0467,
+        "support": 800,
+        "positives": 500
+      },
+      "disturbing": {
+        "pr_auc": 0.9401,
+        "f2": 0.758,
+        "precision": 0.9467,
+        "recall": 0.722,
+        "fpr": 0.0335,
+        "support": 653,
+        "positives": 295
+      },
+      "nsfw": {
+        "pr_auc": 1.0,
+        "f2": 0.998,
+        "precision": 0.9901,
+        "recall": 1.0,
+        "fpr": 0.01,
+        "support": 200,
+        "positives": 100
+      }
+    },
+    "by_dataset": {
+      "disturbed-youtube-kids": {
+        "target_label": "disturbing",
+        "count": 44,
+        "pr_auc": 0.8033,
+        "f2": 0.7692,
+        "precision": 0.6087,
+        "recall": 0.8235,
+        "fpr": 0.3333
+      },
+      "elsagate": {
+        "target_label": "disturbing",
+        "count": 609,
+        "pr_auc": 0.9499,
+        "f2": 0.7572,
+        "precision": 0.9851,
+        "recall": 0.7158,
+        "fpr": 0.0091
+      },
+      "pornography-2k": {
+        "target_label": "nsfw",
+        "count": 200,
+        "pr_auc": 1.0,
+        "f2": 0.998,
+        "precision": 0.9901,
+        "recall": 1.0,
+        "fpr": 0.01
+      },
+      "xd-violence": {
+        "target_label": "violence",
+        "count": 800,
+        "pr_auc": 0.9981,
+        "f2": 0.98,
+        "precision": 0.9723,
+        "recall": 0.982,
+        "fpr": 0.0467
+      }
+    }
+  },
+  {
+    "L": 8,
+    "macro_pr_auc": 0.9793,
+    "macro_f2": 0.9054,
+    "per_label": {
+      "violence": {
+        "pr_auc": 0.998,
+        "f2": 0.9772,
+        "precision": 0.9741,
+        "recall": 0.978,
+        "fpr": 0.0433,
+        "support": 800,
+        "positives": 500
+      },
+      "disturbing": {
+        "pr_auc": 0.9399,
+        "f2": 0.7409,
+        "precision": 0.9539,
+        "recall": 0.7017,
+        "fpr": 0.0279,
+        "support": 653,
+        "positives": 295
+      },
+      "nsfw": {
+        "pr_auc": 1.0,
+        "f2": 0.998,
+        "precision": 0.9901,
+        "recall": 1.0,
+        "fpr": 0.01,
+        "support": 200,
+        "positives": 100
+      }
+    },
+    "by_dataset": {
+      "disturbed-youtube-kids": {
+        "target_label": "disturbing",
+        "count": 44,
+        "pr_auc": 0.8037,
+        "f2": 0.7303,
+        "precision": 0.619,
+        "recall": 0.7647,
+        "fpr": 0.2963
+      },
+      "elsagate": {
+        "target_label": "disturbing",
+        "count": 609,
+        "pr_auc": 0.9491,
+        "f2": 0.7416,
+        "precision": 0.9898,
+        "recall": 0.6978,
+        "fpr": 0.006
+      },
+      "pornography-2k": {
+        "target_label": "nsfw",
+        "count": 200,
+        "pr_auc": 1.0,
+        "f2": 0.998,
+        "precision": 0.9901,
+        "recall": 1.0,
+        "fpr": 0.01
+      },
+      "xd-violence": {
+        "target_label": "violence",
+        "count": 800,
+        "pr_auc": 0.998,
+        "f2": 0.9772,
+        "precision": 0.9741,
+        "recall": 0.978,
+        "fpr": 0.0433
+      }
+    }
+  },
+  {
+    "L": 16,
+    "macro_pr_auc": 0.9795,
+    "macro_f2": 0.9081,
+    "per_label": {
+      "violence": {
+        "pr_auc": 0.998,
+        "f2": 0.9788,
+        "precision": 0.9742,
+        "recall": 0.98,
+        "fpr": 0.0433,
+        "support": 800,
+        "positives": 500
+      },
+      "disturbing": {
+        "pr_auc": 0.9404,
+        "f2": 0.7475,
+        "precision": 0.9587,
+        "recall": 0.7085,
+        "fpr": 0.0251,
+        "support": 653,
+        "positives": 295
+      },
+      "nsfw": {
+        "pr_auc": 1.0,
+        "f2": 0.998,
+        "precision": 0.9901,
+        "recall": 1.0,
+        "fpr": 0.01,
+        "support": 200,
+        "positives": 100
+      }
+    },
+    "by_dataset": {
+      "disturbed-youtube-kids": {
+        "target_label": "disturbing",
+        "count": 44,
+        "pr_auc": 0.8075,
+        "f2": 0.7386,
+        "precision": 0.65,
+        "recall": 0.7647,
+        "fpr": 0.2593
+      },
+      "elsagate": {
+        "target_label": "disturbing",
+        "count": 609,
+        "pr_auc": 0.9493,
+        "f2": 0.7481,
+        "precision": 0.9899,
+        "recall": 0.705,
+        "fpr": 0.006
+      },
+      "pornography-2k": {
+        "target_label": "nsfw",
+        "count": 200,
+        "pr_auc": 1.0,
+        "f2": 0.998,
+        "precision": 0.9901,
+        "recall": 1.0,
+        "fpr": 0.01
+      },
+      "xd-violence": {
+        "target_label": "violence",
+        "count": 800,
+        "pr_auc": 0.998,
+        "f2": 0.9788,
+        "precision": 0.9742,
+        "recall": 0.98,
+        "fpr": 0.0433
+      }
+    }
+  },
+  {
+    "L": 32,
+    "macro_pr_auc": 0.9796,
+    "macro_f2": 0.9071,
+    "per_label": {
+      "violence": {
+        "pr_auc": 0.9981,
+        "f2": 0.9788,
+        "precision": 0.9742,
+        "recall": 0.98,
+        "fpr": 0.0433,
+        "support": 800,
+        "positives": 500
+      },
+      "disturbing": {
+        "pr_auc": 0.9406,
+        "f2": 0.7445,
+        "precision": 0.9585,
+        "recall": 0.7051,
+        "fpr": 0.0251,
+        "support": 653,
+        "positives": 295
+      },
+      "nsfw": {
+        "pr_auc": 1.0,
+        "f2": 0.998,
+        "precision": 0.9901,
+        "recall": 1.0,
+        "fpr": 0.01,
+        "support": 200,
+        "positives": 100
+      }
+    },
+    "by_dataset": {
+      "disturbed-youtube-kids": {
+        "target_label": "disturbing",
+        "count": 44,
+        "pr_auc": 0.8156,
+        "f2": 0.7386,
+        "precision": 0.65,
+        "recall": 0.7647,
+        "fpr": 0.2593
+      },
+      "elsagate": {
+        "target_label": "disturbing",
+        "count": 609,
+        "pr_auc": 0.9493,
+        "f2": 0.7448,
+        "precision": 0.9898,
+        "recall": 0.7014,
+        "fpr": 0.006
+      },
+      "pornography-2k": {
+        "target_label": "nsfw",
+        "count": 200,
+        "pr_auc": 1.0,
+        "f2": 0.998,
+        "precision": 0.9901,
+        "recall": 1.0,
+        "fpr": 0.01
+      },
+      "xd-violence": {
+        "target_label": "violence",
+        "count": 800,
+        "pr_auc": 0.9981,
+        "f2": 0.9788,
+        "precision": 0.9742,
+        "recall": 0.98,
+        "fpr": 0.0433
+      }
+    }
+  }
+]
