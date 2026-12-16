@@ -2,9 +2,9 @@
 doc_id: LOG-TRAIN-001
 title: "Nhật ký Thực nghiệm Trích xuất & Huấn luyện (Training Log)"
 subtitle: "Ghi chép liên tục kết quả Pilot Benchmark, chọn (W*, N_CLIP*), trích xuất 4 phiên và huấn luyện mô hình lõi"
-version: "0.2.0"
+version: "0.3.0"
 status: active
-date: "2026-12-15"
+date: "2026-12-16"
 language: vi
 scope: "Theo dõi số liệu thực nghiệm trên Google Colab T4 để phục vụ báo cáo khoa học và tối ưu hiệu năng"
 ---
@@ -146,6 +146,48 @@ scope: "Theo dõi số liệu thực nghiệm trên Google Colab T4 để phục
 
 ---
 
-## 6. Bước 4 — Huấn luyện `causal_fusion_v2` (Chờ thực nghiệm)
+## 6. Bước 4 — Huấn luyện `causal_fusion_v2` (Chống Shortcut & Overfitting)
 
-- *Đang chuẩn bị chạy trên Google Colab T4 với `--share-safe-negatives`, `--calibrate-cross-domain-fpr`, Feature/Modality Dropout và Label Smoothing.*
+### 6.1 Cấu hình & Diễn biến Huấn luyện
+- **Cấu hình chính:** `--share-safe-negatives` (mở rộng `3.807 / 7.035` video train Safe $\rightarrow$ `valid = [5076, 4966, 4607]`, `pos = [1269, 1159, 800]`), `--calibrate-cross-domain-fpr`, `--early-stopping-patience 5`, `--lr 2e-4`, `--weight-decay 3e-2`, `--dropout 0.30`, `--feature-dropout 0.20`, `--feature-noise-std 0.02`, `--audio-dropout 0.25`, `--visual-modality-dropout 0.15`, `--label-smoothing 0.10`, `--smoothness-weight 0.01`, `--sparsity-weight 0.01`.
+- **Early Stopping:** Tự động dừng ở **Epoch 10** (`best_state` chọn ở **Epoch 05** với `val_PR-AUC = 0.9930`, `val_F2 = 0.9816`).
+
+| Epoch | `train_loss` | `loss (vio / dist / nsfw)` | `val_PR-AUC` | `val_F2` | `val_max_CDFPR` |
+|---|---|---|---|---|---|
+| 01 | `0.7563` | `0.7448 / 0.7816 / 0.7361` | `0.9791` | `0.9412` | `0.4444` |
+| 05 | `0.5356` | `0.4948 / 0.5377 / 0.5671` | **`0.9930`** | **`0.9816`** | `0.1111` |
+| 07 | `0.5049` | `0.4570 / 0.4936 / 0.5584` | `0.9916` | `0.9782` | `0.0741` |
+| 10 | `0.4896` | `0.4458 / 0.4627 / 0.5542` | `0.9921` | `0.9734` | `0.0805` |
+
+### 6.2 Đối chiếu `causal_fusion_v1` vs. `causal_fusion_v2` trên Tập Test (`1.653` video)
+
+| Chỉ số | `causal_fusion_v1` | `causal_fusion_v2` | Chênh lệch |
+|---|---|---|---|
+| **Macro PR-AUC** | `0.9796` | `0.9795` | `-0.0001` (giữ nguyên đỉnh) |
+| **Macro $F_2$** | `0.8827` | **`0.9081`** | **`+0.0254`** |
+| `violence` PR-AUC / $F_2$ / FPR | `0.9982 / 0.9796 / 0.0500` | `0.9980 / 0.9788 / 0.0433` | FPR giảm `-0.0067` |
+| `nsfw` PR-AUC / $F_2$ / FPR | `1.0000 / 0.9980 / 0.0100` | `1.0000 / 0.9980 / 0.0100` | Giữ nguyên |
+| **`disturbing` Recall / $F_2$** | `0.6237 / 0.6706` | **`0.7085 / 0.7475`** | **`+0.0848 / +0.0769`** |
+| `elsagate` (`animation`) Recall / $F_2$ / FPR | `0.6187 / 0.6687 / 0.0060` | **`0.7050 / 0.7481 / 0.0060`** | Recall `+0.0863` |
+| `disturbed-youtube-kids` (`live_action`) PR-AUC / Recall / FPR | `0.7985 / 0.7059 / 0.2222` | `0.8075 / 0.7647 / 0.2593` | PR-AUC `+0.0090`, FPR còn cao |
+
+### 6.3 Bước nhảy vọt ở `cross_domain_fpr` & Phân tích `shortcut_probe`
+
+| Nguồn video Safe (Test) | `pred_violence_on_safe` (`v1 → v2`) | `pred_disturbing_on_safe` (`v1 → v2`) | `pred_nsfw_on_safe` (`v1 → v2`) |
+|---|---|---|---|
+| `disturbed-youtube-kids` | `0.0741 →` **`0.0000`** | `0.2222 → 0.2593` *(nội miền)* | `0.0000 → 0.0000` |
+| `elsagate` | `0.3565 →` **`0.0181`** | `0.0060 → 0.0060` *(nội miền)* | `0.0000 → 0.0000` |
+| `pornography-2k` | `0.1800 →` **`0.0100`** | `0.4900 →` **`0.0200`** | `0.0100 → 0.0100` |
+| `xd-violence` | `0.0500 → 0.0433` *(nội miền)* | `0.2500 →` **`0.0033`** | `0.0000 → 0.0000` |
+
+- **Shortcut Probe (`v2`):**
+  - `raw_input` (đặc trưng thô từ backbone): `balanced_accuracy = 0.9256`, `macro_f1 = 0.9316`.
+  - `fused_embedding`: `balanced_accuracy = 0.9404`, `macro_f1 = 0.9420`.
+  - **Kết luận quan trọng:** Dấu vân tay miền (hoạt hình vs. người thật) đã tách biệt rõ ngay từ `raw_input` (`0.9316`), nhưng `v2` đã **triệt tiêu được hậu quả của shortcut** — toàn bộ các ô báo động giả chéo miền giảm xuống $\le 2\%$ (`0.49 → 0.02`, `0.3565 → 0.0181`, `0.25 → 0.0033`).
+- **Vấn đề duy nhất còn lại:** Nhánh `disturbing` dùng chung 1 ngưỡng cho cả `elsagate` (`animation`, 3.295 video — `Precision = 0.9899`, `Recall = 0.7050`) và `disturbed-youtube-kids` (`live_action`, 446 video — `FPR = 0.2593`).
+
+---
+
+## 7. Bước 5 — Tách 2 Ngưỡng Cắt Theo Miền (`causal_fusion_v2_domain_cal`, Chờ thực nghiệm)
+
+- *Áp dụng Hướng 1 (chạy `--eval-checkpoint` + `--domain-calibration` trên `causal_fusion_v2/best_model_fp32.safetensors`, ~20s không train lại) với ràng buộc `max_dataset_fpr <= max_fpr` theo từng dataset và xuất bảng `threshold_sweep` (`0.10 → 0.90`) cho `disturbed-youtube-kids` và `elsagate`.*

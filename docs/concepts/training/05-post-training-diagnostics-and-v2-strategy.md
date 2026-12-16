@@ -116,3 +116,45 @@ Khi so sánh `causal_fusion_v2` với `causal_fusion_v1` trên cùng tập `test
 - **Thành công về chống Shortcut:** `cross_domain_fpr` giảm mạnh (các ô `0.49` ở `pornography-2k` $\to$ `disturbing`, `0.3565` ở `elsagate` $\to$ `violence`, `0.25` ở `xd-violence` $\to$ `disturbing` kỳ vọng giảm xuống mức $\le 0.10\text{–}0.15$).
 - **Thành công về Calibration & Recall:** `temperature["disturbing"]` tiến gần về `1.0` hơn (giảm từ `2.156`), `tau["violence"]` không còn tụt sát `0.06`, và **`disturbing` Recall / $F_2$ tăng rõ rệt** so với `0.6237` / `0.6706` của `v1`.
 - **Thành công về chống Overfitting:** `train_loss` dừng ở vùng lành mạnh (không chạm `0.0000`), và `shortcut_probe["fused_embedding"]` giảm so với `shortcut_probe["raw_input"]` lẫn mức `0.9353` của `v1`.
+
+---
+
+## 7. Kết quả `v2`, Xung đột Ngưỡng 2 Miền & 2 Bẫy Thống kê Calibration
+
+### 7.1 Những gì `v2` đã giải quyết dứt điểm
+Thực nghiệm `causal_fusion_v2` (dừng sớm ở **Epoch 10**) chứng minh 3 đòn bẩy đã triệt tiêu gần như hoàn toàn báo động giả chéo miền mà không làm giảm `Macro PR-AUC` (`0.9795`):
+- `pornography-2k` sạch $\to$ đoán nhầm `disturbing`: **`49,0%` $\rightarrow$ `2,0%`**.
+- `elsagate` sạch $\to$ đoán nhầm `violence`: **`35,65%` $\rightarrow$ `1,81%`**.
+- `xd-violence` sạch $\to$ đoán nhầm `disturbing`: **`25,0%` $\rightarrow$ `0,33%`**.
+- `Macro F2`: **`0.8827` $\rightarrow$ `0.9081`** (riêng `disturbing` Recall tăng từ `0.6237` $\rightarrow$ `0.7085`).
+
+### 7.2 Tại sao nhánh `disturbing` vẫn bị kẹt giữa `elsagate` và `disturbed-youtube-kids`?
+Ngay từ đầu vào thô (`raw_input`), `shortcut_probe` đạt `macro_f1 = 0.9316`: đặc trưng của **hoạt hình (`animation`)** và **video người thật (`live_action`)** tách biệt rất rõ. Nhánh `disturbing` phải đồng thời gánh 2 tập dữ liệu lệch kích thước gấp **7,4 lần**:
+- `elsagate`: **3.295 video `animation`** (`PR-AUC = 0.9493`, `Precision = 0.9899`, `Recall = 0.7050`, `FPR = 0.0060`).
+- `disturbed-youtube-kids`: **446 video `live_action`** (`PR-AUC = 0.8075`, `Recall = 0.7647`, `FPR = 0.2593`).
+
+Khi ép cả hai miền dùng chung một vạch cắt $\tau$, hai phân phối điểm rủi ro kéo ngược nhau:
+
+```text
+Điểm xác suất:   0.0 -------- 0.30 -------- 0.55 ---------------- 1.0
+Elsagate:        [Video sạch]     |  [Video độc hại: 0.35 -> 0.99]
+(animation)      (dưới 0.25)      ^
+                       Cắt riêng ở đây (~0.30):
+                       Tăng Recall Elsagate mà FPR vẫn thấp!
+
+Disturbed-YT:    [Video sạch: có mẫu lên tới 0.50] | [Độc hại: > 0.60]
+(live_action)                                      ^
+                                         Cắt riêng ở đây (>= 0.55)
+                                         mới chặn được 25,93% báo động giả!
+```
+
+### 7.3 Hướng 1 (Tách 2 ngưỡng theo miền) và 2 bẫy thống kê phải vá
+Thay vì vội đổi kiến trúc hay thu thập thêm dữ liệu ngay, **Hướng 1** tách riêng ngưỡng hậu xử lý `tau_by_domain["disturbing"]["animation"]` và `tau_by_domain["disturbing"]["live_action"]` trực tiếp trên checkpoint `causal_fusion_v2` (`--eval-checkpoint --domain-calibration`), đồng thời vá 2 bẫy thống kê:
+
+1. **Bẫy gộp mẫu Safe trên miền `live_action`:** Trong `val` miền `live_action`, video Safe của `xd-violence` và `pornography-2k` (FPR $\le 2\%$) áp đảo hoàn toàn ~25 video Safe của `disturbed-youtube-kids`. Nếu chỉ ràng buộc FPR *trung bình cả miền* $\le 0.10$, ngưỡng sẽ không được đẩy lên và `disturbed-youtube-kids` vẫn kẹt ở `FPR ~ 25%`.
+   - **Cách vá:** Ràng buộc **`max_dataset_fpr <= max_fpr`** — tính FPR riêng trên *từng dataset* trong miền đó và bắt mọi dataset đều phải $\le \text{max\_fpr}$.
+2. **Phương sai cao do `val` nhỏ (~45 video của `disturbed-youtube-kids`):** Chỉ 1–2 mẫu lệch đã làm FPR nhảy 4–8%.
+   - **Cách vá:** Xuất thêm bảng **đường quét ngưỡng (`threshold_sweep`)** tại các mốc `0.10 → 0.90` trên cả `val` và `test` để quan sát toàn bộ đường đánh đổi `Recall` vs. `FPR`, tránh lệ thuộc mù quáng vào 1 điểm ngưỡng tự động.
+3. **Thứ tự tính toán & Sàn an toàn cho Hysteresis:** Luôn fit **Temperature Scaling ($T$)** trước, tìm `tau_by_domain` trên $\sigma(z / T)$, rồi tính `tau_med_by_domain` / `tau_high_by_domain` trên cửa sổ sạch cùng miền với sàn an toàn $\tau_{\text{med}} \ge \max(0.5 \cdot \tau_{\text{dom}}, 0.10)$ để không tụt về sát `0`.
+
+> **Tiêu chí quyết định bước tiếp theo:** Nếu sau khi tách 2 ngưỡng mà `elsagate` đạt Recall cao và `disturbed-youtube-kids` giữ được Recall chấp nhận được ở `FPR <= 0.10`, Hướng 1 đã đủ giải quyết bài toán (và sẽ đóng gói thêm `domain_router` ở bước serving). Ngược lại, nếu Recall của `disturbed-youtube-kids` tụt quá sâu trên bảng `threshold_sweep`, ta có bằng chứng định lượng rõ ràng để chuyển sang bổ sung thêm dữ liệu `live_action` thiếu nhi.
