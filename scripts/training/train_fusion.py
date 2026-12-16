@@ -15,7 +15,7 @@ from typing import Any
 
 import numpy as np
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 from scipy.optimize import minimize_scalar
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import average_precision_score, balanced_accuracy_score, f1_score
@@ -518,25 +518,105 @@ def _f2_from_counts(tp: float, fp: float, fn: float) -> float:
     return ((1.0 + beta_sq) * tp / denom) if denom > 0.0 else 0.0
 
 
+def _sweep_best_threshold(
+    probs_target: np.ndarray,
+    y_target: np.ndarray,
+    ds_safe_prob_groups: list[np.ndarray],
+    max_fpr: float,
+) -> float:
+    """Find threshold maximizing F2 subject to max(in_fpr, max_dataset_safe_fpr) <= max_fpr."""
+    best_thr = 0.5
+    best_f2 = -1.0
+    fallback_thr = 0.5
+    fallback_fpr = 1.0
+    fallback_f2 = -1.0
+
+    for thr in np.linspace(0.05, 0.95, 91):
+        pred = probs_target >= thr
+        tp = float(np.sum((pred == 1) & (y_target == 1)))
+        fp = float(np.sum((pred == 1) & (y_target == 0)))
+        fn = float(np.sum((pred == 0) & (y_target == 1)))
+        tn = float(np.sum((pred == 0) & (y_target == 0)))
+        in_fpr = fp / max(1.0, fp + tn)
+        ds_fpr = max((float(np.mean(arr >= thr)) for arr in ds_safe_prob_groups), default=0.0)
+        worst_fpr = max(in_fpr, ds_fpr)
+        f2 = _f2_from_counts(tp, fp, fn)
+        if worst_fpr <= max_fpr and f2 > best_f2:
+            best_f2 = f2
+            best_thr = float(thr)
+        if (worst_fpr < fallback_fpr - 1e-9) or (abs(worst_fpr - fallback_fpr) <= 1e-9 and f2 > fallback_f2):
+            fallback_fpr = worst_fpr
+            fallback_f2 = f2
+            fallback_thr = float(thr)
+    return round(best_thr if best_f2 >= 0.0 else fallback_thr, 4)
+
+
+def _compute_hysteresis_bounds(
+    win_logits_list: list[np.ndarray],
+    neg_indices: np.ndarray,
+    c_idx: int,
+    t_val: float,
+    q_med: float,
+    q_high: float,
+    tau_floor_ref: float | None = None,
+) -> tuple[float, float]:
+    """Compute Negative-Class Quantile Hysteresis bounds with optional domain safety floor."""
+    neg_single: list[np.ndarray] = []
+    neg_pairs: list[np.ndarray] = []
+    for idx in neg_indices:
+        p_win = _sigmoid_np(win_logits_list[int(idx)][:, c_idx] / t_val)
+        neg_single.append(p_win)
+        if p_win.shape[0] >= 2:
+            neg_pairs.append(np.minimum(p_win[:-1], p_win[1:]))
+
+    if neg_single:
+        all_neg = np.concatenate(neg_single)
+        t_high = float(np.quantile(all_neg, q_high))
+        t_med = float(np.quantile(np.concatenate(neg_pairs), q_med)) if neg_pairs else float(np.quantile(all_neg, q_med))
+        t_med = min(t_med, t_high)
+    else:
+        t_med, t_high = 0.55, 0.85
+
+    if tau_floor_ref is not None:
+        t_med = max(t_med, 0.5 * tau_floor_ref, 0.10)
+        t_med_clipped = round(float(np.clip(t_med, 0.10, 0.98)), 4)
+        t_high = max(t_high, tau_floor_ref, t_med_clipped)
+        t_high_clipped = round(float(np.clip(t_high, t_med_clipped, 0.99)), 4)
+        return t_med_clipped, t_high_clipped
+
+    t_med_clipped = round(float(np.clip(t_med, 0.05, 0.98)), 4)
+    t_high_clipped = round(float(np.clip(t_high, t_med_clipped, 0.99)), 4)
+    return t_med_clipped, t_high_clipped
+
+
 def calibrate_on_validation(
     val_preds: dict[str, Any],
     max_fpr: float = 0.10,
     q_med: float = 0.97,
     q_high: float = 0.995,
     enforce_cross_domain_fpr: bool = False,
+    domain_calibration: bool = False,
 ) -> dict[str, Any]:
-    """Fit per-label Temperature Scaling, constrained video tau, and negative-quantile Hysteresis thresholds."""
+    """Fit per-label Temperature Scaling, global/per-domain video tau (with per-dataset FPR cap), and Hysteresis."""
     logits = val_preds["video_logits"]
     labels = val_preds["labels"]
     masks = val_preds["masks"]
+    metas: list[dict[str, Any]] = val_preds["metas"]
     win_logits_list: list[np.ndarray] = val_preds["window_logits"]
 
     safe_all_mask = (masks.sum(axis=1) > 0.5) & (np.sum(np.where(masks > 0.5, labels, 0.0), axis=1) < 0.5)
+    ds_arr = np.array([str(m.get("dataset", "unknown")) for m in metas], dtype=object)
+    dom_arr = np.array([str(m.get("domain", "unknown")) for m in metas], dtype=object)
+    all_datasets = sorted(set(ds_arr.tolist()))
+    all_domains = sorted(set(dom_arr.tolist()))
 
     temperatures: dict[str, float] = {}
     taus: dict[str, float] = {}
     tau_meds: dict[str, float] = {}
     tau_highs: dict[str, float] = {}
+    tau_by_domain: dict[str, dict[str, float]] = {}
+    tau_med_by_domain: dict[str, dict[str, float]] = {}
+    tau_high_by_domain: dict[str, dict[str, float]] = {}
 
     for c_idx, cname in enumerate(LABEL_NAMES):
         valid = masks[:, c_idx] > 0.5
@@ -545,8 +625,13 @@ def calibrate_on_validation(
             taus[cname] = 0.5
             tau_meds[cname] = 0.55
             tau_highs[cname] = 0.85
+            if domain_calibration:
+                tau_by_domain[cname] = {dom: 0.5 for dom in all_domains}
+                tau_med_by_domain[cname] = {dom: 0.55 for dom in all_domains}
+                tau_high_by_domain[cname] = {dom: 0.85 for dom in all_domains}
             continue
 
+        # Step 1: Fit per-label Temperature Scaling first
         z_np = logits[valid, c_idx].astype(np.float64)
         y_np = labels[valid, c_idx].astype(np.float64)
 
@@ -559,61 +644,74 @@ def calibrate_on_validation(
         t_val = float(np.clip(res.x, 0.25, 5.0))
         temperatures[cname] = round(t_val, 4)
 
-        probs_c = _sigmoid_np(z_np / t_val)
-        cross_safe_mask = safe_all_mask & (~valid)
-        cross_safe_probs = (
-            _sigmoid_np(logits[cross_safe_mask, c_idx].astype(np.float64) / t_val)
-            if (enforce_cross_domain_fpr and np.any(cross_safe_mask))
-            else None
+        probs_all = _sigmoid_np(logits[:, c_idx].astype(np.float64) / t_val)
+        probs_c = probs_all[valid]
+
+        # Step 2a: Global threshold with optional per-dataset cross-domain FPR cap
+        global_ds_safe_groups: list[np.ndarray] = []
+        if enforce_cross_domain_fpr:
+            for ds in all_datasets:
+                m_safe_ds = safe_all_mask & (~valid) & (ds_arr == ds)
+                if np.any(m_safe_ds):
+                    global_ds_safe_groups.append(probs_all[m_safe_ds])
+        taus[cname] = _sweep_best_threshold(probs_c, y_np, global_ds_safe_groups, max_fpr=max_fpr)
+
+        # Global Negative-Class Quantile Hysteresis
+        neg_idx_global = np.where(valid & (labels[:, c_idx] < 0.5))[0]
+        t_med_g, t_high_g = _compute_hysteresis_bounds(
+            win_logits_list, neg_idx_global, c_idx, t_val, q_med, q_high, tau_floor_ref=None
         )
+        tau_meds[cname] = t_med_g
+        tau_highs[cname] = t_high_g
 
-        # Sweep video-level threshold maximizing F2 under FPR <= max_fpr (and optional cross-domain safe FPR)
-        best_thr = 0.5
-        best_f2 = -1.0
-        fallback_thr = 0.5
-        fallback_fpr = 1.0
-        for thr in np.linspace(0.05, 0.95, 91):
-            pred = probs_c >= thr
-            tp = float(np.sum((pred == 1) & (y_np == 1)))
-            fp = float(np.sum((pred == 1) & (y_np == 0)))
-            fn = float(np.sum((pred == 0) & (y_np == 1)))
-            tn = float(np.sum((pred == 0) & (y_np == 0)))
-            fpr = fp / max(1.0, fp + tn)
-            cross_fpr = float(np.mean(cross_safe_probs >= thr)) if cross_safe_probs is not None else 0.0
-            worst_fpr = max(fpr, cross_fpr)
-            f2 = _f2_from_counts(tp, fp, fn)
-            if worst_fpr <= max_fpr and f2 > best_f2:
-                best_f2 = f2
-                best_thr = float(thr)
-            if worst_fpr < fallback_fpr:
-                fallback_fpr = worst_fpr
-                fallback_thr = float(thr)
-        taus[cname] = round(best_thr if best_f2 >= 0.0 else fallback_thr, 4)
+        # Step 2b & 3: Per-domain threshold (enforcing max_dataset_fpr <= max_fpr per dataset in domain) & Hysteresis
+        if domain_calibration:
+            tau_by_domain[cname] = {}
+            tau_med_by_domain[cname] = {}
+            tau_high_by_domain[cname] = {}
+            for dom in all_domains:
+                dom_mask = dom_arr == dom
+                valid_dom = valid & dom_mask
+                y_dom = labels[valid_dom, c_idx].astype(np.float64)
+                has_both = bool(np.any(y_dom >= 0.5) and np.any(y_dom < 0.5))
+                if not has_both:
+                    tau_dom = taus[cname]
+                    t_med_d = round(float(np.clip(max(t_med_g, 0.5 * tau_dom, 0.10), 0.10, 0.98)), 4)
+                    t_high_d = round(float(np.clip(max(t_high_g, tau_dom, t_med_d), t_med_d, 0.99)), 4)
+                    tau_by_domain[cname][dom] = tau_dom
+                    tau_med_by_domain[cname][dom] = t_med_d
+                    tau_high_by_domain[cname][dom] = t_high_d
+                    continue
 
-        # Negative-Class Quantile Hysteresis on clean validation windows (y_c == 0)
-        neg_single: list[np.ndarray] = []
-        neg_pairs: list[np.ndarray] = []
-        for idx in np.where(valid & (labels[:, c_idx] < 0.5))[0]:
-            p_win = _sigmoid_np(win_logits_list[idx][:, c_idx] / t_val)
-            neg_single.append(p_win)
-            if p_win.shape[0] >= 2:
-                neg_pairs.append(np.minimum(p_win[:-1], p_win[1:]))
+                # Guard against safe-pooling trap: enforce FPR <= max_fpr per dataset inside this domain
+                ds_safe_groups_dom: list[np.ndarray] = []
+                for ds in all_datasets:
+                    m_in_neg_ds = valid_dom & (labels[:, c_idx] < 0.5) & (ds_arr == ds)
+                    if np.any(m_in_neg_ds):
+                        ds_safe_groups_dom.append(probs_all[m_in_neg_ds])
+                    elif enforce_cross_domain_fpr:
+                        m_cross_safe_ds = safe_all_mask & dom_mask & (~valid) & (ds_arr == ds)
+                        if np.any(m_cross_safe_ds):
+                            ds_safe_groups_dom.append(probs_all[m_cross_safe_ds])
 
-        if neg_single:
-            all_neg = np.concatenate(neg_single)
-            t_high = float(np.quantile(all_neg, q_high))
-            if neg_pairs:
-                t_med = float(np.quantile(np.concatenate(neg_pairs), q_med))
-            else:
-                t_med = float(np.quantile(all_neg, q_med))
-            t_med = min(t_med, t_high)
-        else:
-            t_med, t_high = 0.55, 0.85
+                tau_dom = _sweep_best_threshold(
+                    probs_all[valid_dom], y_dom, ds_safe_groups_dom, max_fpr=max_fpr
+                )
+                neg_idx_dom = np.where(valid_dom & (labels[:, c_idx] < 0.5))[0]
+                t_med_d, t_high_d = _compute_hysteresis_bounds(
+                    win_logits_list,
+                    neg_idx_dom,
+                    c_idx,
+                    t_val,
+                    q_med,
+                    q_high,
+                    tau_floor_ref=tau_dom,
+                )
+                tau_by_domain[cname][dom] = tau_dom
+                tau_med_by_domain[cname][dom] = t_med_d
+                tau_high_by_domain[cname][dom] = t_high_d
 
-        tau_meds[cname] = round(float(np.clip(t_med, 0.05, 0.98)), 4)
-        tau_highs[cname] = round(float(np.clip(t_high, tau_meds[cname], 0.99)), 4)
-
-    return {
+    out: dict[str, Any] = {
         "temperature": temperatures,
         "tau": taus,
         "tau_med": tau_meds,
@@ -622,6 +720,73 @@ def calibrate_on_validation(
         "q_med": q_med,
         "q_high": q_high,
     }
+    if domain_calibration:
+        out["domain_calibration"] = True
+        out["tau_by_domain"] = tau_by_domain
+        out["tau_med_by_domain"] = tau_med_by_domain
+        out["tau_high_by_domain"] = tau_high_by_domain
+    return out
+
+
+def _resolve_sample_thresholds(
+    calibration: dict[str, Any],
+    metas: list[dict[str, Any]],
+    cname: str,
+) -> np.ndarray:
+    """Return per-sample threshold vector using domain-specific tau when enabled."""
+    default_thr = float(calibration["tau"][cname])
+    if calibration.get("domain_calibration") and cname in calibration.get("tau_by_domain", {}):
+        dom_map = calibration["tau_by_domain"][cname]
+        return np.array(
+            [float(dom_map.get(str(m.get("domain", "unknown")), default_thr)) for m in metas],
+            dtype=np.float64,
+        )
+    return np.full(len(metas), default_thr, dtype=np.float64)
+
+
+def compute_threshold_sweep(
+    preds: dict[str, Any],
+    calibration: dict[str, Any],
+    thresholds: tuple[float, ...] = (0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90),
+) -> dict[str, list[dict[str, float]]]:
+    """Compute per-dataset Recall/FPR/Precision/F2 sweep over fixed temperature-scaled thresholds."""
+    logits = preds["video_logits"]
+    labels = preds["labels"]
+    masks = preds["masks"]
+    metas: list[dict[str, Any]] = preds["metas"]
+
+    ds_names = sorted({str(m.get("dataset", "unknown")) for m in metas})
+    sweep_by_ds: dict[str, list[dict[str, float]]] = {}
+    for ds in ds_names:
+        ds_idx = np.array([i for i, m in enumerate(metas) if m.get("dataset") == ds], dtype=np.int64)
+        ds_mask = masks[ds_idx]
+        active_c = int(np.argmax(ds_mask.sum(axis=0)))
+        valid_ds = ds_mask[:, active_c] > 0.5
+        if not np.any(valid_ds):
+            continue
+        cname = LABEL_NAMES[active_c]
+        temp = float(calibration["temperature"][cname])
+        y_t = labels[ds_idx[valid_ds], active_c]
+        y_p = _sigmoid_np(logits[ds_idx[valid_ds], active_c] / temp)
+
+        rows: list[dict[str, float]] = []
+        for thr in thresholds:
+            pred = (y_p >= thr).astype(np.int32)
+            tp = float(np.sum((pred == 1) & (y_t == 1)))
+            fp = float(np.sum((pred == 1) & (y_t == 0)))
+            fn = float(np.sum((pred == 0) & (y_t == 1)))
+            tn = float(np.sum((pred == 0) & (y_t == 0)))
+            rows.append(
+                {
+                    "tau": round(float(thr), 2),
+                    "precision": round(tp / max(1.0, tp + fp), 4),
+                    "recall": round(tp / max(1.0, tp + fn), 4),
+                    "f2": round(_f2_from_counts(tp, fp, fn), 4),
+                    "fpr": round(fp / max(1.0, fp + tn), 4),
+                }
+            )
+        sweep_by_ds[ds] = rows
+    return sweep_by_ds
 
 
 def evaluate_predictions(
@@ -638,17 +803,19 @@ def evaluate_predictions(
     pr_aucs: list[float] = []
     f2s: list[float] = []
     scaled_probs = np.zeros_like(logits)
+    thr_matrix = np.zeros_like(logits, dtype=np.float64)
 
     for c_idx, cname in enumerate(LABEL_NAMES):
         temp = float(calibration["temperature"][cname])
-        thr = float(calibration["tau"][cname])
+        thr_vec = _resolve_sample_thresholds(calibration, metas, cname)
+        thr_matrix[:, c_idx] = thr_vec
         scaled_probs[:, c_idx] = _sigmoid_np(logits[:, c_idx] / temp)
         valid = masks[:, c_idx] > 0.5
         if int(valid.sum()) == 0:
             continue
         y_t = labels[valid, c_idx]
         y_p = scaled_probs[valid, c_idx]
-        pred = (y_p >= thr).astype(np.int32)
+        pred = (y_p >= thr_vec[valid]).astype(np.int32)
         tp = float(np.sum((pred == 1) & (y_t == 1)))
         fp = float(np.sum((pred == 1) & (y_t == 0)))
         fn = float(np.sum((pred == 0) & (y_t == 1)))
@@ -682,10 +849,10 @@ def evaluate_predictions(
         valid_ds = ds_mask[:, active_c] > 0.5
         if not np.any(valid_ds):
             continue
-        thr = float(calibration["tau"][LABEL_NAMES[active_c]])
-        y_t = labels[ds_idx[valid_ds], active_c]
-        y_p = scaled_probs[ds_idx[valid_ds], active_c]
-        pred = (y_p >= thr).astype(np.int32)
+        sel = ds_idx[valid_ds]
+        y_t = labels[sel, active_c]
+        y_p = scaled_probs[sel, active_c]
+        pred = (y_p >= thr_matrix[sel, active_c]).astype(np.int32)
         tp = float(np.sum((pred == 1) & (y_t == 1)))
         fp = float(np.sum((pred == 1) & (y_t == 0)))
         fn = float(np.sum((pred == 0) & (y_t == 1)))
@@ -710,10 +877,10 @@ def evaluate_predictions(
             valid_dom = masks[dom_idx, c_idx] > 0.5
             if not np.any(valid_dom):
                 continue
-            y_t = labels[dom_idx[valid_dom], c_idx]
-            y_p = scaled_probs[dom_idx[valid_dom], c_idx]
-            thr = float(calibration["tau"][cname])
-            pred = (y_p >= thr).astype(np.int32)
+            sel = dom_idx[valid_dom]
+            y_t = labels[sel, c_idx]
+            y_p = scaled_probs[sel, c_idx]
+            pred = (y_p >= thr_matrix[sel, c_idx]).astype(np.int32)
             tp = float(np.sum((pred == 1) & (y_t == 1)))
             fp = float(np.sum((pred == 1) & (y_t == 0)))
             fn = float(np.sum((pred == 0) & (y_t == 1)))
@@ -739,8 +906,7 @@ def evaluate_predictions(
             continue
         cross_domain_fpr[ds] = {}
         for c_idx, cname in enumerate(LABEL_NAMES):
-            thr = float(calibration["tau"][cname])
-            rate = float(np.mean(scaled_probs[safe_idx, c_idx] >= thr))
+            rate = float(np.mean(scaled_probs[safe_idx, c_idx] >= thr_matrix[safe_idx, c_idx]))
             cross_domain_fpr[ds][f"pred_{cname}_on_safe"] = round(rate, 4)
 
     return {
@@ -987,154 +1153,177 @@ def train_and_evaluate(args: argparse.Namespace) -> dict[str, Any]:
     visual_modality_dropout = float(getattr(args, "visual_modality_dropout", 0.0))
     label_smoothing = float(getattr(args, "label_smoothing", 0.0))
     enforce_cross_domain_fpr = bool(getattr(args, "calibrate_cross_domain_fpr", False))
+    domain_calibration = bool(getattr(args, "domain_calibration", False))
+    eval_checkpoint_raw = getattr(args, "eval_checkpoint", None)
+    eval_checkpoint = Path(eval_checkpoint_raw) if eval_checkpoint_raw is not None else None
 
-    cfg = ModelConfig(
-        d_model=args.d_model,
-        num_heads=args.num_heads,
-        dropout=args.dropout,
-        feature_dropout=feature_dropout,
-        feature_noise_std=feature_noise_std,
-        max_history=args.max_history,
-        window_sec=float(sample_meta["window_sec"]) if "window_sec" in sample_meta else None,
-        n_clip=int(sample_meta["n_clip"]) if "n_clip" in sample_meta else None,
-    )
+    if eval_checkpoint is not None:
+        if not eval_checkpoint.exists():
+            raise FileNotFoundError(f"Evaluation checkpoint not found: {eval_checkpoint}")
+        cfg_path = eval_checkpoint.parent / "model_config.json"
+        if cfg_path.exists():
+            cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg = ModelConfig(**{k: v for k, v in cfg_data.items() if k in ModelConfig.__dataclass_fields__})
+        else:
+            cfg = ModelConfig(
+                d_model=args.d_model,
+                num_heads=args.num_heads,
+                dropout=args.dropout,
+                feature_dropout=feature_dropout,
+                feature_noise_std=feature_noise_std,
+                max_history=args.max_history,
+                window_sec=float(sample_meta["window_sec"]) if "window_sec" in sample_meta else None,
+                n_clip=int(sample_meta["n_clip"]) if "n_clip" in sample_meta else None,
+            )
+    else:
+        cfg = ModelConfig(
+            d_model=args.d_model,
+            num_heads=args.num_heads,
+            dropout=args.dropout,
+            feature_dropout=feature_dropout,
+            feature_noise_std=feature_noise_std,
+            max_history=args.max_history,
+            window_sec=float(sample_meta["window_sec"]) if "window_sec" in sample_meta else None,
+            n_clip=int(sample_meta["n_clip"]) if "n_clip" in sample_meta else None,
+        )
     model = CausalMultimodalClassifier(cfg).to(device)
-    optimizer = _build_adamw_param_groups(model, lr=args.lr, weight_decay=args.weight_decay)
-    scheduler = _build_scheduler(optimizer, epochs=args.epochs, warmup_epochs=warmup_epochs)
-    scaler = torch.amp.GradScaler(device.type, enabled=use_amp)
-
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    best_val_pr = -1.0
-    best_state: dict[str, torch.Tensor] | None = None
-    no_improve_epochs = 0
     history: list[dict[str, Any]] = []
 
-    for epoch in range(1, args.epochs + 1):
-        train_sampler.set_epoch(epoch)
-        model.train()
-        epoch_losses: list[float] = []
-        per_lbl_accum: collections.Counter[str] = collections.Counter()
-        per_lbl_steps: collections.Counter[str] = collections.Counter()
+    if eval_checkpoint is not None:
+        loaded_state = load_file(str(eval_checkpoint), device=str(device))
+        model.load_state_dict(loaded_state)
+        best_state: dict[str, torch.Tensor] | None = {k: v.detach().cpu().clone() for k, v in loaded_state.items()}
+        print(f"Loaded checkpoint for eval-only calibration: {eval_checkpoint}")
+    else:
+        optimizer = _build_adamw_param_groups(model, lr=args.lr, weight_decay=args.weight_decay)
+        scheduler = _build_scheduler(optimizer, epochs=args.epochs, warmup_epochs=warmup_epochs)
+        scaler = torch.amp.GradScaler(device.type, enabled=use_amp)
 
-        for batch in train_loader:
-            vd = batch["v_dyn"].to(device, non_blocking=True)
-            vs = batch["v_stat"].to(device, non_blocking=True)
-            au = batch["audio"].to(device, non_blocking=True)
-            sm = batch["seq_mask"].to(device, non_blocking=True)
-            av = _apply_audio_modality_dropout(
-                batch["audio_valid"].to(device, non_blocking=True), args.audio_dropout, training=True
-            )
-            lb = batch["label"].to(device, non_blocking=True)
-            mk = batch["mask"].to(device, non_blocking=True)
-            sw = batch["sample_weight"].to(device, non_blocking=True)
-            ln = batch["lengths"].to(device, non_blocking=True)
-            vd_valid, vs_valid = _apply_visual_modality_dropout(sm, visual_modality_dropout, training=True)
+        best_val_pr = -1.0
+        best_state = None
+        no_improve_epochs = 0
 
-            optimizer.zero_grad(set_to_none=True)
-            with torch.amp.autocast(device.type, dtype=torch.float16, enabled=use_amp):
-                win_logits = model(
-                    vd,
-                    vs,
-                    au,
-                    seq_mask=sm,
-                    audio_valid=av,
-                    v_dyn_valid=vd_valid,
-                    v_stat_valid=vs_valid,
+        for epoch in range(1, args.epochs + 1):
+            train_sampler.set_epoch(epoch)
+            model.train()
+            epoch_losses: list[float] = []
+            per_lbl_accum: collections.Counter[str] = collections.Counter()
+            per_lbl_steps: collections.Counter[str] = collections.Counter()
+
+            for batch in train_loader:
+                vd = batch["v_dyn"].to(device, non_blocking=True)
+                vs = batch["v_stat"].to(device, non_blocking=True)
+                au = batch["audio"].to(device, non_blocking=True)
+                sm = batch["seq_mask"].to(device, non_blocking=True)
+                av = _apply_audio_modality_dropout(
+                    batch["audio_valid"].to(device, non_blocking=True), args.audio_dropout, training=True
                 )
-                vid_logits = mil_topk_pooling(win_logits, ln, q=mil_q)
-                bce_loss, per_lbl = masked_bce_two_level(
-                    vid_logits,
-                    lb,
-                    mk,
-                    label_weights=label_weights,
-                    pos_weights=pos_weights,
-                    label_smoothing=label_smoothing,
-                    sample_weights=sw,
-                )
-                loss = bce_loss
-                if args.smoothness_weight > 0.0:
-                    loss = loss + args.smoothness_weight * temporal_smoothness_loss(win_logits, ln)
-                if args.sparsity_weight > 0.0:
-                    loss = loss + args.sparsity_weight * sparsity_loss(win_logits, ln)
+                lb = batch["label"].to(device, non_blocking=True)
+                mk = batch["mask"].to(device, non_blocking=True)
+                sw = batch["sample_weight"].to(device, non_blocking=True)
+                ln = batch["lengths"].to(device, non_blocking=True)
+                vd_valid, vs_valid = _apply_visual_modality_dropout(sm, visual_modality_dropout, training=True)
 
-            scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            scaler.step(optimizer)
-            scaler.update()
+                optimizer.zero_grad(set_to_none=True)
+                with torch.amp.autocast(device.type, dtype=torch.float16, enabled=use_amp):
+                    win_logits = model(
+                        vd,
+                        vs,
+                        au,
+                        seq_mask=sm,
+                        audio_valid=av,
+                        v_dyn_valid=vd_valid,
+                        v_stat_valid=vs_valid,
+                    )
+                    vid_logits = mil_topk_pooling(win_logits, ln, q=mil_q)
+                    bce_loss, per_lbl = masked_bce_two_level(
+                        vid_logits,
+                        lb,
+                        mk,
+                        label_weights=label_weights,
+                        pos_weights=pos_weights,
+                        label_smoothing=label_smoothing,
+                        sample_weights=sw,
+                    )
+                    loss = bce_loss
+                    if args.smoothness_weight > 0.0:
+                        loss = loss + args.smoothness_weight * temporal_smoothness_loss(win_logits, ln)
+                    if args.sparsity_weight > 0.0:
+                        loss = loss + args.sparsity_weight * sparsity_loss(win_logits, ln)
 
-            epoch_losses.append(float(loss.detach().item()))
-            for c_idx, cname in enumerate(LABEL_NAMES):
-                if bool((mk[:, c_idx] > 0.5).any().item()):
-                    per_lbl_accum[cname] += per_lbl[cname]
-                    per_lbl_steps[cname] += 1
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                scaler.step(optimizer)
+                scaler.update()
 
-        scheduler.step()
-        val_preds = collect_predictions(model, val_loader, device, mil_q=mil_q)
-        val_cal = calibrate_on_validation(
-            val_preds, max_fpr=args.max_fpr, enforce_cross_domain_fpr=enforce_cross_domain_fpr
-        )
-        val_metrics = evaluate_predictions(val_preds, val_cal)
+                epoch_losses.append(float(loss.detach().item()))
+                for c_idx, cname in enumerate(LABEL_NAMES):
+                    if bool((mk[:, c_idx] > 0.5).any().item()):
+                        per_lbl_accum[cname] += per_lbl[cname]
+                        per_lbl_steps[cname] += 1
 
-        cd_fpr_vals = [
-            v
-            for ds_dict in val_metrics.get("cross_domain_fpr", {}).values()
-            for v in ds_dict.values()
-        ]
-        val_cd_fpr_max = round(max(cd_fpr_vals), 4) if cd_fpr_vals else 0.0
-
-        train_per_lbl = {
-            cname: round(per_lbl_accum[cname] / per_lbl_steps[cname], 4)
-            for cname in LABEL_NAMES
-            if per_lbl_steps[cname] > 0
-        }
-        row = {
-            "epoch": epoch,
-            "lr": round(float(optimizer.param_groups[0]["lr"]), 6),
-            "train_loss": round(float(np.mean(epoch_losses)), 4),
-            "train_loss_per_label": train_per_lbl,
-            "val_macro_pr_auc": val_metrics["macro_pr_auc"],
-            "val_macro_f2": val_metrics["macro_f2"],
-            "val_cross_domain_fpr_max": val_cd_fpr_max,
-        }
-        history.append(row)
-        lbl_msg = " ".join(f"{k}={v:.4f}" for k, v in train_per_lbl.items())
-        print(
-            f"Epoch {epoch:02d}/{args.epochs} | loss={row['train_loss']:.4f} ({lbl_msg}) | "
-            f"val_PR-AUC={row['val_macro_pr_auc']:.4f} | val_F2={row['val_macro_f2']:.4f} | "
-            f"val_max_CDFPR={val_cd_fpr_max:.4f}"
-        )
-
-        if best_state is None or val_metrics["macro_pr_auc"] > best_val_pr:
-            best_val_pr = val_metrics["macro_pr_auc"]
-            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-            save_file(
-                {k: v.contiguous() for k, v in best_state.items()},
-                str(args.out_dir / "best_model_fp32.safetensors"),
+            scheduler.step()
+            val_preds = collect_predictions(model, val_loader, device, mil_q=mil_q)
+            val_cal = calibrate_on_validation(
+                val_preds,
+                max_fpr=args.max_fpr,
+                enforce_cross_domain_fpr=enforce_cross_domain_fpr,
+                domain_calibration=domain_calibration,
             )
-            no_improve_epochs = 0
-        else:
-            no_improve_epochs += 1
+            val_metrics = evaluate_predictions(val_preds, val_cal)
 
-        (args.out_dir / "history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
-        if patience > 0 and no_improve_epochs >= patience:
-            print(f"Early stopping at epoch {epoch} (no val_PR-AUC improvement for {patience} epochs).")
-            break
+            cd_fpr_vals = [
+                v
+                for ds_dict in val_metrics.get("cross_domain_fpr", {}).values()
+                for v in ds_dict.values()
+            ]
+            val_cd_fpr_max = round(max(cd_fpr_vals), 4) if cd_fpr_vals else 0.0
 
-    if best_state is None:
-        raise RuntimeError("Training completed without producing a valid checkpoint")
-    model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
+            train_per_lbl = {
+                cname: round(per_lbl_accum[cname] / per_lbl_steps[cname], 4)
+                for cname in LABEL_NAMES
+                if per_lbl_steps[cname] > 0
+            }
+            row = {
+                "epoch": epoch,
+                "lr": round(float(optimizer.param_groups[0]["lr"]), 6),
+                "train_loss": round(float(np.mean(epoch_losses)), 4),
+                "train_loss_per_label": train_per_lbl,
+                "val_macro_pr_auc": val_metrics["macro_pr_auc"],
+                "val_macro_f2": val_metrics["macro_f2"],
+                "val_cross_domain_fpr_max": val_cd_fpr_max,
+            }
+            history.append(row)
+            lbl_msg = " ".join(f"{k}={v:.4f}" for k, v in train_per_lbl.items())
+            print(
+                f"Epoch {epoch:02d}/{args.epochs} | loss={row['train_loss']:.4f} ({lbl_msg}) | "
+                f"val_PR-AUC={row['val_macro_pr_auc']:.4f} | val_F2={row['val_macro_f2']:.4f} | "
+                f"val_max_CDFPR={val_cd_fpr_max:.4f}"
+            )
+
+            if best_state is None or val_metrics["macro_pr_auc"] > best_val_pr:
+                best_val_pr = val_metrics["macro_pr_auc"]
+                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                save_file(
+                    {k: v.contiguous() for k, v in best_state.items()},
+                    str(args.out_dir / "best_model_fp32.safetensors"),
+                )
+                no_improve_epochs = 0
+            else:
+                no_improve_epochs += 1
+
+            (args.out_dir / "history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
+            if patience > 0 and no_improve_epochs >= patience:
+                print(f"Early stopping at epoch {epoch} (no val_PR-AUC improvement for {patience} epochs).")
+                break
+
+        if best_state is None:
+            raise RuntimeError("Training completed without producing a valid checkpoint")
+        model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
 
     # Final validation calibration + single-pass test evaluation
-    train_eval_sampler = LengthBucketBatchSampler(
-        [r.length for r in train_recs],
-        batch_size=args.batch_size,
-        max_batch_windows=max_batch_windows,
-        shuffle=False,
-        seed=args.seed,
-    )
-    train_eval_loader = DataLoader(train_ds, batch_sampler=train_eval_sampler, **loader_kwargs)
-    train_preds = collect_predictions(model, train_eval_loader, device, mil_q=mil_q)
     val_preds = collect_predictions(model, val_loader, device, mil_q=mil_q)
     calibration = calibrate_on_validation(
         val_preds,
@@ -1142,10 +1331,28 @@ def train_and_evaluate(args: argparse.Namespace) -> dict[str, Any]:
         q_med=args.hysteresis_q_med,
         q_high=args.hysteresis_q_high,
         enforce_cross_domain_fpr=enforce_cross_domain_fpr,
+        domain_calibration=domain_calibration,
     )
     test_preds = collect_predictions(model, test_loader, device, mil_q=mil_q)
     test_metrics = evaluate_predictions(test_preds, calibration)
-    shortcut_probe = run_dataset_shortcut_probe(train_preds, val_preds, seed=args.seed)
+    threshold_sweep = {
+        "val": compute_threshold_sweep(val_preds, calibration),
+        "test": compute_threshold_sweep(test_preds, calibration),
+    }
+
+    if eval_checkpoint is None:
+        train_eval_sampler = LengthBucketBatchSampler(
+            [r.length for r in train_recs],
+            batch_size=args.batch_size,
+            max_batch_windows=max_batch_windows,
+            shuffle=False,
+            seed=args.seed,
+        )
+        train_eval_loader = DataLoader(train_ds, batch_sampler=train_eval_sampler, **loader_kwargs)
+        train_preds = collect_predictions(model, train_eval_loader, device, mil_q=mil_q)
+        shortcut_probe = run_dataset_shortcut_probe(train_preds, val_preds, seed=args.seed)
+    else:
+        shortcut_probe = {"status": "skipped_in_eval_checkpoint_mode"}
 
     manifest_path = getattr(args, "manifest", None)
     xd_win_metrics = (
@@ -1170,16 +1377,18 @@ def train_and_evaluate(args: argparse.Namespace) -> dict[str, Any]:
             )
         (args.out_dir / "ablation_L_report.json").write_text(json.dumps(ablation_l, indent=2), encoding="utf-8")
 
-    # Export FP16 safetensors (after finite check) + config + calibration + report
-    for name, ten in best_state.items():
-        if not torch.isfinite(ten).all():
-            raise ValueError(f"Non-finite parameter detected in best_state: {name}")
-    fp16_state = {k: v.to(dtype=torch.float16).contiguous() for k, v in best_state.items()}
-    save_file(fp16_state, str(args.out_dir / "model_fp16.safetensors"))
+    # Export FP16 safetensors (only when trained, after finite check) + config + calibration + report
+    if eval_checkpoint is None and best_state is not None:
+        for name, ten in best_state.items():
+            if not torch.isfinite(ten).all():
+                raise ValueError(f"Non-finite parameter detected in best_state: {name}")
+        fp16_state = {k: v.to(dtype=torch.float16).contiguous() for k, v in best_state.items()}
+        save_file(fp16_state, str(args.out_dir / "model_fp16.safetensors"))
     (args.out_dir / "model_config.json").write_text(json.dumps(cfg.to_dict(), indent=2), encoding="utf-8")
     (args.out_dir / "calibration.json").write_text(json.dumps(calibration, indent=2), encoding="utf-8")
 
     train_config = {
+        "eval_checkpoint": str(eval_checkpoint) if eval_checkpoint is not None else None,
         "epochs": args.epochs,
         "warmup_epochs": warmup_epochs,
         "early_stopping_patience": patience,
@@ -1198,6 +1407,7 @@ def train_and_evaluate(args: argparse.Namespace) -> dict[str, Any]:
         "safe_share_exclude": sorted(safe_share_exclude),
         "cross_domain_neg_weight": cross_domain_neg_weight,
         "calibrate_cross_domain_fpr": enforce_cross_domain_fpr,
+        "domain_calibration": domain_calibration,
         "max_history": args.max_history,
         "mil_q": mil_q,
         "seed": args.seed,
@@ -1207,13 +1417,26 @@ def train_and_evaluate(args: argparse.Namespace) -> dict[str, Any]:
         "history": history,
         "calibration": calibration,
         "test_metrics": test_metrics,
+        "threshold_sweep": threshold_sweep,
         "shortcut_probe": shortcut_probe,
         "xd_window_level": xd_win_metrics,
         "ablation_L": ablation_l,
     }
     (args.out_dir / "training_report.json").write_text(json.dumps(full_report, indent=2), encoding="utf-8")
+    print("\n=== CALIBRATION SUMMARY ===")
+    print(json.dumps(calibration, indent=2, ensure_ascii=False))
     print("\n=== TEST EVALUATION SUMMARY ===")
     print(json.dumps(test_metrics, indent=2, ensure_ascii=False))
+    print("\n=== THRESHOLD SWEEP (disturbed-youtube-kids & elsagate) ===")
+    for split_name in ("val", "test"):
+        for ds_name in ("disturbed-youtube-kids", "elsagate"):
+            rows = threshold_sweep[split_name].get(ds_name)
+            if not rows:
+                continue
+            print(f"[{split_name}] {ds_name}:")
+            print("  tau  |  prec  | recall |   f2   |  fpr")
+            for r in rows:
+                print(f"  {r['tau']:.2f} | {r['precision']:.4f} | {r['recall']:.4f} | {r['f2']:.4f} | {r['fpr']:.4f}")
     print("\n=== DATASET SHORTCUT PROBE ===")
     print(json.dumps(shortcut_probe, indent=2))
     return full_report
@@ -1251,6 +1474,8 @@ def main() -> None:
     parser.add_argument("--safe-share-exclude", nargs="*", default=[])
     parser.add_argument("--cross-domain-neg-weight", type=float, default=1.0)
     parser.add_argument("--calibrate-cross-domain-fpr", action="store_true")
+    parser.add_argument("--domain-calibration", action="store_true")
+    parser.add_argument("--eval-checkpoint", type=Path, default=None, help="Load .safetensors checkpoint for eval/calibration only")
     parser.add_argument("--label-weight-mode", choices=("sqrt_inv", "uniform"), default="sqrt_inv")
     parser.add_argument("--no-pos-weight", action="store_true")
     parser.add_argument("--max-fpr", type=float, default=0.10)

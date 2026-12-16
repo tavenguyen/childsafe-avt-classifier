@@ -36,6 +36,7 @@ from scripts.training.train_fusion import (
     _apply_visual_modality_dropout,
     _discover_and_index_samples,
     calibrate_on_validation,
+    compute_threshold_sweep,
     evaluate_predictions,
     prepare_local_pt_cache,
     train_and_evaluate,
@@ -469,3 +470,131 @@ def test_v2_end_to_end_training_and_cross_domain_calibration(tmp_path: Path) -> 
     assert "raw_input" in report["shortcut_probe"]
     assert "fused_embedding" in report["shortcut_probe"]
     assert "val_cross_domain_fpr_max" in report["history"][0]
+
+
+def test_domain_calibration_prevents_safe_pooling_trap_and_hysteresis_floor() -> None:
+    logits_rows: list[list[float]] = []
+    labels_rows: list[list[float]] = []
+    masks_rows: list[list[float]] = []
+    win_logits: list[np.ndarray] = []
+    metas: list[dict[str, str]] = []
+
+    # 1. elsagate (animation): clean at logit -3.0, positive at logit -0.3 -> prefers lower tau
+    for _ in range(20):
+        logits_rows.append([-3.0, -3.0, -3.0])
+        labels_rows.append([0.0, 0.0, 0.0])
+        masks_rows.append([0.0, 1.0, 0.0])
+        win_logits.append(np.full((4, 3), -4.0, dtype=np.float32))
+        metas.append({"dataset": "elsagate", "domain": "animation"})
+    for _ in range(20):
+        logits_rows.append([-3.0, -0.3, -3.0])
+        labels_rows.append([0.0, 1.0, 0.0])
+        masks_rows.append([0.0, 1.0, 0.0])
+        win_logits.append(np.full((4, 3), -0.3, dtype=np.float32))
+        metas.append({"dataset": "elsagate", "domain": "animation"})
+
+    # 2. disturbed-youtube-kids (live_action): 20 clean at logit 0.0 (prob == 0.50 for any T), 20 pos at +2.0
+    for _ in range(20):
+        logits_rows.append([-3.0, 0.0, -3.0])
+        labels_rows.append([0.0, 0.0, 0.0])
+        masks_rows.append([0.0, 1.0, 0.0])
+        win_logits.append(np.full((4, 3), 0.0, dtype=np.float32))
+        metas.append({"dataset": "disturbed-youtube-kids", "domain": "live_action"})
+    for _ in range(20):
+        logits_rows.append([-3.0, 2.0, -3.0])
+        labels_rows.append([0.0, 1.0, 0.0])
+        masks_rows.append([0.0, 1.0, 0.0])
+        win_logits.append(np.full((4, 3), 2.0, dtype=np.float32))
+        metas.append({"dataset": "disturbed-youtube-kids", "domain": "live_action"})
+
+    # 3. xd-violence (live_action): 200 clean samples with very low disturbing score (would mask DYTK FPR if pooled)
+    for _ in range(200):
+        logits_rows.append([-3.0, -4.0, -3.0])
+        labels_rows.append([0.0, 0.0, 0.0])
+        masks_rows.append([1.0, 0.0, 0.0])
+        win_logits.append(np.full((4, 3), -4.0, dtype=np.float32))
+        metas.append({"dataset": "xd-violence", "domain": "live_action"})
+
+    preds = {
+        "video_logits": np.array(logits_rows, dtype=np.float32),
+        "labels": np.array(labels_rows, dtype=np.float32),
+        "masks": np.array(masks_rows, dtype=np.float32),
+        "window_logits": win_logits,
+        "metas": metas,
+    }
+    cal = calibrate_on_validation(
+        preds,
+        max_fpr=0.10,
+        enforce_cross_domain_fpr=True,
+        domain_calibration=True,
+    )
+    assert cal["domain_calibration"] is True
+    tau_anim = cal["tau_by_domain"]["disturbing"]["animation"]
+    tau_live = cal["tau_by_domain"]["disturbing"]["live_action"]
+    assert tau_live > 0.50  # Must cap DYTK FPR <= 0.10 despite 200 low-score xd-violence safe samples
+    assert tau_anim < tau_live
+
+    for dom in ("animation", "live_action"):
+        t_med = cal["tau_med_by_domain"]["disturbing"][dom]
+        t_high = cal["tau_high_by_domain"]["disturbing"][dom]
+        assert 0.10 <= t_med <= t_high <= 0.99
+
+    ev = evaluate_predictions(preds, cal)
+    assert ev["by_dataset"]["elsagate"]["recall"] == 1.0
+    assert ev["by_dataset"]["disturbed-youtube-kids"]["fpr"] == 0.0
+
+    sweep = compute_threshold_sweep(preds, cal)
+    assert len(sweep["disturbed-youtube-kids"]) == 9
+    assert len(sweep["elsagate"]) == 9
+
+
+def test_eval_checkpoint_domain_calibration_smoke(tmp_path: Path) -> None:
+    pt_dir = tmp_path / "pts_eval_ckpt"
+    _write_synthetic_pt_dataset(pt_dir, include_all_nclip=False)
+    train_out = tmp_path / "train_run"
+    base_args = argparse.Namespace(
+        pt_dir=pt_dir,
+        cache_dir=pt_dir,
+        out_dir=train_out,
+        epochs=1,
+        warmup_epochs=0,
+        early_stopping_patience=0,
+        batch_size=8,
+        lr=1e-3,
+        weight_decay=1e-2,
+        d_model=32,
+        num_heads=4,
+        dropout=0.1,
+        max_history=8,
+        audio_dropout=0.25,
+        smoothness_weight=0.0,
+        sparsity_weight=0.0,
+        label_weight_mode="sqrt_inv",
+        no_pos_weight=False,
+        max_fpr=0.20,
+        hysteresis_q_med=0.90,
+        hysteresis_q_high=0.98,
+        xd_annotations=None,
+        ablation_L=[],
+        seed=42,
+    )
+    train_and_evaluate(base_args)
+
+    eval_out = tmp_path / "eval_domain_run"
+    eval_args = argparse.Namespace(
+        **{
+            **vars(base_args),
+            "out_dir": eval_out,
+            "eval_checkpoint": train_out / "best_model_fp32.safetensors",
+            "domain_calibration": True,
+            "calibrate_cross_domain_fpr": True,
+        }
+    )
+    report = train_and_evaluate(eval_args)
+    assert report["history"] == []
+    assert report["calibration"]["domain_calibration"] is True
+    assert "tau_by_domain" in report["calibration"]
+    assert "threshold_sweep" in report
+    assert "val" in report["threshold_sweep"] and "test" in report["threshold_sweep"]
+    assert (eval_out / "calibration.json").exists()
+    assert not (eval_out / "model_fp16.safetensors").exists()
