@@ -1,0 +1,756 @@
+{
+  "train_config": {
+    "eval_checkpoint": "/content/drive/MyDrive/childsafe_runs/causal_fusion_v2/best_model_fp32.safetensors",
+    "epochs": 20,
+    "warmup_epochs": 2,
+    "early_stopping_patience": 0,
+    "batch_size": 32,
+    "lr": 0.0003,
+    "weight_decay": 0.01,
+    "dropout": 0.2,
+    "feature_dropout": 0.0,
+    "feature_noise_std": 0.0,
+    "audio_dropout": 0.25,
+    "visual_modality_dropout": 0.0,
+    "label_smoothing": 0.0,
+    "smoothness_weight": 0.0,
+    "sparsity_weight": 0.0,
+    "share_safe_negatives": false,
+    "safe_share_exclude": [],
+    "cross_domain_neg_weight": 1.0,
+    "calibrate_cross_domain_fpr": true,
+    "domain_calibration": true,
+    "max_history": 16,
+    "mil_q": 16,
+    "seed": 42
+  },
+  "history": [],
+  "calibration": {
+    "temperature": {
+      "violence": 1.0611,
+      "disturbing": 0.4349,
+      "nsfw": 0.25
+    },
+    "tau": {
+      "violence": 0.83,
+      "disturbing": 0.51,
+      "nsfw": 0.89
+    },
+    "tau_med": {
+      "violence": 0.3254,
+      "disturbing": 0.1248,
+      "nsfw": 0.05
+    },
+    "tau_high": {
+      "violence": 0.8107,
+      "disturbing": 0.5971,
+      "nsfw": 0.05
+    },
+    "max_fpr": 0.1,
+    "q_med": 0.97,
+    "q_high": 0.995,
+    "domain_calibration": true,
+    "tau_by_domain": {
+      "violence": {
+        "animation": 0.83,
+        "live_action": 0.83
+      },
+      "disturbing": {
+        "animation": 0.43,
+        "live_action": 0.72
+      },
+      "nsfw": {
+        "animation": 0.89,
+        "live_action": 0.89
+      }
+    },
+    "tau_med_by_domain": {
+      "violence": {
+        "animation": 0.415,
+        "live_action": 0.415
+      },
+      "disturbing": {
+        "animation": 0.215,
+        "live_action": 0.36
+      },
+      "nsfw": {
+        "animation": 0.445,
+        "live_action": 0.445
+      }
+    },
+    "tau_high_by_domain": {
+      "violence": {
+        "animation": 0.83,
+        "live_action": 0.83
+      },
+      "disturbing": {
+        "animation": 0.43,
+        "live_action": 0.7482
+      },
+      "nsfw": {
+        "animation": 0.89,
+        "live_action": 0.89
+      }
+    }
+  },
+  "test_metrics": {
+    "macro_pr_auc": 0.9795,
+    "macro_f2": 0.912,
+    "per_label": {
+      "violence": {
+        "pr_auc": 0.998,
+        "f2": 0.9788,
+        "precision": 0.9742,
+        "recall": 0.98,
+        "fpr": 0.0433,
+        "support": 800,
+        "positives": 500
+      },
+      "disturbing": {
+        "pr_auc": 0.9404,
+        "f2": 0.7591,
+        "precision": 0.9552,
+        "recall": 0.722,
+        "fpr": 0.0279,
+        "support": 653,
+        "positives": 295
+      },
+      "nsfw": {
+        "pr_auc": 1.0,
+        "f2": 0.998,
+        "precision": 0.9901,
+        "recall": 1.0,
+        "fpr": 0.01,
+        "support": 200,
+        "positives": 100
+      }
+    },
+    "by_dataset": {
+      "disturbed-youtube-kids": {
+        "target_label": "disturbing",
+        "count": 44,
+        "pr_auc": 0.8075,
+        "f2": 0.7386,
+        "precision": 0.65,
+        "recall": 0.7647,
+        "fpr": 0.2593
+      },
+      "elsagate": {
+        "target_label": "disturbing",
+        "count": 609,
+        "pr_auc": 0.9493,
+        "f2": 0.7605,
+        "precision": 0.9852,
+        "recall": 0.7194,
+        "fpr": 0.0091
+      },
+      "pornography-2k": {
+        "target_label": "nsfw",
+        "count": 200,
+        "pr_auc": 1.0,
+        "f2": 0.998,
+        "precision": 0.9901,
+        "recall": 1.0,
+        "fpr": 0.01
+      },
+      "xd-violence": {
+        "target_label": "violence",
+        "count": 800,
+        "pr_auc": 0.998,
+        "f2": 0.9788,
+        "precision": 0.9742,
+        "recall": 0.98,
+        "fpr": 0.0433
+      }
+    },
+    "by_domain": {
+      "animation": {
+        "count": 609,
+        "labels": {
+          "disturbing": {
+            "support": 609,
+            "pr_auc": 0.9493,
+            "f2": 0.7605,
+            "fpr": 0.0091
+          }
+        }
+      },
+      "live_action": {
+        "count": 1044,
+        "labels": {
+          "violence": {
+            "support": 800,
+            "pr_auc": 0.998,
+            "f2": 0.9788,
+            "fpr": 0.0433
+          },
+          "disturbing": {
+            "support": 44,
+            "pr_auc": 0.8075,
+            "f2": 0.7386,
+            "fpr": 0.2593
+          },
+          "nsfw": {
+            "support": 200,
+            "pr_auc": 1.0,
+            "f2": 0.998,
+            "fpr": 0.01
+          }
+        }
+      }
+    },
+    "cross_domain_fpr": {
+      "disturbed-youtube-kids": {
+        "pred_violence_on_safe": 0.0,
+        "pred_disturbing_on_safe": 0.2593,
+        "pred_nsfw_on_safe": 0.0
+      },
+      "elsagate": {
+        "pred_violence_on_safe": 0.0181,
+        "pred_disturbing_on_safe": 0.0091,
+        "pred_nsfw_on_safe": 0.0
+      },
+      "pornography-2k": {
+        "pred_violence_on_safe": 0.01,
+        "pred_disturbing_on_safe": 0.01,
+        "pred_nsfw_on_safe": 0.01
+      },
+      "xd-violence": {
+        "pred_violence_on_safe": 0.0433,
+        "pred_disturbing_on_safe": 0.0033,
+        "pred_nsfw_on_safe": 0.0
+      }
+    }
+  },
+  "threshold_sweep": {
+    "val": {
+      "disturbed-youtube-kids": [
+        {
+          "tau": 0.1,
+          "precision": 0.5357,
+          "recall": 0.8333,
+          "f2": 0.75,
+          "fpr": 0.4815
+        },
+        {
+          "tau": 0.2,
+          "precision": 0.625,
+          "recall": 0.8333,
+          "f2": 0.7812,
+          "fpr": 0.3333
+        },
+        {
+          "tau": 0.3,
+          "precision": 0.6818,
+          "recall": 0.8333,
+          "f2": 0.7979,
+          "fpr": 0.2593
+        },
+        {
+          "tau": 0.4,
+          "precision": 0.7895,
+          "recall": 0.8333,
+          "f2": 0.8242,
+          "fpr": 0.1481
+        },
+        {
+          "tau": 0.5,
+          "precision": 0.7895,
+          "recall": 0.8333,
+          "f2": 0.8242,
+          "fpr": 0.1481
+        },
+        {
+          "tau": 0.6,
+          "precision": 0.8235,
+          "recall": 0.7778,
+          "f2": 0.7865,
+          "fpr": 0.1111
+        },
+        {
+          "tau": 0.7,
+          "precision": 0.8667,
+          "recall": 0.7222,
+          "f2": 0.7471,
+          "fpr": 0.0741
+        },
+        {
+          "tau": 0.8,
+          "precision": 0.9286,
+          "recall": 0.7222,
+          "f2": 0.7558,
+          "fpr": 0.037
+        },
+        {
+          "tau": 0.9,
+          "precision": 1.0,
+          "recall": 0.6111,
+          "f2": 0.6627,
+          "fpr": 0.0
+        }
+      ],
+      "elsagate": [
+        {
+          "tau": 0.1,
+          "precision": 0.9524,
+          "recall": 0.9901,
+          "f2": 0.9823,
+          "fpr": 0.0318
+        },
+        {
+          "tau": 0.2,
+          "precision": 0.9804,
+          "recall": 0.9901,
+          "f2": 0.9881,
+          "fpr": 0.0127
+        },
+        {
+          "tau": 0.3,
+          "precision": 0.9901,
+          "recall": 0.9901,
+          "f2": 0.9901,
+          "fpr": 0.0064
+        },
+        {
+          "tau": 0.4,
+          "precision": 0.9901,
+          "recall": 0.9901,
+          "f2": 0.9901,
+          "fpr": 0.0064
+        },
+        {
+          "tau": 0.5,
+          "precision": 1.0,
+          "recall": 0.9901,
+          "f2": 0.9921,
+          "fpr": 0.0
+        },
+        {
+          "tau": 0.6,
+          "precision": 1.0,
+          "recall": 0.9901,
+          "f2": 0.9921,
+          "fpr": 0.0
+        },
+        {
+          "tau": 0.7,
+          "precision": 1.0,
+          "recall": 0.9901,
+          "f2": 0.9921,
+          "fpr": 0.0
+        },
+        {
+          "tau": 0.8,
+          "precision": 1.0,
+          "recall": 0.9901,
+          "f2": 0.9921,
+          "fpr": 0.0
+        },
+        {
+          "tau": 0.9,
+          "precision": 1.0,
+          "recall": 0.9901,
+          "f2": 0.9921,
+          "fpr": 0.0
+        }
+      ],
+      "pornography-2k": [
+        {
+          "tau": 0.1,
+          "precision": 0.9901,
+          "recall": 1.0,
+          "f2": 0.998,
+          "fpr": 0.01
+        },
+        {
+          "tau": 0.2,
+          "precision": 0.9901,
+          "recall": 1.0,
+          "f2": 0.998,
+          "fpr": 0.01
+        },
+        {
+          "tau": 0.3,
+          "precision": 0.9901,
+          "recall": 1.0,
+          "f2": 0.998,
+          "fpr": 0.01
+        },
+        {
+          "tau": 0.4,
+          "precision": 0.9901,
+          "recall": 1.0,
+          "f2": 0.998,
+          "fpr": 0.01
+        },
+        {
+          "tau": 0.5,
+          "precision": 0.9901,
+          "recall": 1.0,
+          "f2": 0.998,
+          "fpr": 0.01
+        },
+        {
+          "tau": 0.6,
+          "precision": 0.9901,
+          "recall": 1.0,
+          "f2": 0.998,
+          "fpr": 0.01
+        },
+        {
+          "tau": 0.7,
+          "precision": 0.9901,
+          "recall": 1.0,
+          "f2": 0.998,
+          "fpr": 0.01
+        },
+        {
+          "tau": 0.8,
+          "precision": 0.9901,
+          "recall": 1.0,
+          "f2": 0.998,
+          "fpr": 0.01
+        },
+        {
+          "tau": 0.9,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f2": 1.0,
+          "fpr": 0.0
+        }
+      ],
+      "xd-violence": [
+        {
+          "tau": 0.1,
+          "precision": 0.5099,
+          "recall": 1.0,
+          "f2": 0.8387,
+          "fpr": 1.0
+        },
+        {
+          "tau": 0.2,
+          "precision": 0.5939,
+          "recall": 1.0,
+          "f2": 0.8797,
+          "fpr": 0.7114
+        },
+        {
+          "tau": 0.3,
+          "precision": 0.7277,
+          "recall": 1.0,
+          "f2": 0.9304,
+          "fpr": 0.3893
+        },
+        {
+          "tau": 0.4,
+          "precision": 0.7673,
+          "recall": 1.0,
+          "f2": 0.9428,
+          "fpr": 0.3154
+        },
+        {
+          "tau": 0.5,
+          "precision": 0.8201,
+          "recall": 1.0,
+          "f2": 0.958,
+          "fpr": 0.2282
+        },
+        {
+          "tau": 0.6,
+          "precision": 0.847,
+          "recall": 1.0,
+          "f2": 0.9651,
+          "fpr": 0.1879
+        },
+        {
+          "tau": 0.7,
+          "precision": 0.8851,
+          "recall": 0.9935,
+          "f2": 0.9698,
+          "fpr": 0.1342
+        },
+        {
+          "tau": 0.8,
+          "precision": 0.9325,
+          "recall": 0.9806,
+          "f2": 0.9706,
+          "fpr": 0.0738
+        },
+        {
+          "tau": 0.9,
+          "precision": 0.9679,
+          "recall": 0.9742,
+          "f2": 0.9729,
+          "fpr": 0.0336
+        }
+      ]
+    },
+    "test": {
+      "disturbed-youtube-kids": [
+        {
+          "tau": 0.1,
+          "precision": 0.5926,
+          "recall": 0.9412,
+          "f2": 0.8421,
+          "fpr": 0.4074
+        },
+        {
+          "tau": 0.2,
+          "precision": 0.5769,
+          "recall": 0.8824,
+          "f2": 0.7979,
+          "fpr": 0.4074
+        },
+        {
+          "tau": 0.3,
+          "precision": 0.6,
+          "recall": 0.8824,
+          "f2": 0.8065,
+          "fpr": 0.3704
+        },
+        {
+          "tau": 0.4,
+          "precision": 0.5652,
+          "recall": 0.7647,
+          "f2": 0.7143,
+          "fpr": 0.3704
+        },
+        {
+          "tau": 0.5,
+          "precision": 0.619,
+          "recall": 0.7647,
+          "f2": 0.7303,
+          "fpr": 0.2963
+        },
+        {
+          "tau": 0.6,
+          "precision": 0.65,
+          "recall": 0.7647,
+          "f2": 0.7386,
+          "fpr": 0.2593
+        },
+        {
+          "tau": 0.7,
+          "precision": 0.65,
+          "recall": 0.7647,
+          "f2": 0.7386,
+          "fpr": 0.2593
+        },
+        {
+          "tau": 0.8,
+          "precision": 0.6842,
+          "recall": 0.7647,
+          "f2": 0.7471,
+          "fpr": 0.2222
+        },
+        {
+          "tau": 0.9,
+          "precision": 0.6471,
+          "recall": 0.6471,
+          "f2": 0.6471,
+          "fpr": 0.2222
+        }
+      ],
+      "elsagate": [
+        {
+          "tau": 0.1,
+          "precision": 0.9458,
+          "recall": 0.8165,
+          "f2": 0.8395,
+          "fpr": 0.0393
+        },
+        {
+          "tau": 0.2,
+          "precision": 0.968,
+          "recall": 0.7626,
+          "f2": 0.7964,
+          "fpr": 0.0211
+        },
+        {
+          "tau": 0.3,
+          "precision": 0.9757,
+          "recall": 0.723,
+          "f2": 0.7625,
+          "fpr": 0.0151
+        },
+        {
+          "tau": 0.4,
+          "precision": 0.9852,
+          "recall": 0.7194,
+          "f2": 0.7605,
+          "fpr": 0.0091
+        },
+        {
+          "tau": 0.5,
+          "precision": 0.9899,
+          "recall": 0.705,
+          "f2": 0.7481,
+          "fpr": 0.006
+        },
+        {
+          "tau": 0.6,
+          "precision": 0.9896,
+          "recall": 0.6871,
+          "f2": 0.7318,
+          "fpr": 0.006
+        },
+        {
+          "tau": 0.7,
+          "precision": 0.9892,
+          "recall": 0.6619,
+          "f2": 0.7088,
+          "fpr": 0.006
+        },
+        {
+          "tau": 0.8,
+          "precision": 0.9891,
+          "recall": 0.6547,
+          "f2": 0.7022,
+          "fpr": 0.006
+        },
+        {
+          "tau": 0.9,
+          "precision": 0.9944,
+          "recall": 0.6439,
+          "f2": 0.6927,
+          "fpr": 0.003
+        }
+      ],
+      "pornography-2k": [
+        {
+          "tau": 0.1,
+          "precision": 0.9901,
+          "recall": 1.0,
+          "f2": 0.998,
+          "fpr": 0.01
+        },
+        {
+          "tau": 0.2,
+          "precision": 0.9901,
+          "recall": 1.0,
+          "f2": 0.998,
+          "fpr": 0.01
+        },
+        {
+          "tau": 0.3,
+          "precision": 0.9901,
+          "recall": 1.0,
+          "f2": 0.998,
+          "fpr": 0.01
+        },
+        {
+          "tau": 0.4,
+          "precision": 0.9901,
+          "recall": 1.0,
+          "f2": 0.998,
+          "fpr": 0.01
+        },
+        {
+          "tau": 0.5,
+          "precision": 0.9901,
+          "recall": 1.0,
+          "f2": 0.998,
+          "fpr": 0.01
+        },
+        {
+          "tau": 0.6,
+          "precision": 0.9901,
+          "recall": 1.0,
+          "f2": 0.998,
+          "fpr": 0.01
+        },
+        {
+          "tau": 0.7,
+          "precision": 0.9901,
+          "recall": 1.0,
+          "f2": 0.998,
+          "fpr": 0.01
+        },
+        {
+          "tau": 0.8,
+          "precision": 0.9901,
+          "recall": 1.0,
+          "f2": 0.998,
+          "fpr": 0.01
+        },
+        {
+          "tau": 0.9,
+          "precision": 0.9901,
+          "recall": 1.0,
+          "f2": 0.998,
+          "fpr": 0.01
+        }
+      ],
+      "xd-violence": [
+        {
+          "tau": 0.1,
+          "precision": 0.625,
+          "recall": 1.0,
+          "f2": 0.8929,
+          "fpr": 1.0
+        },
+        {
+          "tau": 0.2,
+          "precision": 0.7072,
+          "recall": 1.0,
+          "f2": 0.9235,
+          "fpr": 0.69
+        },
+        {
+          "tau": 0.3,
+          "precision": 0.8091,
+          "recall": 1.0,
+          "f2": 0.9549,
+          "fpr": 0.3933
+        },
+        {
+          "tau": 0.4,
+          "precision": 0.8559,
+          "recall": 0.998,
+          "f2": 0.9659,
+          "fpr": 0.28
+        },
+        {
+          "tau": 0.5,
+          "precision": 0.9004,
+          "recall": 0.994,
+          "f2": 0.9737,
+          "fpr": 0.1833
+        },
+        {
+          "tau": 0.6,
+          "precision": 0.9219,
+          "recall": 0.992,
+          "f2": 0.9771,
+          "fpr": 0.14
+        },
+        {
+          "tau": 0.7,
+          "precision": 0.9465,
+          "recall": 0.99,
+          "f2": 0.981,
+          "fpr": 0.0933
+        },
+        {
+          "tau": 0.8,
+          "precision": 0.9704,
+          "recall": 0.984,
+          "f2": 0.9813,
+          "fpr": 0.05
+        },
+        {
+          "tau": 0.9,
+          "precision": 0.9838,
+          "recall": 0.97,
+          "f2": 0.9727,
+          "fpr": 0.0267
+        }
+      ]
+    }
+  },
+  "shortcut_probe": {
+    "status": "skipped_in_eval_checkpoint_mode"
+  },
+  "xd_window_level": null,
+  "ablation_L": []
+}

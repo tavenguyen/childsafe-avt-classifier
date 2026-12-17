@@ -1,0 +1,68 @@
+{
+  "temperature": {
+    "violence": 0.8185,
+    "disturbing": 0.5168,
+    "nsfw": 0.2675
+  },
+  "tau": {
+    "violence": 0.62,
+    "disturbing": 0.18,
+    "nsfw": 0.88
+  },
+  "tau_med": {
+    "violence": 0.0926,
+    "disturbing": 0.05,
+    "nsfw": 0.05
+  },
+  "tau_high": {
+    "violence": 0.6578,
+    "disturbing": 0.4994,
+    "nsfw": 0.0636
+  },
+  "max_fpr": 0.1,
+  "q_med": 0.97,
+  "q_high": 0.995,
+  "domain_calibration": true,
+  "tau_by_domain": {
+    "violence": {
+      "animation": 0.62,
+      "live_action": 0.62
+    },
+    "disturbing": {
+      "animation": 0.08,
+      "live_action": 0.18
+    },
+    "nsfw": {
+      "animation": 0.88,
+      "live_action": 0.88
+    }
+  },
+  "tau_med_by_domain": {
+    "violence": {
+      "animation": 0.31,
+      "live_action": 0.31
+    },
+    "disturbing": {
+      "animation": 0.1,
+      "live_action": 0.1009
+    },
+    "nsfw": {
+      "animation": 0.44,
+      "live_action": 0.44
+    }
+  },
+  "tau_high_by_domain": {
+    "violence": {
+      "animation": 0.6578,
+      "live_action": 0.6578
+    },
+    "disturbing": {
+      "animation": 0.1,
+      "live_action": 0.8077
+    },
+    "nsfw": {
+      "animation": 0.88,
+      "live_action": 0.88
+    }
+  }
+}

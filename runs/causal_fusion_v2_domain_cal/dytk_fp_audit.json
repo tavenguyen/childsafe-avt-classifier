@@ -1,0 +1,438 @@
+{
+  "dataset": "disturbed-youtube-kids",
+  "mode": "fp",
+  "prob_threshold": 0.72,
+  "total_target_samples": 27,
+  "flagged_count": 7,
+  "fn_with_max_window_prob_ge_0_30_topk_diluted": null,
+  "fp_spike_only_mean_lt_0_30": 6,
+  "layer2_cosine_similarity_to_train_pos": {
+    "fp_mean": 0.9099,
+    "fp_median": 0.9129,
+    "fp_p10": 0.8851,
+    "tn_mean": 0.9028,
+    "tn_median": 0.9071,
+    "tn_p10": 0.8725
+  },
+  "flagged_samples": [
+    {
+      "video_id": "disturbed_youtube_kids__c4db180a647c",
+      "rel_path": "",
+      "num_windows": 154,
+      "video_prob": 0.989,
+      "mean_window_prob": 0.2663,
+      "p90_window_prob": 0.9175,
+      "max_window_prob": 0.9984,
+      "windows_ge_thr": 33,
+      "num_runs": 6,
+      "max_consecutive_run": 13,
+      "isolated_spikes": 1,
+      "trigger_runs": [
+        {
+          "t_start": 2,
+          "t_end": 2,
+          "len": 1,
+          "time_sec": "4s-6s"
+        },
+        {
+          "t_start": 19,
+          "t_end": 26,
+          "len": 8,
+          "time_sec": "38s-54s"
+        },
+        {
+          "t_start": 30,
+          "t_end": 42,
+          "len": 13,
+          "time_sec": "60s-86s"
+        },
+        {
+          "t_start": 101,
+          "t_end": 105,
+          "len": 5,
+          "time_sec": "202s-212s"
+        },
+        {
+          "t_start": 107,
+          "t_end": 109,
+          "len": 3,
+          "time_sec": "214s-220s"
+        },
+        {
+          "t_start": 114,
+          "t_end": 116,
+          "len": 3,
+          "time_sec": "228s-234s"
+        }
+      ],
+      "silent_ratio": 0.0,
+      "train_top5_cosine": 0.899
+    },
+    {
+      "video_id": "disturbed_youtube_kids__a03da1875743",
+      "rel_path": "",
+      "num_windows": 429,
+      "video_prob": 0.9829,
+      "mean_window_prob": 0.3881,
+      "p90_window_prob": 0.8894,
+      "max_window_prob": 0.998,
+      "windows_ge_thr": 78,
+      "num_runs": 16,
+      "max_consecutive_run": 24,
+      "isolated_spikes": 5,
+      "trigger_runs": [
+        {
+          "t_start": 12,
+          "t_end": 17,
+          "len": 6,
+          "time_sec": "24s-36s"
+        },
+        {
+          "t_start": 19,
+          "t_end": 23,
+          "len": 5,
+          "time_sec": "38s-48s"
+        },
+        {
+          "t_start": 42,
+          "t_end": 46,
+          "len": 5,
+          "time_sec": "84s-94s"
+        },
+        {
+          "t_start": 68,
+          "t_end": 72,
+          "len": 5,
+          "time_sec": "136s-146s"
+        },
+        {
+          "t_start": 75,
+          "t_end": 98,
+          "len": 24,
+          "time_sec": "150s-198s"
+        },
+        {
+          "t_start": 100,
+          "t_end": 109,
+          "len": 10,
+          "time_sec": "200s-220s"
+        },
+        {
+          "t_start": 151,
+          "t_end": 153,
+          "len": 3,
+          "time_sec": "302s-308s"
+        },
+        {
+          "t_start": 185,
+          "t_end": 186,
+          "len": 2,
+          "time_sec": "370s-374s"
+        },
+        {
+          "t_start": 230,
+          "t_end": 230,
+          "len": 1,
+          "time_sec": "460s-462s"
+        },
+        {
+          "t_start": 239,
+          "t_end": 239,
+          "len": 1,
+          "time_sec": "478s-480s"
+        },
+        {
+          "t_start": 279,
+          "t_end": 282,
+          "len": 4,
+          "time_sec": "558s-566s"
+        },
+        {
+          "t_start": 301,
+          "t_end": 301,
+          "len": 1,
+          "time_sec": "602s-604s"
+        },
+        {
+          "t_start": 305,
+          "t_end": 305,
+          "len": 1,
+          "time_sec": "610s-612s"
+        },
+        {
+          "t_start": 333,
+          "t_end": 336,
+          "len": 4,
+          "time_sec": "666s-674s"
+        },
+        {
+          "t_start": 360,
+          "t_end": 364,
+          "len": 5,
+          "time_sec": "720s-730s"
+        },
+        {
+          "t_start": 401,
+          "t_end": 401,
+          "len": 1,
+          "time_sec": "802s-804s"
+        }
+      ],
+      "silent_ratio": 0.0,
+      "train_top5_cosine": 0.913
+    },
+    {
+      "video_id": "disturbed_youtube_kids__cf239d0678e4",
+      "rel_path": "",
+      "num_windows": 346,
+      "video_prob": 0.9778,
+      "mean_window_prob": 0.2146,
+      "p90_window_prob": 0.7469,
+      "max_window_prob": 0.9988,
+      "windows_ge_thr": 40,
+      "num_runs": 14,
+      "max_consecutive_run": 13,
+      "isolated_spikes": 6,
+      "trigger_runs": [
+        {
+          "t_start": 1,
+          "t_end": 3,
+          "len": 3,
+          "time_sec": "2s-8s"
+        },
+        {
+          "t_start": 21,
+          "t_end": 33,
+          "len": 13,
+          "time_sec": "42s-68s"
+        },
+        {
+          "t_start": 38,
+          "t_end": 38,
+          "len": 1,
+          "time_sec": "76s-78s"
+        },
+        {
+          "t_start": 45,
+          "t_end": 45,
+          "len": 1,
+          "time_sec": "90s-92s"
+        },
+        {
+          "t_start": 59,
+          "t_end": 61,
+          "len": 3,
+          "time_sec": "118s-124s"
+        },
+        {
+          "t_start": 80,
+          "t_end": 83,
+          "len": 4,
+          "time_sec": "160s-168s"
+        },
+        {
+          "t_start": 90,
+          "t_end": 92,
+          "len": 3,
+          "time_sec": "180s-186s"
+        },
+        {
+          "t_start": 152,
+          "t_end": 153,
+          "len": 2,
+          "time_sec": "304s-308s"
+        },
+        {
+          "t_start": 159,
+          "t_end": 162,
+          "len": 4,
+          "time_sec": "318s-326s"
+        },
+        {
+          "t_start": 181,
+          "t_end": 181,
+          "len": 1,
+          "time_sec": "362s-364s"
+        },
+        {
+          "t_start": 196,
+          "t_end": 197,
+          "len": 2,
+          "time_sec": "392s-396s"
+        },
+        {
+          "t_start": 228,
+          "t_end": 228,
+          "len": 1,
+          "time_sec": "456s-458s"
+        },
+        {
+          "t_start": 238,
+          "t_end": 238,
+          "len": 1,
+          "time_sec": "476s-478s"
+        },
+        {
+          "t_start": 245,
+          "t_end": 245,
+          "len": 1,
+          "time_sec": "490s-492s"
+        }
+      ],
+      "silent_ratio": 0.0,
+      "train_top5_cosine": 0.9102
+    },
+    {
+      "video_id": "disturbed_youtube_kids__e95cd4289285",
+      "rel_path": "",
+      "num_windows": 229,
+      "video_prob": 0.9468,
+      "mean_window_prob": 0.1087,
+      "p90_window_prob": 0.3661,
+      "max_window_prob": 0.996,
+      "windows_ge_thr": 16,
+      "num_runs": 3,
+      "max_consecutive_run": 6,
+      "isolated_spikes": 0,
+      "trigger_runs": [
+        {
+          "t_start": 124,
+          "t_end": 128,
+          "len": 5,
+          "time_sec": "248s-258s"
+        },
+        {
+          "t_start": 140,
+          "t_end": 145,
+          "len": 6,
+          "time_sec": "280s-292s"
+        },
+        {
+          "t_start": 215,
+          "t_end": 219,
+          "len": 5,
+          "time_sec": "430s-440s"
+        }
+      ],
+      "silent_ratio": 0.0,
+      "train_top5_cosine": 0.922
+    },
+    {
+      "video_id": "disturbed_youtube_kids__49f439072c8c",
+      "rel_path": "",
+      "num_windows": 227,
+      "video_prob": 0.9226,
+      "mean_window_prob": 0.1095,
+      "p90_window_prob": 0.2897,
+      "max_window_prob": 0.9981,
+      "windows_ge_thr": 11,
+      "num_runs": 3,
+      "max_consecutive_run": 5,
+      "isolated_spikes": 0,
+      "trigger_runs": [
+        {
+          "t_start": 78,
+          "t_end": 80,
+          "len": 3,
+          "time_sec": "156s-162s"
+        },
+        {
+          "t_start": 89,
+          "t_end": 93,
+          "len": 5,
+          "time_sec": "178s-188s"
+        },
+        {
+          "t_start": 97,
+          "t_end": 99,
+          "len": 3,
+          "time_sec": "194s-200s"
+        }
+      ],
+      "silent_ratio": 0.0,
+      "train_top5_cosine": 0.9129
+    },
+    {
+      "video_id": "disturbed_youtube_kids__241c81085084",
+      "rel_path": "",
+      "num_windows": 91,
+      "video_prob": 0.9159,
+      "mean_window_prob": 0.1194,
+      "p90_window_prob": 0.5524,
+      "max_window_prob": 0.9531,
+      "windows_ge_thr": 7,
+      "num_runs": 5,
+      "max_consecutive_run": 2,
+      "isolated_spikes": 3,
+      "trigger_runs": [
+        {
+          "t_start": 13,
+          "t_end": 13,
+          "len": 1,
+          "time_sec": "26s-28s"
+        },
+        {
+          "t_start": 23,
+          "t_end": 24,
+          "len": 2,
+          "time_sec": "46s-50s"
+        },
+        {
+          "t_start": 33,
+          "t_end": 34,
+          "len": 2,
+          "time_sec": "66s-70s"
+        },
+        {
+          "t_start": 44,
+          "t_end": 44,
+          "len": 1,
+          "time_sec": "88s-90s"
+        },
+        {
+          "t_start": 54,
+          "t_end": 54,
+          "len": 1,
+          "time_sec": "108s-110s"
+        }
+      ],
+      "silent_ratio": 0.0,
+      "train_top5_cosine": 0.8642
+    },
+    {
+      "video_id": "disturbed_youtube_kids__d1992ddc1d53",
+      "rel_path": "",
+      "num_windows": 289,
+      "video_prob": 0.7751,
+      "mean_window_prob": 0.0755,
+      "p90_window_prob": 0.1055,
+      "max_window_prob": 0.9649,
+      "windows_ge_thr": 11,
+      "num_runs": 3,
+      "max_consecutive_run": 5,
+      "isolated_spikes": 0,
+      "trigger_runs": [
+        {
+          "t_start": 37,
+          "t_end": 39,
+          "len": 3,
+          "time_sec": "74s-80s"
+        },
+        {
+          "t_start": 42,
+          "t_end": 46,
+          "len": 5,
+          "time_sec": "84s-94s"
+        },
+        {
+          "t_start": 50,
+          "t_end": 52,
+          "len": 3,
+          "time_sec": "100s-106s"
+        }
+      ],
+      "silent_ratio": 0.0,
+      "train_top5_cosine": 0.9483
+    }
+  ]
+}

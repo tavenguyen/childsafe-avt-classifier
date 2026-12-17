@@ -351,5 +351,16 @@ Trích xuất lưới 6 khung hình đúng tại các mốc giây kích hoạt c
 
 - Nhận xét: Tăng ngữ cảnh từ `L = 4` lên `L = 32` (`64s`) giúp phân biệt tốt hơn các tình huống dài trên `disturbed-youtube-kids` (`PR-AUC: 0.7902 → 0.8198`, `FPR: 0.1852 → 0.1481` chỉ còn `4 / 27` ca, giữ nguyên `Recall = 0.7647`) trong khi giữ nguyên `Macro PR-AUC = 0.9891`.
 
-### 10.6 Kết luận Chốt Mô hình
+### 10.6 Phân tích 5 ca FP còn lại trên DYTK (`tau = 0.18`) & Hạn chế / Hướng phát triển
+
+Soi `dytk_fp_audit.json` trên `causal_fusion_v3` (`5 / 27` ca, `FPR = 0.1852`, cả 5/5 đều là `spike-only` với `mean_wp <= 0.1127`):
+- **3/7 ca của `v2` đã thoát sạch dưới `0.18`:** `SZ_14E7Hds8.mp4` (`a03da1875743`), `uSdYZLZdaJM.mp4` (`e95cd4289285`), `HNj_BK9PAhc.mp4` (`49f439072c8c`).
+- **3 ca cũ giảm điểm mạnh nhưng còn vượt `0.18`:** `BvxibknSOHA.mp4` (`0.9778 → 0.2553`, thoát hoàn toàn ở `L = 32` hoặc `tau = 0.30`), `rISn456K8XM.mp4` (`0.9890 → 0.6707`), `vZpbApjC4Eo.mp4` (`0.9159 → 0.5883`).
+- **1 ca tăng điểm:** `BYp1HYJd4N0.mp4` (`0.7751 → 0.9327`, cụm `70s–110s`, `T = 289`).
+- **1 ca mới do ngưỡng hạ xuống `0.18` (`IY6fqQws6OU.mp4`, `ac369905ae3f`):** Video tổng hợp dài **~3 giờ (`10779.5s`, $T = 5389$ cửa sổ)**, `mean_wp = 0.0491` rất sạch nhưng bị một cụm cục bộ quanh `5518s–5792s` kéo điểm Top-K lên `0.4678`.
+- **Hạn chế & Hướng phát triển:**
+  1. **Không tiếp tục lặp chỉnh train chỉ để xóa 4–5 ca test lẻ:** Cỡ mẫu âm tính `test` của DYTK nhỏ (`27` video) và mô hình vẫn giữ `Recall = 0.7647`; ép thêm dễ gây *test-set adaptive overfitting* và làm tụt Recall trên cảnh trẻ khóc/prank thật.
+  2. **Chuẩn hóa gộp theo thời lượng dài (Video-level Aggregation):** Với video tổng hợp hàng giờ ($T > 1000$) như `IY6fqQws6OU.mp4`, `mil_topk_pooling(q=16)` lấy trung bình tới $\sim 337$ cửa sổ cao nhất nhưng lại dễ bị vài phân đoạn `5–10` phút kéo điểm; hướng phát triển là tách/phân đoạn theo cảnh (*scene/chapter-level*) hoặc bổ sung ràng buộc mật độ cụm liên tiếp khi suy luận thời gian thực.
+
+### 10.7 Kết luận Chốt Mô hình
 - **`causal_fusion_v3`** là phiên bản toàn diện nhất để chốt làm mô hình chính cho đồ án (`Macro PR-AUC = 0.9891`, `Macro F2 = 0.9530`, `cross_domain_fpr` trên cả 3 tập lớn đều $\le 2\%$, `DYTK FPR` giảm từ `25,93%` xuống `18,52%` ở `tau = 0.18` và `14,81%` ở `tau = 0.30` hoặc `L = 32` mà vẫn giữ nguyên `Recall = 0.7647`, đồng thời `elsagate` đạt `PR-AUC = 0.9793`, `Recall = 0.8777`).
