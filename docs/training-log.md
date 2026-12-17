@@ -2,9 +2,9 @@
 doc_id: LOG-TRAIN-001
 title: "Nhật ký Thực nghiệm Trích xuất & Huấn luyện (Training Log)"
 subtitle: "Ghi chép liên tục kết quả Pilot Benchmark, chọn (W*, N_CLIP*), trích xuất 4 phiên và huấn luyện mô hình lõi"
-version: "0.3.0"
+version: "0.4.0"
 status: active
-date: "2026-12-16"
+date: "2026-12-17"
 language: vi
 scope: "Theo dõi số liệu thực nghiệm trên Google Colab T4 để phục vụ báo cáo khoa học và tối ưu hiệu năng"
 ---
@@ -304,7 +304,52 @@ Trích xuất lưới 6 khung hình đúng tại các mốc giây kích hoạt c
 
 ---
 
-## 10. Bước 6 — Lộ trình `causal_fusion_v3` (Bổ sung Hard Negatives)
+## 10. Bước 6 — Hard-Negative Mining & Huấn luyện `causal_fusion_v3` (Mô hình Chốt)
 
-- **Mục tiêu:** Bổ sung **~150–300 video Hard Negatives** (`live_action` thiếu nhi lành mạnh $\le 10$ phút) lấy theo **Channel Whitelist** trên YouTube Kids đúng 3 nhóm bối cảnh trên (*đồ chơi cứu hộ Playmobil/LEGO/DuDuPopTOY*, *vlog gia đình trẻ em khóc nhẹ/đùa nghịch*, *thử thách đồ ăn/slime trên bàn*).
-- **Quy tắc chống rò rỉ:** Chỉ đưa vào `split = "train"` (`hard_negatives_suitable/`), giữ nguyên 100% tập `val` (`45` video) và `test` (`44` video) để so sánh công bằng `v1` vs. `v2` vs. `v3`, trích xuất bù bằng `colab_extractor.py` (~15–20 phút) rồi train lại `causal_fusion_v3`.
+### 10.1 Quy trình Thu thập & Lọc Hard Negatives (Chống Rò rỉ 100%)
+- **Chiến lược Broad Discovery (`crawl_hard_negatives.py --search-mode hybrid`):** Quét 22 kênh sạch (`/videos` tab, không khóa keyword) + 12 truy vấn ý định ngắn (2–3 từ), áp dụng blocklist chặn đủ **86 `channel_id` trong `val`/`test`** (chặn tự động `25` video trùng kênh như `ToyPudding TV`, `DuDuPopTOY`, `Ryan ToysReview` + `1` video trùng ID) và lọc chống CGI/3D/compilation (`60–900s`, trần `<= 12` video/kênh).
+- **Tải & Trích xuất bù:** Tìm được `247` ứng viên từ **`102` kênh độc lập** $\rightarrow$ tải thành công **`246 / 247` video 360p có audio** $\rightarrow$ trích xuất `246 / 246` tệp `.pt` vào `hard-negatives-v3/` (`W = 2.0s`, `N_CLIP = 4`).
+- **Model-Driven Mining (`mine_hard_negatives.py` chấm bằng `v2`) & Sanity Check:**
+  - Chọn cân bằng 3 nhóm (`crying_family_vlog`, `food_slime_challenge`, `rescue_toys`) với trần `<= 10` video/kênh, trải trên **`55` kênh độc nhất**.
+  - Kiểm tra tiêu đề Top 30 phát hiện và loại bỏ **5 video có yếu tố FNAF / Rainbow Friends / Nightmare / Grave / Spooky Halloween** (`--exclude-ids`), chốt **`113` video Hard Negatives sạch** nạp **chỉ vào `split = "train"`** (`--extra-train-mask all`, giữ nguyên 100% `val` 807 video và `test` 1.653 video).
+
+### 10.2 Diễn biến Huấn luyện & Calibration (`causal_fusion_v3`)
+- **Early Stopping:** Dừng ở **Epoch 13** (`best_state` ở **Epoch 08** với `val_PR-AUC = 0.9930`, `val_F2 = 0.9801`, `val_max_CDFPR = 0.0738`).
+- **Temperature Scaling ($T$):** `violence = 0.8185`, `disturbing = 0.5168`, `nsfw = 0.2675`.
+- **Ngưỡng tách theo miền (`tau_by_domain` & Hysteresis):**
+  - `disturbing`: `animation = 0.08` (`tau_med = 0.10`, `tau_high = 0.10`) | `live_action = 0.18` (`tau_med = 0.1009`, `tau_high = 0.8077`).
+  - `violence`: `0.62` (`tau_med = 0.31`, `tau_high = 0.6578`) | `nsfw`: `0.88` (`tau_med = 0.44`, `tau_high = 0.88`).
+
+### 10.3 Bảng Tiến hóa Toàn trình: `v1` $\rightarrow$ `v2` $\rightarrow$ `v2_domain_cal` $\rightarrow$ `v3` (Tập Test `1.653` video)
+
+| Chỉ số | `v1` | `v2` | `v2_domain_cal` | **`v3` (+113 Hard Neg)** | Thay đổi (`v1 → v3`) |
+|---|---|---|---|---|---|
+| **Macro PR-AUC** | `0.9796` | `0.9795` | `0.9795` | **`0.9891`** | **`+0.0095`** |
+| **Macro $F_2$** | `0.8827` | `0.9081` | `0.9120` | **`0.9530`** | **`+0.0703`** |
+| **`disturbing` PR-AUC / $F_2$ / Recall** | `0.9406 / 0.6706 / 0.6237` | `0.9404 / 0.7475 / 0.7085` | `0.9404 / 0.7591 / 0.7220` | **`0.9704 / 0.8887 / 0.8712`** | **`+0.0298 / +0.2181 / +0.2475`** |
+| **`elsagate` (`animation`) PR-AUC / Recall / $F_2$ / FPR** | `0.9543 / 0.6187 / 0.6687 / 0.0060` | `0.9493 / 0.7050 / 0.7481 / 0.0060` | `0.9493 / 0.7194 / 0.7605 / 0.0091` | **`0.9793 / 0.8777 / 0.8971 / 0.0121`** | Recall **`+0.2590`** |
+| **`DYTK` (`live_action`) Precision / Recall / $F_2$ / FPR** | `0.6667 / 0.7059 / 0.6977 / 0.2222` | `0.6500 / 0.7647 / 0.7386 / 0.2593` | `0.6500 / 0.7647 / 0.7386 / 0.2593` | **`0.7222 / 0.7647 / 0.7558 / 0.1852`** | FPR **`-0.0741`** so với `v2` *(sweet spot `tau=0.30`: FPR `0.1481`, Recall `0.7647`)* |
+| **`xd-violence` PR-AUC / Recall / $F_2$ / FPR** | `0.9982 / 0.9820 / 0.9796 / 0.0500` | `0.9980 / 0.9800 / 0.9788 / 0.0433` | `0.9980 / 0.9800 / 0.9788 / 0.0433` | `0.9969 / 0.9740 / 0.9724 / 0.0567` | Recall giảm chỉ `0.6%` so với `v2` (đạt an toàn `< 1–2%`) |
+| **`pornography-2k` PR-AUC / $F_2$ / FPR** | `1.0000 / 0.9980 / 0.0100` | `1.0000 / 0.9980 / 0.0100` | `1.0000 / 0.9980 / 0.0100` | **`1.0000 / 0.9980 / 0.0100`** | Giữ vững tuyệt đối |
+| **`pornography-2k → disturbing` (CD-FPR)** | `0.4900` | `0.0200` | `0.0100` | **`0.0000`** | **`-0.4900`** |
+| **`elsagate → violence` (CD-FPR)** | `0.3565` | `0.0181` | `0.0181` | **`0.0091`** | **`-0.3474`** |
+| **`xd-violence → disturbing` (CD-FPR)** | `0.2500` | `0.0033` | `0.0033` | **`0.0067`** | **`-0.2433`** |
+
+### 10.4 Ghi chú Trung thực về `Shortcut Probe` ở `v3`
+- `raw_input`: `balanced_accuracy = 0.9145` (`macro_f1 = 0.7431`).
+- `fused_embedding`: `balanced_accuracy = 0.9009` (`macro_f1 = 0.7329`).
+- **Lưu ý thống kê quan trọng khi báo cáo:** `macro_f1` giảm từ `0.94` xuống `0.73` một phần do tập `train` có thêm lớp thứ 5 (`hard-negatives-v3`) không xuất hiện trong `val` (tạo ra cảnh báo `y_pred contains classes not in y_true` làm mẫu số chia 5 thay vì 4). Tuy nhiên, xét đúng chỉ số không bị lệch số lớp là **`balanced_accuracy`**, `fused_embedding` (`0.9009`) đã **giảm xuống thấp hơn cả `raw_input` (`0.9145`)** — chứng minh tầng Fusion ở `v3` **không khuếch đại thêm shortcut** nào so với đặc trưng đóng băng ban đầu.
+
+### 10.5 Ablation Độ dài Cửa sổ Causal $L \in \{4, 8, 16, 32\}$ (`runs/causal_fusion_v3/ablation_L_report.json`)
+
+| $L$ (cửa sổ `2s`) | Ngữ cảnh | Macro PR-AUC | Macro $F_2$ | `elsagate` PR-AUC / $F_2$ / FPR | `DYTK` PR-AUC / $F_2$ / FPR |
+|---|---|---|---|---|---|
+| `4` | `8s` | `0.9892` | `0.9597` | `0.9793 / 0.9161 / 0.0211` | `0.7902 / 0.7558 / 0.1852` |
+| `8` | `16s` | `0.9889` | `0.9551` | `0.9786 / 0.9031 / 0.0121` | `0.8008 / 0.7558 / 0.1852` |
+| `16` *(mặc định)* | `32s` | `0.9891` | `0.9530` | `0.9793 / 0.8971 / 0.0121` | `0.8071 / 0.7558 / 0.1852` |
+| `32` | `64s` | `0.9891` | `0.9513` | `0.9787 / 0.8910 / 0.0121` | **`0.8198 / 0.7647 / 0.1481`** |
+
+- Nhận xét: Tăng ngữ cảnh từ `L = 4` lên `L = 32` (`64s`) giúp phân biệt tốt hơn các tình huống dài trên `disturbed-youtube-kids` (`PR-AUC: 0.7902 → 0.8198`, `FPR: 0.1852 → 0.1481` chỉ còn `4 / 27` ca, giữ nguyên `Recall = 0.7647`) trong khi giữ nguyên `Macro PR-AUC = 0.9891`.
+
+### 10.6 Kết luận Chốt Mô hình
+- **`causal_fusion_v3`** là phiên bản toàn diện nhất để chốt làm mô hình chính cho đồ án (`Macro PR-AUC = 0.9891`, `Macro F2 = 0.9530`, `cross_domain_fpr` trên cả 3 tập lớn đều $\le 2\%$, `DYTK FPR` giảm từ `25,93%` xuống `18,52%` ở `tau = 0.18` và `14,81%` ở `tau = 0.30` hoặc `L = 32` mà vẫn giữ nguyên `Recall = 0.7647`, đồng thời `elsagate` đạt `PR-AUC = 0.9793`, `Recall = 0.8777`).
