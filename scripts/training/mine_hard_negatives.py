@@ -44,7 +44,7 @@ def select_hard_negatives(
     min_per_group: int = 35,
     min_prob: float = 0.10,
     fallback_min_prob: float = 0.05,
-    max_per_channel: int = 15,
+    max_per_channel: int = 10,
     exclude_ids: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     """Select group-balanced Hard Negatives with creator cap and soft per-group fallback."""
@@ -182,9 +182,11 @@ def run_mining(args: argparse.Namespace) -> dict[str, Any]:
     (args.out_dir / "selected_ids.json").write_text(
         json.dumps(selected_ids, indent=2, ensure_ascii=False), encoding="utf-8"
     )
+    unique_creators = len({str(r["creator_key"]) for r in selected})
     report = {
         "total_candidates_scored": len(scored_rows),
         "total_selected": len(selected),
+        "unique_creators": unique_creators,
         "min_prob": args.min_prob,
         "fallback_min_prob": args.fallback_min_prob,
         "max_per_channel": args.max_per_channel,
@@ -195,7 +197,10 @@ def run_mining(args: argparse.Namespace) -> dict[str, Any]:
         json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8"
     )
 
-    print(f"=== HARD-NEGATIVE MINING REPORT (scored={len(scored_rows)}, selected={len(selected)}) ===")
+    print(
+        f"=== HARD-NEGATIVE MINING REPORT (scored={len(scored_rows)}, "
+        f"selected={len(selected)}, unique_creators={unique_creators}) ==="
+    )
     print("Group breakdown:")
     for gname, st in group_stats.items():
         warn = " [WARN: < min_per_group]" if st["below_min_per_group"] else ""
@@ -205,9 +210,9 @@ def run_mining(args: argparse.Namespace) -> dict[str, Any]:
             f">={args.fallback_min_prob:.2f}: {st['ge_fallback_min_prob']:>3} | selected={st['selected']:>3}{fb}{warn}"
         )
 
-    print("\nTop 20 Selected Hard Negatives (Sanity Check Title/URL):")
+    print("\nTop 30 Selected Hard Negatives (Sanity Check Title/URL):")
     print("  video_id                     | group                 | vid_p  | max_wp | channel | title | url")
-    for r in selected[:20]:
+    for r in selected[:30]:
         print(
             f"  {r['video_id']:<28} | {r['group']:<21} | {r['vid_p']:.4f} | {r['max_wp']:.4f} | "
             f"{r['channel'][:18]:<18} | {r['title'][:40]} | {r['url']}"
@@ -227,7 +232,7 @@ def main() -> None:
     parser.add_argument("--min-per-group", type=int, default=35)
     parser.add_argument("--min-prob", type=float, default=0.10)
     parser.add_argument("--fallback-min-prob", type=float, default=0.05)
-    parser.add_argument("--max-per-channel", type=int, default=15)
+    parser.add_argument("--max-per-channel", type=int, default=10)
     parser.add_argument("--exclude-ids", nargs="*", default=[])
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--mil-q", type=int, default=16)

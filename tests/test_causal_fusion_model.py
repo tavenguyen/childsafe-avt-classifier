@@ -12,7 +12,7 @@ import pytest
 import torch
 from safetensors.torch import load_file
 
-from scripts.crawl_hard_negatives import evaluate_candidate
+from scripts.crawl_hard_negatives import DEFAULT_SWEEP_CHANNELS, evaluate_candidate, parse_iso8601_duration
 from scripts.training import FEATURE_DIM, N_CLIP_FRAME_INDICES
 from scripts.training.audit_extracted_pts import audit_pt_directory
 from scripts.training.benchmark_w_nclip import (
@@ -625,16 +625,32 @@ def test_crawl_filters_fail_closed_cgi_and_channel_cap() -> None:
         )[1]
         == "excluded_keyword"
     )
-    counts = {"cluster_diana_family": 25}
+    counts = {"cluster_diana_family": 12}
     assert (
         evaluate_candidate(
             {"id": "v2", "channel_id": "UC_DIANA2", "channel": "Diana and Roma EN", "title": "Pretend Play", "duration": 180},
             blocklist,
             channel_counts=counts,
-            max_per_channel=25,
+            max_per_channel=12,
         )[1]
         == "channel_cap_reached"
     )
+    assert (
+        evaluate_candidate(
+            {"id": "v3", "channel_id": "UC_X", "channel": "X", "title": "A | B | C | D", "duration": 200},
+            blocklist,
+        )[1]
+        == "multi_segment_compilation"
+    )
+    assert (
+        evaluate_candidate(
+            {"id": "v4", "channel_id": "UC_X", "channel": "X", "title": "Best of Nursery Rhymes", "duration": 200},
+            blocklist,
+        )[1]
+        == "excluded_keyword"
+    )
+    assert sum(len(v) for v in DEFAULT_SWEEP_CHANNELS.values()) >= 20
+    assert parse_iso8601_duration("PT5M12S") == 312.0
 
 
 def test_mine_hard_negatives_group_balance_and_channel_cap() -> None:
