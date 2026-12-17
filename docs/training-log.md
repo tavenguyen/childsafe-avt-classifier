@@ -188,6 +188,40 @@ scope: "Theo dõi số liệu thực nghiệm trên Google Colab T4 để phục
 
 ---
 
-## 7. Bước 5 — Tách 2 Ngưỡng Cắt Theo Miền (`causal_fusion_v2_domain_cal`, Chờ thực nghiệm)
+## 7. Bước 5 — Tách 2 Ngưỡng Cắt Theo Miền (`causal_fusion_v2_domain_cal`)
 
-- *Áp dụng Hướng 1 (chạy `--eval-checkpoint` + `--domain-calibration` trên `causal_fusion_v2/best_model_fp32.safetensors`, ~20s không train lại) với ràng buộc `max_dataset_fpr <= max_fpr` theo từng dataset và xuất bảng `threshold_sweep` (`0.10 → 0.90`) cho `disturbed-youtube-kids` và `elsagate`.*
+- **Ngày chạy:** 2026-12-17 (`--eval-checkpoint` trên `causal_fusion_v2/best_model_fp32.safetensors`, `--domain-calibration --calibrate-cross-domain-fpr --max-fpr 0.10`, không cần train lại).
+- **Temperature Scaling ($T$):** `violence = 1.0611`, `disturbing = 0.4349`, `nsfw = 0.2500`.
+- **Ngưỡng tách theo miền (`tau_by_domain` & Hysteresis):**
+  - `disturbing`: `animation = 0.43` (`tau_med = 0.215`, `tau_high = 0.43`) | `live_action = 0.72` (`tau_med = 0.36`, `tau_high = 0.7482`).
+  - `violence`: `0.83` (`tau_med = 0.415`, `tau_high = 0.83`) | `nsfw`: `0.89` (`tau_med = 0.445`, `tau_high = 0.89`).
+
+### 7.1 So sánh `v1` vs. `v2` vs. `v2_domain_cal` trên Tập Test (`1.653` video)
+
+| Chỉ số | `v1` | `v2` | `v2_domain_cal` |
+|---|---|---|---|
+| **Macro PR-AUC** | `0.9796` | `0.9795` | `0.9795` |
+| **Macro $F_2$** | `0.8827` | `0.9081` | **`0.9120`** |
+| `disturbing` Recall / $F_2$ / Precision | `0.6237 / 0.6706 / 0.9583` | `0.7085 / 0.7475 / 0.9587` | **`0.7220 / 0.7591`** `/ 0.9552` |
+| `elsagate` (`animation`) Recall / $F_2$ / FPR | `0.6187 / 0.6687 / 0.0060` | `0.7050 / 0.7481 / 0.0060` | **`0.7194 / 0.7605`** `/ 0.0091` |
+| `disturbed-youtube-kids` (`live_action`) Recall / $F_2$ / FPR | `0.7059 / 0.6977 / 0.2222` | `0.7647 / 0.7386 / 0.2593` | `0.7647 / 0.7386 / 0.2593` |
+| `pornography-2k` `pred_disturbing_on_safe` | `0.4900` | `0.0200` | **`0.0100`** |
+
+### 7.2 Bảng Quét Ngưỡng (`threshold_sweep`) trên `val` vs. `test`
+
+| $\tau$ | `[val] DYTK` (Recall / FPR) | `[test] DYTK` (Recall / FPR) | `[val] Elsagate` (Recall / FPR) | `[test] Elsagate` (Recall / $F_2$ / FPR) |
+|---|---|---|---|---|
+| `0.10` | `0.8333 / 0.4815` | `0.9412 / 0.4074` | `0.9901 / 0.0318` | **`0.8165 / 0.8395 / 0.0393`** |
+| `0.20` | `0.8333 / 0.3333` | `0.8824 / 0.4074` | `0.9901 / 0.0127` | `0.7626 / 0.7964 / 0.0211` |
+| `0.30` | `0.8333 / 0.2593` | `0.8824 / 0.3704` | `0.9901 / 0.0064` | `0.7230 / 0.7625 / 0.0151` |
+| `0.40` | `0.8333 / 0.1481` | `0.7647 / 0.3704` | `0.9901 / 0.0064` | `0.7194 / 0.7605 / 0.0091` |
+| `0.50` | `0.8333 / 0.1481` | `0.7647 / 0.2963` | `0.9901 / 0.0000` | `0.7050 / 0.7481 / 0.0060` |
+| `0.60` | `0.7778 / 0.1111` | `0.7647 / 0.2593` | `0.9901 / 0.0000` | `0.6871 / 0.7318 / 0.0060` |
+| `0.70` | `0.7222 / 0.0741` | `0.7647 / 0.2593` | `0.9901 / 0.0000` | `0.6619 / 0.7088 / 0.0060` |
+| `0.80` | `0.7222 / 0.0370` | `0.7647 / 0.2222` | `0.9901 / 0.0000` | `0.6547 / 0.7022 / 0.0060` |
+| `0.90` | `0.6111 / 0.0000` | `0.6471 / 0.2222` | `0.9901 / 0.0000` | `0.6439 / 0.6927 / 0.0030` |
+
+### 7.3 Kết luận từ `threshold_sweep`
+1. **Hiệu quả tách 2 ngưỡng:** `Macro F2` đạt đỉnh **`0.9120`** (tăng từ `0.8827` ở `v1` và `0.9081` ở `v2`), và `pornography-2k` báo động giả `disturbing` giảm tiếp xuống còn **`1,0%`**.
+2. **Độ lệch phân phối `val` (`fold2`) vs. `test` (`test-set`) ở `elsagate`:** Trên `val`, `tau = 0.50` đã đạt `Recall = 0.9901, FPR = 0.0000` nên thuật toán tự động chỉ hạ ngưỡng xuống `0.43`. Trong khi trên `test-set` độc lập, nếu hạ ngưỡng `animation` xuống `0.10–0.20`, `elsagate` đạt tới **`Recall = 0.8165, F2 = 0.8395`** mà `FPR` chỉ **`3,93%`**.
+3. **Giới hạn dữ liệu của `disturbed-youtube-kids` (`44` video test):** Ngay cả khi đẩy ngưỡng `live_action` lên `0.72–0.80`, `FPR` trên `test` vẫn dừng ở `0.2222–0.2593` (trong khi `Recall` giữ `0.7647`). Điều này xác nhận bằng chứng định lượng để **bổ sung thêm dữ liệu `live_action` thiếu nhi** cho tập `disturbed-youtube-kids` nếu muốn kéo `FPR` xuống `< 0.10` ổn định.
