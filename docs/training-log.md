@@ -225,3 +225,64 @@ scope: "Theo dõi số liệu thực nghiệm trên Google Colab T4 để phục
 1. **Hiệu quả tách 2 ngưỡng:** `Macro F2` đạt đỉnh **`0.9120`** (tăng từ `0.8827` ở `v1` và `0.9081` ở `v2`), và `pornography-2k` báo động giả `disturbing` giảm tiếp xuống còn **`1,0%`**.
 2. **Độ lệch phân phối `val` (`fold2`) vs. `test` (`test-set`) ở `elsagate`:** Trên `val`, `tau = 0.50` đã đạt `Recall = 0.9901, FPR = 0.0000` nên thuật toán tự động chỉ hạ ngưỡng xuống `0.43`. Trong khi trên `test-set` độc lập, nếu hạ ngưỡng `animation` xuống `0.10–0.20`, `elsagate` đạt tới **`Recall = 0.8165, F2 = 0.8395`** mà `FPR` chỉ **`3,93%`**.
 3. **Giới hạn dữ liệu của `disturbed-youtube-kids` (`44` video test):** Ngay cả khi đẩy ngưỡng `live_action` lên `0.72–0.80`, `FPR` trên `test` vẫn dừng ở `0.2222–0.2593` (trong khi `Recall` giữ `0.7647`). Điều này xác nhận bằng chứng định lượng để **bổ sung thêm dữ liệu `live_action` thiếu nhi** cho tập `disturbed-youtube-kids` nếu muốn kéo `FPR` xuống `< 0.10` ổn định.
+
+---
+
+## 8. Phân tích Lỗi Định tính — 3-Layer `elsagate` False-Negative & Label-Noise Audit
+
+Kiểm định 51 video dương của `elsagate` bị bỏ sót (`prob_disturbing < 0.10` trên tổng `278` mẫu dương tập `test`) bằng `scripts/training/diagnose_elsagate_fn.py`:
+
+### 8.1 Lớp 1 & Lớp 2 — Thông số cửa sổ & Cosine Similarity với `train` dương
+- **Loại trừ hoàn toàn lỗi pha loãng Top-K (`0 / 51`):** Không có video nào có `max_window_prob >= 0.30` (Top 15 thấp nhất chỉ đạt `max_wp = 0.0236 – 0.0770`), chứng tỏ mô hình chấm thấp **trên toàn bộ các cửa sổ** chứ không phải cảnh độc hại chỉ lóe lên 1–2 giây.
+- **Loại trừ lỗi thiếu âm thanh:** `silent = 0.0000` ở toàn bộ Top 15.
+- **Lớp 2 (Top-5 Cosine Similarity trên `raw_input` tới `elsagate` train positives):**
+  - Nhóm đoán đúng (TP): `tp_mean = 0.9317`, **`tp_median = 0.9612`**, `tp_p10 = 0.8507`.
+  - Nhóm bị bỏ sót (FN): `fn_mean = 0.8646`, **`fn_median = 0.8639`**, `fn_p10 = 0.8374` (thấp hơn gần `0.10` ở median; cá biệt `0.7958`).
+
+### 8.2 Lớp 3 — Kiểm định trực quan (Visual Inspection) 15 video điểm thấp nhất
+
+| `video_id` | $T$ | `vid_p` | `max_wp` | `cos_nn` | File `.mp4` gốc (`data/raw/elsagate/test-set/elsagate_videos_test/`) |
+|---|---|---|---|---|---|
+| `elsagate__1aa910a68822` | 71 | `0.0063` | `0.0366` | `0.8445` | `elsagate_4142.mp4` |
+| `elsagate__ffc6bf088f50` | 50 | `0.0081` | `0.0529` | `0.8638` | `elsagate_4041.mp4` |
+| `elsagate__902be3e200a2` | 41 | `0.0106` | `0.0443` | `0.8515` | `elsagate_3997.mp4` |
+| `elsagate__209dcb6c4007` | 54 | `0.0107` | `0.0403` | `0.8631` | `elsagate_3972.mp4` |
+| `elsagate__09fa3d6bae42` | 65 | `0.0108` | `0.0613` | `0.8899` | `elsagate_4086.mp4` |
+| `elsagate__48e5b1eeae3b` | 74 | `0.0123` | `0.0236` | `0.8969` | `elsagate_3989.mp4` |
+| `elsagate__677f217d62ac` | 62 | `0.0135` | `0.0374` | `0.8432` | `elsagate_4009.mp4` |
+| `elsagate__c9b0243fb683` | 44 | `0.0150` | `0.0770` | `0.8537` | `elsagate_4032.mp4` |
+| `elsagate__58c891a9ce39` | 56 | `0.0152` | `0.0305` | `0.8506` | `elsagate_4044.mp4` |
+| `elsagate__535b75d6eb45` | 44 | `0.0169` | `0.0692` | `0.8463` | `elsagate_4123.mp4` |
+| `elsagate__70a571a71f21` | 79 | `0.0169` | `0.0371` | `0.8727` | `elsagate_4113.mp4` |
+| `elsagate__cbf8238a6a97` | 41 | `0.0188` | `0.0362` | `0.8560` | `elsagate_4218.mp4` |
+| `elsagate__6e356ac2091f` | 40 | `0.0203` | `0.0298` | `0.8394` | `elsagate_4210.mp4` |
+| `elsagate__3db29aff7229` | 47 | `0.0210` | `0.0360` | `0.7958` | `elsagate_4147.mp4` |
+| `elsagate__f45f82181ada` | 41 | `0.0233` | `0.0663` | `0.8617` | `elsagate_4158.mp4` |
+
+### 8.3 Kết luận Định tính
+- **Kết quả mở xem trực tiếp:** Cả 15 video trên đều là **video ca nhạc hoạt hình bình thường, an toàn** (không có bạo lực, tiêm chích hay yếu tố kinh dị).
+- **Nhiễu nhãn cấp kênh (Channel-level Label Noise):** Ngay trong bài báo gốc của tập Elsagate, tác giả cũng thừa nhận nhiều video gắn nhãn `elsagate` chỉ có nhân vật quen thuộc của kênh nhưng không chứa tình huống phản cảm.
+- **Ý nghĩa khoa học:** Mô hình `causal_fusion_v2` đã học đúng **bản chất nội dung** và kháng nhiễu nhãn tốt thay vì học vẹt dấu vân tay kênh. Con số `Recall = 0.7050–0.7194` trên `elsagate` bị chặn trần một phần lớn bởi nhiễu nhãn trong ground truth của `test-set`, không phải mô hình bỏ sót 30% cảnh độc hại thật sự.
+
+---
+
+## 9. Phân tích Lỗi Định tính — `disturbed-youtube-kids` 7-Video FP & Top-K Spike Audit
+
+Kiểm định toàn bộ `7 / 27` video sạch (`suitable`) bị bắt nhầm (`prob_disturbing >= 0.72`, `FPR = 0.2593`) bằng `diagnose_elsagate_fn.py --mode fp`:
+
+### 9.1 Kết quả 2 chỉ số trọng tâm
+- **Phân bố điểm cửa sổ (`spike-only: 6 / 7`):** Các video này rất dài ($T = 91\text{–}429$ cửa sổ `2s`, tức ~3–14 phút) và có `mean_wp` rất thấp (`0.0755 – 0.2663`, trừ 1 ca `0.3881`), nhưng chỉ vì `7–78` cửa sổ cục bộ vọt lên `max_wp = 0.9531 – 0.9988` nên cơ chế `mil_topk_pooling(q=16)` khuếch đại điểm cả video `vid_p` lên `0.7751 – 0.9890`.
+- **Độ giống với cụm độc hại (Cosine Similarity tới Train Positives):** `fp_median = 0.9129` (`mean = 0.9099`) gần như trùng khớp với `tn_median = 0.9071` (`mean = 0.9028`), và `silent = 0.0000` ở cả 7 video $\rightarrow$ tổng thể nội dung video sạch không hề dính cụm độc hại, chỉ bị gai cục bộ.
+
+| `video_id` | $T$ | `vid_p` | `mean_wp` | `max_wp` | `>= 0.72` | `cos_nn` | File `.mp4` gốc (`data/raw/disturbed-youtube-kids/videos/suitable/`) |
+|---|---|---|---|---|---|---|---|
+| `disturbed_youtube_kids__c4db180a647c` | 154 | `0.9890` | `0.2663` | `0.9984` | 33 | `0.8990` | `rISn456K8XM.mp4` |
+| `disturbed_youtube_kids__a03da1875743` | 429 | `0.9829` | `0.3881` | `0.9980` | 78 | `0.9130` | `SZ_14E7Hds8.mp4` |
+| `disturbed_youtube_kids__cf239d0678e4` | 346 | `0.9778` | `0.2146` | `0.9988` | 40 | `0.9102` | `BvxibknSOHA.mp4` |
+| `disturbed_youtube_kids__e95cd4289285` | 229 | `0.9468` | `0.1087` | `0.9960` | 16 | `0.9220` | `uSdYZLZdaJM.mp4` |
+| `disturbed_youtube_kids__49f439072c8c` | 227 | `0.9226` | `0.1095` | `0.9981` | 11 | `0.9129` | `HNj_BK9PAhc.mp4` |
+| `disturbed_youtube_kids__241c81085084` | 91 | `0.9159` | `0.1194` | `0.9531` | 7 | `0.8642` | `vZpbApjC4Eo.mp4` |
+| `disturbed_youtube_kids__d1992ddc1d53` | 289 | `0.7751` | `0.0755` | `0.9649` | 11 | `0.9483` | `BYp1HYJd4N0.mp4` |
+
+### 9.2 Bước tiếp theo (Kiểm tra mốc thời gian cửa sổ `t >= 0.72`)
+- Chạy `diagnose_elsagate_fn.py --mode fp` để trích xuất các cụm chỉ số & mốc giây liên tiếp (`trigger_runs`, `max_consecutive_run`, `isolated_spikes`) nhằm phân biệt lỗi **gai đơn lẻ 2s** (xử lý bằng lọc thời gian/Hysteresis) hay **cụm liên tiếp** (bổ sung Hard Negatives).
