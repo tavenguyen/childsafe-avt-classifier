@@ -12,6 +12,7 @@ import pytest
 import torch
 from safetensors.torch import load_file
 
+from scripts.crawl_hard_negatives import evaluate_candidate
 from scripts.training import FEATURE_DIM, N_CLIP_FRAME_INDICES
 from scripts.training.audit_extracted_pts import audit_pt_directory
 from scripts.training.benchmark_w_nclip import (
@@ -29,12 +30,14 @@ from scripts.training.causal_fusion_model import (
     temporal_smoothness_loss,
 )
 from scripts.training.colab_extractor import SUPERSET_8_SUBSETS
+from scripts.training.mine_hard_negatives import select_hard_negatives
 from scripts.training.train_fusion import (
     LengthBucketBatchSampler,
     SampleRecord,
     _apply_safe_negative_sharing,
     _apply_visual_modality_dropout,
     _discover_and_index_samples,
+    _load_extra_train_hard_negatives,
     calibrate_on_validation,
     compute_threshold_sweep,
     evaluate_predictions,
@@ -598,3 +601,135 @@ def test_eval_checkpoint_domain_calibration_smoke(tmp_path: Path) -> None:
     assert "val" in report["threshold_sweep"] and "test" in report["threshold_sweep"]
     assert (eval_out / "calibration.json").exists()
     assert not (eval_out / "model_fp16.safetensors").exists()
+
+
+def test_crawl_filters_fail_closed_cgi_and_channel_cap() -> None:
+    blocklist = {
+        "blocked_video_ids": ["vid_old"],
+        "blocked_channel_ids": ["UCKqx9r4mrFglauNBJc1L_eg"],
+        "blocked_channel_titles": ["[토이푸딩] toypudding tv"],
+    }
+    assert evaluate_candidate({"id": "v1", "duration": 120}, blocklist)[1] == "missing_channel_id"
+    assert evaluate_candidate({"id": "v1", "channel_id": "UC1", "duration": None}, blocklist)[1] == "missing_duration"
+    assert (
+        evaluate_candidate(
+            {"id": "v1", "channel_id": "UCKqx9r4mrFglauNBJc1L_eg", "channel": "ToyPudding TV", "duration": 120},
+            blocklist,
+        )[1]
+        == "blocked_channel"
+    )
+    assert (
+        evaluate_candidate(
+            {"id": "v1", "channel_id": "UC_LEGO", "channel": "LEGO", "title": "LEGO 3D Cartoon Episode", "duration": 120},
+            blocklist,
+        )[1]
+        == "excluded_keyword"
+    )
+    counts = {"cluster_diana_family": 25}
+    assert (
+        evaluate_candidate(
+            {"id": "v2", "channel_id": "UC_DIANA2", "channel": "Diana and Roma EN", "title": "Pretend Play", "duration": 180},
+            blocklist,
+            channel_counts=counts,
+            max_per_channel=25,
+        )[1]
+        == "channel_cap_reached"
+    )
+
+
+def test_mine_hard_negatives_group_balance_and_channel_cap() -> None:
+    rows = []
+    # rescue_toys: 5 candidates >= 0.10 from 1 channel -> capped at 3
+    for i in range(5):
+        rows.append({"video_id": f"rt_{i}", "yt_id": f"y_rt_{i}", "group": "rescue_toys", "creator_key": "ch_a", "vid_p": 0.8 - i * 0.05})
+    # crying_family_vlog: 1 >= 0.10 + 3 in [0.05, 0.10) -> triggers soft fallback to meet min_per_group=3
+    rows.append({"video_id": "cr_0", "yt_id": "y_cr_0", "group": "crying_family_vlog", "creator_key": "ch_b", "vid_p": 0.40})
+    rows.append({"video_id": "cr_1", "yt_id": "y_cr_1", "group": "crying_family_vlog", "creator_key": "ch_c", "vid_p": 0.08})
+    rows.append({"video_id": "cr_2", "yt_id": "y_cr_2", "group": "crying_family_vlog", "creator_key": "ch_c", "vid_p": 0.06})
+    rows.append({"video_id": "cr_excl", "yt_id": "y_cr_x", "group": "crying_family_vlog", "creator_key": "ch_c", "vid_p": 0.99})
+
+    selected, stats = select_hard_negatives(
+        rows,
+        top_k_per_group=4,
+        min_per_group=3,
+        min_prob=0.10,
+        fallback_min_prob=0.05,
+        max_per_channel=3,
+        exclude_ids={"cr_excl"},
+    )
+    sel_ids = {r["video_id"] for r in selected}
+    assert "cr_excl" not in sel_ids
+    assert stats["rescue_toys"]["selected"] == 3  # Capped by max_per_channel=3
+    assert stats["crying_family_vlog"]["used_fallback"] is True
+    assert stats["crying_family_vlog"]["selected"] == 3
+
+
+def test_extra_train_hard_negatives_whitelist_and_leakage_guard(tmp_path: Path) -> None:
+    pt_dir = tmp_path / "base_pts"
+    _write_synthetic_pt_dataset(pt_dir, include_all_nclip=False)
+
+    extra_dir = tmp_path / "extra_pts"
+    extra_dir.mkdir(parents=True, exist_ok=True)
+    for vid, gid in (("hn__keep", "grp_hn_1"), ("hn__drop", "grp_hn_2")):
+        torch.save(
+            {
+                "V_dyn": torch.zeros((4, FEATURE_DIM), dtype=torch.float16),
+                "V_stat": torch.zeros((4, FEATURE_DIM), dtype=torch.float16),
+                "A": torch.zeros((4, FEATURE_DIM), dtype=torch.float16),
+                "audio_valid": torch.ones(4, dtype=torch.bool),
+                "label": torch.tensor([0.0, 0.0, 0.0]),
+                "mask": torch.tensor([1.0, 1.0, 1.0]),
+                "meta": {"video_id": vid, "dataset": "hard-negatives-v3", "split": "train", "group_id": gid, "window_sec": 4.0, "n_clip": 4},
+            },
+            extra_dir / f"{vid}.pt",
+        )
+
+    wl_path = tmp_path / "selected_ids.json"
+    wl_path.write_text(json.dumps(["hn__keep"]), encoding="utf-8")
+
+    # Verify disturbing_only mask [0, 1, 0] + whitelist
+    val_dummy = [SampleRecord(Path("v.pt"), 4, np.zeros(3, dtype=np.float32), np.ones(3, dtype=np.float32), {"video_id": "v_val", "group_id": "grp_val"})]
+    loaded = _load_extra_train_hard_negatives(extra_dir, tmp_path / "cache", wl_path, "disturbing_only", val_dummy, [])
+    assert len(loaded) == 1
+    assert loaded[0].meta["video_id"] == "hn__keep"
+    assert np.allclose(loaded[0].mask, [0.0, 1.0, 0.0])
+
+    # Leakage guard raises if group_id overlaps val/test
+    val_overlap = [SampleRecord(Path("v.pt"), 4, np.zeros(3, dtype=np.float32), np.ones(3, dtype=np.float32), {"video_id": "other", "group_id": "grp_hn_1"})]
+    with pytest.raises(ValueError, match="Leakage detected"):
+        _load_extra_train_hard_negatives(extra_dir, tmp_path / "cache", wl_path, "all", val_overlap, [])
+
+    out_dir = tmp_path / "run_v3_smoke"
+    args = argparse.Namespace(
+        pt_dir=pt_dir,
+        cache_dir=pt_dir,
+        out_dir=out_dir,
+        epochs=1,
+        warmup_epochs=0,
+        early_stopping_patience=0,
+        batch_size=8,
+        lr=1e-3,
+        weight_decay=1e-2,
+        d_model=32,
+        num_heads=4,
+        dropout=0.1,
+        max_history=8,
+        audio_dropout=0.25,
+        smoothness_weight=0.0,
+        sparsity_weight=0.0,
+        share_safe_negatives=True,
+        extra_train_pt_dir=extra_dir,
+        extra_train_whitelist=wl_path,
+        extra_train_mask="disturbing_only",
+        label_weight_mode="sqrt_inv",
+        no_pos_weight=False,
+        max_fpr=0.20,
+        hysteresis_q_med=0.90,
+        hysteresis_q_high=0.98,
+        xd_annotations=None,
+        ablation_L=[],
+        seed=42,
+    )
+    rep = train_and_evaluate(args)
+    assert rep["train_config"]["extra_train_count"] == 1
+    assert rep["train_config"]["extra_train_mask"] == "disturbing_only"

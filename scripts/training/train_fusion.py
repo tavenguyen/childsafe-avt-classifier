@@ -405,6 +405,66 @@ def _apply_safe_negative_sharing(
     return updated
 
 
+def _load_extra_train_hard_negatives(
+    extra_pt_dir: Path,
+    cache_dir: Path | None,
+    whitelist_path: Path | None,
+    extra_mask_mode: str,
+    val_recs: list[SampleRecord],
+    test_recs: list[SampleRecord],
+) -> list[SampleRecord]:
+    """Load Hard-Negative .pt/.tar into train split only, with whitelist and anti-leakage guard."""
+    extra_cache = (cache_dir / "extra_train") if cache_dir is not None else None
+    extra_roots = prepare_local_pt_cache(extra_pt_dir, extra_cache, datasets=None)
+    raw_extra = _discover_and_index_samples(extra_roots, cache_dir=extra_cache)
+
+    whitelist_ids: set[str] | None = None
+    if whitelist_path is not None:
+        if not whitelist_path.exists():
+            raise FileNotFoundError(f"Extra train whitelist not found: {whitelist_path}")
+        payload = json.loads(whitelist_path.read_text(encoding="utf-8"))
+        if isinstance(payload, dict) and "selected" in payload:
+            whitelist_ids = {str(item["video_id"]) for item in payload["selected"]}
+        else:
+            whitelist_ids = {str(x) for x in payload}
+
+    blocked_vids = {str(r.meta.get("video_id", r.path.stem)) for r in val_recs + test_recs}
+    blocked_gids = {str(r.meta.get("group_id", r.path.stem)) for r in val_recs + test_recs}
+
+    target_mask = (
+        np.array([1.0, 1.0, 1.0], dtype=np.float32)
+        if extra_mask_mode == "all"
+        else np.array([0.0, 1.0, 0.0], dtype=np.float32)
+    )
+    target_label = np.zeros(NUM_CLASSES, dtype=np.float32)
+
+    selected: list[SampleRecord] = []
+    for rec in raw_extra:
+        vid = str(rec.meta.get("video_id", rec.path.stem))
+        gid = str(rec.meta.get("group_id", vid))
+        if whitelist_ids is not None and vid not in whitelist_ids:
+            continue
+        if vid in blocked_vids or gid in blocked_gids:
+            raise ValueError(f"Leakage detected in extra_train_pt_dir: {vid} (group_id={gid}) overlaps val/test")
+        new_meta = {**rec.meta, "split": "train", "domain": "live_action"}
+        selected.append(
+            SampleRecord(
+                path=rec.path,
+                length=rec.length,
+                label=target_label.copy(),
+                mask=target_mask.copy(),
+                meta=new_meta,
+                sample_weight=np.ones(NUM_CLASSES, dtype=np.float32),
+            )
+        )
+
+    print(
+        f"Added {len(selected)}/{len(raw_extra)} extra Hard-Negative videos to train split "
+        f"(mask={extra_mask_mode}, val/test unchanged)."
+    )
+    return selected
+
+
 def _build_adamw_param_groups(model: nn.Module, lr: float, weight_decay: float) -> torch.optim.AdamW:
     decay_params: list[torch.nn.Parameter] = []
     no_decay_params: list[torch.nn.Parameter] = []
@@ -1096,6 +1156,24 @@ def train_and_evaluate(args: argparse.Namespace) -> dict[str, Any]:
             exclude_datasets=safe_share_exclude,
         )
 
+    extra_train_dir_raw = getattr(args, "extra_train_pt_dir", None)
+    extra_train_pt_dir = Path(extra_train_dir_raw) if extra_train_dir_raw is not None else None
+    extra_whitelist_raw = getattr(args, "extra_train_whitelist", None)
+    extra_train_whitelist = Path(extra_whitelist_raw) if extra_whitelist_raw is not None else None
+    extra_train_mask = str(getattr(args, "extra_train_mask", "all"))
+    extra_train_count = 0
+    if extra_train_pt_dir is not None:
+        extra_recs = _load_extra_train_hard_negatives(
+            extra_pt_dir=extra_train_pt_dir,
+            cache_dir=args.cache_dir,
+            whitelist_path=extra_train_whitelist,
+            extra_mask_mode=extra_train_mask,
+            val_recs=val_recs,
+            test_recs=test_recs,
+        )
+        extra_train_count = len(extra_recs)
+        train_recs = train_recs + extra_recs
+
     in_memory = bool(getattr(args, "in_memory", False))
     num_workers = int(getattr(args, "num_workers", 2)) if not in_memory else 0
     pin_memory = device.type == "cuda"
@@ -1408,6 +1486,9 @@ def train_and_evaluate(args: argparse.Namespace) -> dict[str, Any]:
         "cross_domain_neg_weight": cross_domain_neg_weight,
         "calibrate_cross_domain_fpr": enforce_cross_domain_fpr,
         "domain_calibration": domain_calibration,
+        "extra_train_pt_dir": str(extra_train_pt_dir) if extra_train_pt_dir is not None else None,
+        "extra_train_mask": extra_train_mask if extra_train_pt_dir is not None else None,
+        "extra_train_count": extra_train_count,
         "max_history": args.max_history,
         "mil_q": mil_q,
         "seed": args.seed,
@@ -1476,6 +1557,9 @@ def main() -> None:
     parser.add_argument("--calibrate-cross-domain-fpr", action="store_true")
     parser.add_argument("--domain-calibration", action="store_true")
     parser.add_argument("--eval-checkpoint", type=Path, default=None, help="Load .safetensors checkpoint for eval/calibration only")
+    parser.add_argument("--extra-train-pt-dir", type=Path, default=None, help="Extra Hard-Negative .pt/.tar dir added to train only")
+    parser.add_argument("--extra-train-whitelist", type=Path, default=None, help="selected_ids.json whitelist for --extra-train-pt-dir")
+    parser.add_argument("--extra-train-mask", choices=("all", "disturbing_only"), default="all")
     parser.add_argument("--label-weight-mode", choices=("sqrt_inv", "uniform"), default="sqrt_inv")
     parser.add_argument("--no-pos-weight", action="store_true")
     parser.add_argument("--max-fpr", type=float, default=0.10)
