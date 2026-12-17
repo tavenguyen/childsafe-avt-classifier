@@ -41,6 +41,39 @@ def _max_cosine_similarity(query: np.ndarray, ref: np.ndarray, top_k: int = 5) -
     return top_vals.mean(axis=1)
 
 
+def _extract_contiguous_runs(indices: np.ndarray, window_sec: float) -> list[dict[str, Any]]:
+    """Group sorted window indices into contiguous runs with start/end timestamps."""
+    if len(indices) == 0:
+        return []
+    runs: list[dict[str, Any]] = []
+    start = int(indices[0])
+    prev = start
+    for raw_idx in indices[1:]:
+        idx = int(raw_idx)
+        if idx == prev + 1:
+            prev = idx
+            continue
+        runs.append(
+            {
+                "t_start": start,
+                "t_end": prev,
+                "len": prev - start + 1,
+                "time_sec": f"{start * window_sec:.0f}s-{(prev + 1) * window_sec:.0f}s",
+            }
+        )
+        start = idx
+        prev = idx
+    runs.append(
+        {
+            "t_start": start,
+            "t_end": prev,
+            "len": prev - start + 1,
+            "time_sec": f"{start * window_sec:.0f}s-{(prev + 1) * window_sec:.0f}s",
+        }
+    )
+    return runs
+
+
 def run_diagnostic(args: argparse.Namespace) -> dict[str, Any]:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     pt_roots = prepare_local_pt_cache(args.pt_dir, args.cache_dir, datasets=[args.dataset])
@@ -123,6 +156,9 @@ def run_diagnostic(args: argparse.Namespace) -> dict[str, Any]:
 
         vid = str(meta.get("video_id", f"idx_{i}"))
         win_probs = _sigmoid_np(test_preds["window_logits"][i][:, 1] / temp_dist)
+        w_sec = float(meta.get("window_sec", 2.0))
+        hit_indices = np.where(win_probs >= args.prob_threshold)[0]
+        runs = _extract_contiguous_runs(hit_indices, window_sec=w_sec)
         rec = rec_by_vid.get(vid)
         silent_ratio = 0.0
         if rec is not None:
@@ -140,7 +176,11 @@ def run_diagnostic(args: argparse.Namespace) -> dict[str, Any]:
                 "mean_window_prob": round(float(win_probs.mean()), 4),
                 "p90_window_prob": round(float(np.quantile(win_probs, 0.90)), 4),
                 "max_window_prob": round(float(win_probs.max()), 4),
-                "windows_ge_thr": int(np.sum(win_probs >= args.prob_threshold)),
+                "windows_ge_thr": int(hit_indices.shape[0]),
+                "num_runs": len(runs),
+                "max_consecutive_run": max((r["len"] for r in runs), default=0),
+                "isolated_spikes": sum(1 for r in runs if r["len"] == 1),
+                "trigger_runs": runs,
                 "silent_ratio": round(silent_ratio, 4),
                 "train_top5_cosine": round(sim_i, 4),
             }
@@ -190,13 +230,24 @@ def run_diagnostic(args: argparse.Namespace) -> dict[str, Any]:
         )
     print("Layer 2 (Top-5 Cosine Similarity to Train Positives):", summary["layer2_cosine_similarity_to_train_pos"])
     print("\nTop 15 Flagged Samples (Layer 1 & 3):")
-    print("  video_id                             |   T | vid_p  | mean_wp | max_wp | >=thr | silent | cos_nn | rel_path")
+    print("  video_id                             |   T | vid_p  | mean_wp | max_wp | >=thr | runs | max_run | iso | cos_nn | rel_path")
     for r in flagged_rows[:15]:
         print(
             f"  {r['video_id']:<36} | {r['num_windows']:>3} | {r['video_prob']:.4f} | "
             f"{r['mean_window_prob']:.4f}  | {r['max_window_prob']:.4f} | {r['windows_ge_thr']:>5} | "
-            f"{r['silent_ratio']:.4f} | {r['train_top5_cosine']:.4f} | {r['rel_path']}"
+            f"{r['num_runs']:>4} | {r['max_consecutive_run']:>7} | {r['isolated_spikes']:>3} | "
+            f"{r['train_top5_cosine']:.4f} | {r['rel_path']}"
         )
+    if mode == "fp":
+        print("\nContiguous Trigger Timestamps (first 8 runs per video):")
+        for r in flagged_rows[:15]:
+            run_str = ", ".join(
+                f"t[{x['t_start']}..{x['t_end']}] ({x['time_sec']})"
+                if x["t_start"] != x["t_end"]
+                else f"t[{x['t_start']}] ({x['time_sec']})"
+                for x in r["trigger_runs"][:8]
+            )
+            print(f"  {r['video_id']}: {run_str}")
     return summary
 
 
