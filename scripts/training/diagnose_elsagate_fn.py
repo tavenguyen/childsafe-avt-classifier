@@ -97,18 +97,28 @@ def run_diagnostic(args: argparse.Namespace) -> dict[str, Any]:
     raw_train_pos = train_preds["raw_pooled_features"] if train_preds is not None else np.zeros((0, raw_test.shape[1]))
 
     nn_sim_all = _max_cosine_similarity(raw_test, raw_train_pos, top_k=5)
+    mode = getattr(args, "mode", "fn")
 
-    fn_rows: list[dict[str, Any]] = []
-    tp_sims: list[float] = []
-    fn_sims: list[float] = []
+    flagged_rows: list[dict[str, Any]] = []
+    flagged_sims: list[float] = []
+    ref_sims: list[float] = []
 
     for i, meta in enumerate(test_preds["metas"]):
-        if float(y_true[i]) < 0.5:
-            continue
+        y_i = float(y_true[i])
         p_vid = float(vid_probs[i])
         sim_i = float(nn_sim_all[i])
-        if p_vid >= args.prob_threshold:
-            tp_sims.append(sim_i)
+
+        if mode == "fn":
+            if y_i < 0.5:
+                continue
+            is_flagged = p_vid < args.prob_threshold
+        else:  # mode == "fp"
+            if y_i >= 0.5:
+                continue
+            is_flagged = p_vid >= args.prob_threshold
+
+        if not is_flagged:
+            ref_sims.append(sim_i)
             continue
 
         vid = str(meta.get("video_id", f"idx_{i}"))
@@ -120,55 +130,72 @@ def run_diagnostic(args: argparse.Namespace) -> dict[str, Any]:
             av = payload["audio_valid"].bool()
             silent_ratio = float((~av).float().mean().item()) if av.numel() > 0 else 0.0
 
-        fn_sims.append(sim_i)
-        fn_rows.append(
+        flagged_sims.append(sim_i)
+        flagged_rows.append(
             {
                 "video_id": vid,
                 "rel_path": rel_map.get(vid, ""),
                 "num_windows": int(win_probs.shape[0]),
                 "video_prob": round(p_vid, 4),
-                "max_window_prob": round(float(win_probs.max()), 4),
+                "mean_window_prob": round(float(win_probs.mean()), 4),
                 "p90_window_prob": round(float(np.quantile(win_probs, 0.90)), 4),
+                "max_window_prob": round(float(win_probs.max()), 4),
+                "windows_ge_thr": int(np.sum(win_probs >= args.prob_threshold)),
                 "silent_ratio": round(silent_ratio, 4),
                 "train_top5_cosine": round(sim_i, 4),
             }
         )
 
-    fn_rows.sort(key=lambda r: r["video_prob"])
+    flagged_rows.sort(key=lambda r: r["video_prob"], reverse=(mode == "fp"))
 
-    diluted_count = sum(1 for r in fn_rows if r["max_window_prob"] >= 0.30)
+    total_target = int(np.sum(y_true > 0.5)) if mode == "fn" else int(np.sum(y_true < 0.5))
+    diluted_count = sum(1 for r in flagged_rows if r["max_window_prob"] >= 0.30)
+    spike_count = sum(
+        1 for r in flagged_rows if r["max_window_prob"] >= args.prob_threshold and r["mean_window_prob"] < 0.30
+    )
+    ref_label = "tp" if mode == "fn" else "tn"
     summary = {
         "dataset": args.dataset,
+        "mode": mode,
         "prob_threshold": args.prob_threshold,
-        "total_test_positives": int(np.sum(y_true > 0.5)),
-        "false_negatives_count": len(fn_rows),
-        "fn_with_max_window_prob_ge_0_30_topk_diluted": diluted_count,
+        "total_target_samples": total_target,
+        "flagged_count": len(flagged_rows),
+        "fn_with_max_window_prob_ge_0_30_topk_diluted": diluted_count if mode == "fn" else None,
+        "fp_spike_only_mean_lt_0_30": spike_count if mode == "fp" else None,
         "layer2_cosine_similarity_to_train_pos": {
-            "fn_mean": round(float(np.mean(fn_sims)), 4) if fn_sims else None,
-            "fn_median": round(float(np.median(fn_sims)), 4) if fn_sims else None,
-            "fn_p10": round(float(np.quantile(fn_sims, 0.10)), 4) if fn_sims else None,
-            "tp_mean": round(float(np.mean(tp_sims)), 4) if tp_sims else None,
-            "tp_median": round(float(np.median(tp_sims)), 4) if tp_sims else None,
-            "tp_p10": round(float(np.quantile(tp_sims, 0.10)), 4) if tp_sims else None,
+            f"{mode}_mean": round(float(np.mean(flagged_sims)), 4) if flagged_sims else None,
+            f"{mode}_median": round(float(np.median(flagged_sims)), 4) if flagged_sims else None,
+            f"{mode}_p10": round(float(np.quantile(flagged_sims, 0.10)), 4) if flagged_sims else None,
+            f"{ref_label}_mean": round(float(np.mean(ref_sims)), 4) if ref_sims else None,
+            f"{ref_label}_median": round(float(np.median(ref_sims)), 4) if ref_sims else None,
+            f"{ref_label}_p10": round(float(np.quantile(ref_sims, 0.10)), 4) if ref_sims else None,
         },
-        "false_negatives": fn_rows,
+        "flagged_samples": flagged_rows,
     }
 
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
     args.out_json.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    print(f"=== ELSAGATE FALSE-NEGATIVE AUDIT (prob < {args.prob_threshold}) ===")
-    print(
-        f"FN: {len(fn_rows)} / {summary['total_test_positives']} positives | "
-        f"max_window_prob >= 0.30 (Top-K diluted): {diluted_count}"
-    )
-    print("Layer 2 (Top-5 Cosine Similarity to Train Positives):", summary["layer2_cosine_similarity_to_train_pos"])
-    print("\nTop 15 Lowest-Score False Negatives (Layer 1 & 3):")
-    print("  video_id                  |   T | vid_p  | max_wp | silent | cos_nn | rel_path")
-    for r in fn_rows[:15]:
+    op = "<" if mode == "fn" else ">="
+    print(f"=== {args.dataset.upper()} {mode.upper()} AUDIT (prob {op} {args.prob_threshold}) ===")
+    if mode == "fn":
         print(
-            f"  {r['video_id']:<25} | {r['num_windows']:>3} | {r['video_prob']:.4f} | "
-            f"{r['max_window_prob']:.4f} | {r['silent_ratio']:.4f} | {r['train_top5_cosine']:.4f} | {r['rel_path']}"
+            f"FN: {len(flagged_rows)} / {total_target} positives | "
+            f"max_window_prob >= 0.30 (Top-K diluted): {diluted_count}"
+        )
+    else:
+        print(
+            f"FP: {len(flagged_rows)} / {total_target} negatives | "
+            f"spike-only (mean_wp < 0.30): {spike_count}"
+        )
+    print("Layer 2 (Top-5 Cosine Similarity to Train Positives):", summary["layer2_cosine_similarity_to_train_pos"])
+    print("\nTop 15 Flagged Samples (Layer 1 & 3):")
+    print("  video_id                             |   T | vid_p  | mean_wp | max_wp | >=thr | silent | cos_nn | rel_path")
+    for r in flagged_rows[:15]:
+        print(
+            f"  {r['video_id']:<36} | {r['num_windows']:>3} | {r['video_prob']:.4f} | "
+            f"{r['mean_window_prob']:.4f}  | {r['max_window_prob']:.4f} | {r['windows_ge_thr']:>5} | "
+            f"{r['silent_ratio']:.4f} | {r['train_top5_cosine']:.4f} | {r['rel_path']}"
         )
     return summary
 
@@ -182,6 +209,7 @@ def main() -> None:
     parser.add_argument("--out-json", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, default=None)
     parser.add_argument("--dataset", default="elsagate")
+    parser.add_argument("--mode", choices=("fn", "fp"), default="fn")
     parser.add_argument("--prob-threshold", type=float, default=0.10)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--mil-q", type=int, default=16)
