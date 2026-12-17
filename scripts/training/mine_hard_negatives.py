@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import collections
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +14,11 @@ import torch
 from safetensors.torch import load_file
 from torch.utils.data import DataLoader
 
-from scripts.training.causal_fusion_model import CausalMultimodalClassifier, ModelConfig
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from scripts.training.causal_fusion_model import CausalMultimodalClassifier, ModelConfig  # noqa: E402
 from scripts.training.train_fusion import (
     ExtractedFeatureDataset,
     LengthBucketBatchSampler,

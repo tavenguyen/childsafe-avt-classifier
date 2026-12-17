@@ -6,14 +6,19 @@ import argparse
 import collections
 import json
 import re
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from scripts.prepare_disturbed_yt_kids import DEFAULT_YTDLP_DIR, _build_auth_opts, load_yt_dlp
-from scripts.training.build_manifest import VideoRecord, _make_video_id, _probe_media
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from scripts.prepare_disturbed_yt_kids import DEFAULT_YTDLP_DIR, _build_auth_opts, load_yt_dlp  # noqa: E402
+from scripts.training.build_manifest import VideoRecord, _make_video_id, _probe_media  # noqa: E402
 
 DEFAULT_RAW_DIR = Path("data/raw")
 DEFAULT_HN_DIR = DEFAULT_RAW_DIR / "hard_negatives_v3"
