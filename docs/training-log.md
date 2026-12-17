@@ -284,5 +284,27 @@ Kiểm định toàn bộ `7 / 27` video sạch (`suitable`) bị bắt nhầm (
 | `disturbed_youtube_kids__241c81085084` | 91 | `0.9159` | `0.1194` | `0.9531` | 7 | `0.8642` | `vZpbApjC4Eo.mp4` |
 | `disturbed_youtube_kids__d1992ddc1d53` | 289 | `0.7751` | `0.0755` | `0.9649` | 11 | `0.9483` | `BYp1HYJd4N0.mp4` |
 
-### 9.2 Bước tiếp theo (Kiểm tra mốc thời gian cửa sổ `t >= 0.72`)
-- Chạy `diagnose_elsagate_fn.py --mode fp` để trích xuất các cụm chỉ số & mốc giây liên tiếp (`trigger_runs`, `max_consecutive_run`, `isolated_spikes`) nhằm phân biệt lỗi **gai đơn lẻ 2s** (xử lý bằng lọc thời gian/Hysteresis) hay **cụm liên tiếp** (bổ sung Hard Negatives).
+### 9.2 Kết quả Kiểm tra Mốc Thời gian Cửa sổ (`t >= 0.72`)
+- **6 / 7 video là cụm liên tiếp dài (`max_run = 5–24` cửa sổ, tức `10–48s` liên tục)** chứ không phải gai đơn lẻ 2s (`iso = 0` ở 3 video). Chỉ có `vZpbApjC4Eo.mp4` (`241c81085084`) là gai ngắn (`max_run = 2`, `iso = 3`).
+  - `rISn456K8XM.mp4`: `max_run = 13` (`60s–86s`, `38s–54s`).
+  - `SZ_14E7Hds8.mp4`: `max_run = 24` (`150s–198s`, `24s–48s`).
+  - `BvxibknSOHA.mp4`: `max_run = 13` (`42s–68s`, `160s–168s`).
+  - `uSdYZLZdaJM.mp4`: `max_run = 6` (`248s–258s`, `280s–292s`, `430s–440s`).
+  - `HNj_BK9PAhc.mp4`: `max_run = 5` (`156s–162s`, `178s–188s`, `194s–200s`).
+  - `BYp1HYJd4N0.mp4`: `max_run = 5` (`74s–80s`, `84s–94s`, `100s–106s`).
+
+### 9.3 Kiểm định Khung hình Gốc (Visual Inspection 3 Ca Tiêu biểu)
+
+Trích xuất lưới 6 khung hình đúng tại các mốc giây kích hoạt của 3 ca đầu bảng:
+1. **`rISn456K8XM.mp4` (`1:00–1:26`):** Bé gái áo hồng đứng trên cầu thang và ngồi trên ghế **lấy hai tay che mặt khóc**, xung quanh có anh trai/người lớn $\rightarrow$ trùng biểu cảm khóc của các video *prank / hù dọa trẻ em* trong `disturbed-youtube-kids`.
+2. **`SZ_14E7Hds8.mp4` (`2:30–3:18`):** Hai bạn nhỏ ngồi sau bàn trắng làm thử thách với đĩa thức ăn/slime màu vàng–đỏ, bạn nam đưa lên miệng nếm và nhăn mặt/há miệng $\rightarrow$ trùng bố cục quay chính diện của các video *gross-out / weird challenge* độc hại.
+3. **`BvxibknSOHA.mp4` (`0:42–1:08`):** Video đồ chơi Playmobil (*DuDuPopTOY*): cây đổ đè lên nhân vật nằm ngã trên đất, một nhân vật khác **cầm rìu** đứng ngay bên cạnh, sau đó **xe cứu thương (`AMBULANCE`)** chạy tới $\rightarrow$ dù là câu chuyện cứu hộ lành mạnh nhưng chuỗi hình ảnh *nằm gục + cầm rìu + xe cứu thương* kích hoạt mạnh các đặc trưng tai nạn/bạo lực đồ chơi.
+
+**Kết luận thực tiễn:** Cả 3 ca đều là **Hard Negatives** kinh điển của miền `live_action` thiếu nhi do tập `train` của `disturbed-youtube-kids` hiện chỉ có `357` video (`446` tổng).
+
+---
+
+## 10. Bước 6 — Lộ trình `causal_fusion_v3` (Bổ sung Hard Negatives)
+
+- **Mục tiêu:** Bổ sung **~150–300 video Hard Negatives** (`live_action` thiếu nhi lành mạnh $\le 10$ phút) lấy theo **Channel Whitelist** trên YouTube Kids đúng 3 nhóm bối cảnh trên (*đồ chơi cứu hộ Playmobil/LEGO/DuDuPopTOY*, *vlog gia đình trẻ em khóc nhẹ/đùa nghịch*, *thử thách đồ ăn/slime trên bàn*).
+- **Quy tắc chống rò rỉ:** Chỉ đưa vào `split = "train"` (`hard_negatives_suitable/`), giữ nguyên 100% tập `val` (`45` video) và `test` (`44` video) để so sánh công bằng `v1` vs. `v2` vs. `v3`, trích xuất bù bằng `colab_extractor.py` (~15–20 phút) rồi train lại `causal_fusion_v3`.
