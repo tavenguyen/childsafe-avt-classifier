@@ -1,10 +1,11 @@
-"""Crawl, anti-leakage filter, download (360p+audio), and build manifest for v3 Hard Negatives."""
+"""Model-Driven Broad Discovery crawler (22-channel sweep + short intent queries + local JSON) for v3 Hard Negatives."""
 
 from __future__ import annotations
 
 import argparse
 import collections
 import json
+import random
 import re
 import sys
 import time
@@ -27,16 +28,32 @@ DEFAULT_GT_PATH = DEFAULT_RAW_DIR / "disturbed-youtube-kids" / "groundtruth_vide
 DEFAULT_OUT_MANIFEST = Path("data/manifests/hard_negatives_manifest.json")
 
 DEFAULT_EXCLUDE_KEYWORDS: tuple[str, ...] = (
+    # CGI / 3D / animation / nursery-rhyme filters to protect live_action domain
     "animation",
     "animated",
     "cartoon",
     "episode",
     "full episode",
+    "all episodes",
     "trailer",
     "movie",
     "3d",
     "cgi",
+    "nursery rhyme",
+    "nursery rhymes",
+    # Compilation / Shorts filters
     "compilation",
+    "best of",
+    "top 10",
+    "collection",
+    "hours",
+    "marathon",
+    "nonstop",
+    "non-stop",
+    "moments",
+    "mega",
+    "shorts",
+    # Risky title keywords
     "blood",
     "gore",
     "horror",
@@ -45,42 +62,80 @@ DEFAULT_EXCLUDE_KEYWORDS: tuple[str, ...] = (
     "gun",
     "dead",
     "18+",
-    "shorts",
 )
 
-# Verified clean channels (0 overlap with DYTK 86 val/test channels), grouped by failure mode
-DEFAULT_GROUP_QUERIES: dict[str, list[str]] = {
+# 22 verified clean channels (0 overlap with DYTK 86 val/test channels) swept on /videos tab (no keyword lock)
+DEFAULT_SWEEP_CHANNELS: dict[str, list[str]] = {
     "rescue_toys": [
-        "Genevieve's Playhouse ambulance rescue fire truck toy play",
-        "Genevieve's Playhouse police emergency hospital pretend play",
-        "Play-Doh doctor hospital ambulance toy play",
-        "Hot Wheels rescue fire truck police playset track",
-        "PLAYMOBIL fire truck ambulance hospital playset toy",
-        "LEGO City ambulance fire rescue playset unboxing toy play",
+        "https://www.youtube.com/@GenevievesPlayhouse/videos",
+        "https://www.youtube.com/@PlayDoh/videos",
+        "https://www.youtube.com/@HotWheels/videos",
+        "https://www.youtube.com/@ToyCaboodle/videos",
+        "https://www.youtube.com/@CKN/videos",
+        "https://www.youtube.com/@CookieSwirlC/videos",
+        "https://www.youtube.com/@HobbyKidsTV/videos",
+        "https://www.youtube.com/@Playmobil/videos",
     ],
     "crying_family_vlog": [
-        "Kids Diana Show crying pretend play oops doctor",
-        "Kids Diana Show hurt sad scared funny kids",
-        "Vlad and Niki crying pretend play doctor checkup",
-        "Vlad and Niki sad hurt scared pretend play",
-        "Like Nastya crying pretend play doctor hospital",
-        "Tic Tac Toy crying oops doctor pretend play",
-        "Onyx Kids scared pretend play funny kids",
+        "https://www.youtube.com/@KidsDianaShow/videos",
+        "https://www.youtube.com/@VladandNiki/videos",
+        "https://www.youtube.com/@LikeNastyaofficial/videos",
+        "https://www.youtube.com/@TicTacToy/videos",
+        "https://www.youtube.com/@OnyxKids/videos",
+        "https://www.youtube.com/@AForAdley/videos",
+        "https://www.youtube.com/@FunSquadFamily/videos",
+        "https://www.youtube.com/@JHouseVlogs/videos",
     ],
     "food_slime_challenge": [
-        "EvanTubeHD slime challenge food challenge",
-        "EvanTubeHD gross food candy challenge",
-        "Tic Tac Toy slime challenge food challenge",
-        "Onyx Kids food challenge slime challenge",
-        "Like Nastya food challenge candy pretend play",
-        "Vlad and Niki food challenge candy slime",
-        "Kids Diana Show food challenge pretend play",
+        "https://www.youtube.com/@EvanTubeHD/videos",
+        "https://www.youtube.com/@KarinaGarcia/videos",
+        "https://www.youtube.com/@TrinityandBeyond/videos",
+        "https://www.youtube.com/@NinjaKidz/videos",
+        "https://www.youtube.com/@FamilyFunPack/videos",
+        "https://www.youtube.com/@LEGO/videos",
     ],
 }
 
+# Short 2-3 word intent queries (no hardcoded channel names) to discover organic channels
+DEFAULT_SHORT_QUERIES: dict[str, list[str]] = {
+    "rescue_toys": [
+        "toy rescue play",
+        "kids toy ambulance",
+        "playset hospital toy",
+        "kids fire truck toy",
+    ],
+    "crying_family_vlog": [
+        "kids pretend doctor",
+        "family vlog kids",
+        "kids indoor play",
+        "toddler pretend play",
+    ],
+    "food_slime_challenge": [
+        "family slime game",
+        "kids food challenge",
+        "kids baking fun",
+        "diy slime kids",
+    ],
+}
+
+ISO_DURATION_RE = re.compile(r"^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$")
+
+
+def parse_iso8601_duration(dur_str: str | None) -> float | None:
+    """Parse YouTube ISO-8601 duration (e.g. 'PT5M12S') to seconds."""
+    if not isinstance(dur_str, str):
+        return None
+    m = ISO_DURATION_RE.match(dur_str.strip())
+    if not m:
+        return None
+    hrs = int(m.group(1) or 0)
+    mins = int(m.group(2) or 0)
+    secs = int(m.group(3) or 0)
+    return float(hrs * 3600 + mins * 60 + secs)
+
 
 def normalize_creator_key(channel_id: str | None, channel_title: str | None) -> str:
-    """Group related channels (e.g. Kids Diana Show & Diana and Roma EN) under one cap key."""
+    """Group related family channels under one cap key to prevent channel shortcutting."""
     title_l = (channel_title or "").strip().lower()
     if "diana" in title_l and ("kids" in title_l or "roma" in title_l):
         return "cluster_diana_family"
@@ -148,16 +203,16 @@ def evaluate_candidate(
     exclude_keywords: tuple[str, ...] = DEFAULT_EXCLUDE_KEYWORDS,
     seen_ids: set[str] | None = None,
     channel_counts: dict[str, int] | None = None,
-    max_per_channel: int = 25,
+    max_per_channel: int = 12,
 ) -> tuple[bool, str, str]:
-    """Fail-closed pre-download filter returning (accepted, drop_reason, creator_key)."""
+    """Fail-closed pre-download filter blocking val/test leakage, Shorts, Compilations, CGI, and channel caps."""
     vid = str(info.get("id") or "").strip()
     if not vid:
         return False, "missing_video_id", ""
     if seen_ids is not None and vid in seen_ids:
         return False, "duplicate_video_id", ""
 
-    if info.get("is_live") or str(info.get("live_status", "")).lower() == "is_live":
+    if info.get("is_live") or str(info.get("live_status", "")).lower() in {"is_live", "is_upcoming"}:
         return False, "livestream", ""
 
     # Fail-closed when channel_id or duration is missing
@@ -187,7 +242,11 @@ def evaluate_candidate(
     if dur_sec < min_duration or dur_sec > max_duration:
         return False, "duration_out_of_range", ""
 
-    title_l = str(info.get("title") or "").lower()
+    title = str(info.get("title") or "")
+    title_l = title.lower()
+    if title.count("|") >= 3:
+        return False, "multi_segment_compilation", ""
+
     for kw in exclude_keywords:
         kw_l = kw.lower().strip()
         if not kw_l:
@@ -202,10 +261,232 @@ def evaluate_candidate(
     return True, "accepted", ckey
 
 
+def _accept_entry(
+    entry: dict[str, Any],
+    group_name: str,
+    source_tag: str,
+    blocklist: dict[str, Any],
+    args: argparse.Namespace,
+    exclude_kws: tuple[str, ...],
+    seen_ids: set[str],
+    channel_counts: collections.Counter[str],
+    group_counts: collections.Counter[str],
+    drop_reasons: collections.Counter[str],
+    out_list: list[dict[str, Any]],
+) -> bool:
+    ok, reason, ckey = evaluate_candidate(
+        entry,
+        blocklist=blocklist,
+        min_duration=args.min_duration,
+        max_duration=args.max_duration,
+        exclude_keywords=exclude_kws,
+        seen_ids=seen_ids,
+        channel_counts=channel_counts,
+        max_per_channel=args.max_per_channel,
+    )
+    if not ok:
+        drop_reasons[reason] += 1
+        return False
+    vid = str(entry["id"]).strip()
+    seen_ids.add(vid)
+    channel_counts[ckey] += 1
+    group_counts[group_name] += 1
+    out_list.append(
+        {
+            "id": vid,
+            "group": group_name,
+            "source": source_tag,
+            "title": str(entry.get("title") or "").strip(),
+            "channel": str(entry.get("channel") or entry.get("uploader") or "").strip(),
+            "channel_id": str(entry.get("channel_id") or entry.get("uploader_id") or "").strip(),
+            "creator_key": ckey,
+            "duration": float(entry["duration"]),
+            "url": f"https://www.youtube.com/watch?v={vid}",
+            "thumbnail": str(entry.get("thumbnail") or ""),
+        }
+    )
+    return True
+
+
+def _sweep_channels(
+    yt_dlp: Any,
+    auth_opts: dict[str, Any],
+    blocklist: dict[str, Any],
+    args: argparse.Namespace,
+    exclude_kws: tuple[str, ...],
+    seen_ids: set[str],
+    channel_counts: collections.Counter[str],
+    group_counts: collections.Counter[str],
+    drop_reasons: collections.Counter[str],
+    new_candidates: list[dict[str, Any]],
+) -> None:
+    """Sweep /videos tab of 22 verified clean channels (no keyword lock), sampling randomly."""
+    rng = random.Random(args.seed)  # noqa: S311 - deterministic channel sampling
+    flat_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "ignoreerrors": True,
+        "extract_flat": "in_playlist",
+        "playlistend": args.sweep_depth,
+        "socket_timeout": 20,
+        **auth_opts,
+    }
+    for group_name, ch_urls in DEFAULT_SWEEP_CHANNELS.items():
+        print(f"\n=== Channel Sweep: {group_name} ({len(ch_urls)} channels) ===")
+        for ch_url in ch_urls:
+            if group_counts[group_name] >= args.per_group_target:
+                break
+            try:
+                with yt_dlp.YoutubeDL(flat_opts) as ydl:
+                    res = ydl.extract_info(ch_url, download=False)
+            except Exception as exc:  # noqa: BLE001
+                print(f"  Sweep failed '{ch_url}': {exc}")
+                continue
+            if not isinstance(res, dict):
+                continue
+            root_cid = res.get("channel_id") or res.get("uploader_id")
+            root_ch = res.get("channel") or res.get("uploader") or ""
+            entries = [e for e in (res.get("entries") or []) if isinstance(e, dict)]
+            rng.shuffle(entries)
+            picked_from_ch = 0
+            for entry in entries:
+                if group_counts[group_name] >= args.per_group_target or picked_from_ch >= args.max_per_channel:
+                    break
+                enriched = {
+                    **entry,
+                    "channel_id": entry.get("channel_id") or root_cid,
+                    "channel": entry.get("channel") or entry.get("uploader") or root_ch,
+                }
+                if _accept_entry(
+                    enriched,
+                    group_name,
+                    f"sweep:{ch_url}",
+                    blocklist,
+                    args,
+                    exclude_kws,
+                    seen_ids,
+                    channel_counts,
+                    group_counts,
+                    drop_reasons,
+                    new_candidates,
+                ):
+                    picked_from_ch += 1
+            print(f"  {root_ch or ch_url}: +{picked_from_ch} (group={group_counts[group_name]}/{args.per_group_target})")
+            if args.delay > 0:
+                time.sleep(args.delay)
+
+
+def _search_short_queries(
+    yt_dlp: Any,
+    auth_opts: dict[str, Any],
+    blocklist: dict[str, Any],
+    args: argparse.Namespace,
+    exclude_kws: tuple[str, ...],
+    seen_ids: set[str],
+    channel_counts: collections.Counter[str],
+    group_counts: collections.Counter[str],
+    drop_reasons: collections.Counter[str],
+    new_candidates: list[dict[str, Any]],
+) -> None:
+    """Supplement with short 2-3 word organic intent queries (no hardcoded channel names)."""
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "ignoreerrors": True,
+        "extract_flat": False,
+        "socket_timeout": 20,
+        **auth_opts,
+    }
+    for group_name, queries in DEFAULT_SHORT_QUERIES.items():
+        if group_counts[group_name] >= args.per_group_target:
+            continue
+        print(f"\n=== Short Intent Queries: {group_name} (current={group_counts[group_name]}/{args.per_group_target}) ===")
+        for query in queries:
+            if group_counts[group_name] >= args.per_group_target:
+                break
+            search_spec = f"ytsearch{args.results_per_query}:{query}"
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    res = ydl.extract_info(search_spec, download=False)
+            except Exception as exc:  # noqa: BLE001
+                print(f"  Query failed '{query}': {exc}")
+                continue
+            for entry in (res or {}).get("entries") or []:
+                if group_counts[group_name] >= args.per_group_target:
+                    break
+                if not isinstance(entry, dict):
+                    continue
+                _accept_entry(
+                    entry,
+                    group_name,
+                    f"short_query:{query}",
+                    blocklist,
+                    args,
+                    exclude_kws,
+                    seen_ids,
+                    channel_counts,
+                    group_counts,
+                    drop_reasons,
+                    new_candidates,
+                )
+            if args.delay > 0:
+                time.sleep(args.delay)
+
+
+def _sample_local_json(
+    local_json_path: Path,
+    blocklist: dict[str, Any],
+    args: argparse.Namespace,
+    exclude_kws: tuple[str, ...],
+    seen_ids: set[str],
+    channel_counts: collections.Counter[str],
+    group_counts: collections.Counter[str],
+    drop_reasons: collections.Counter[str],
+    new_candidates: list[dict[str, Any]],
+) -> None:
+    """Sample suitable videos from local other_child_related_videos.json if provided."""
+    if not local_json_path.exists():
+        raise FileNotFoundError(f"Local JSON not found: {local_json_path}")
+    rng = random.Random(args.seed)  # noqa: S311 - deterministic local JSON sampling
+    raw_lines = [l for l in local_json_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    rng.shuffle(raw_lines)
+    group_name = "local_suitable_pool"
+    for line in raw_lines:
+        if group_counts[group_name] >= args.per_group_target:
+            break
+        obj = json.loads(line)
+        lbl = str(obj.get("classification_label") or obj.get("predicted_label") or "").lower()
+        if lbl and lbl != "suitable":
+            continue
+        snip = obj.get("snippet") or {}
+        dur = parse_iso8601_duration((obj.get("contentDetails") or {}).get("duration"))
+        entry = {
+            "id": obj.get("id"),
+            "title": snip.get("title"),
+            "channel": snip.get("channelTitle"),
+            "channel_id": snip.get("channelId"),
+            "duration": dur,
+            "thumbnail": ((snip.get("thumbnails") or {}).get("default") or {}).get("url", ""),
+        }
+        _accept_entry(
+            entry,
+            group_name,
+            f"local_json:{local_json_path.name}",
+            blocklist,
+            args,
+            exclude_kws,
+            seen_ids,
+            channel_counts,
+            group_counts,
+            drop_reasons,
+            new_candidates,
+        )
+
+
 def run_search(args: argparse.Namespace) -> list[dict[str, Any]]:
-    """Search YouTube candidates per group using yt-dlp and write filtered candidates.jsonl."""
-    yt_dlp = load_yt_dlp(args.yt_dlp_dir)
-    auth_opts = _build_auth_opts(args.cookies, args.cookies_from_browser)
+    """Run Model-Driven Broad Discovery (sweep / short_query / hybrid / local_json)."""
     blocklist_path = args.hn_dir / "leakage_blocklist.json"
     blocklist = build_leakage_blocklist(args.manifest, args.groundtruth, out_path=blocklist_path)
     print(
@@ -231,69 +512,63 @@ def run_search(args: argparse.Namespace) -> list[dict[str, Any]]:
 
     drop_reasons: collections.Counter[str] = collections.Counter()
     exclude_kws = tuple(args.exclude_keywords)
-
-    ydl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-        "ignoreerrors": True,
-        "extract_flat": False,
-        "socket_timeout": 20,
-        **auth_opts,
-    }
-
     new_candidates: list[dict[str, Any]] = []
-    for group_name, queries in DEFAULT_GROUP_QUERIES.items():
-        print(f"\n=== Searching group: {group_name} (current={group_counts[group_name]}/{args.per_group_target}) ===")
-        for query in queries:
-            if group_counts[group_name] >= args.per_group_target:
-                break
-            search_spec = f"ytsearch{args.results_per_query}:{query}"
-            try:
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    res = ydl.extract_info(search_spec, download=False)
-            except Exception as exc:  # noqa: BLE001
-                print(f"  Query failed '{query}': {exc}")
-                continue
-            entries = (res or {}).get("entries") or []
-            for entry in entries:
-                if group_counts[group_name] >= args.per_group_target:
-                    break
-                if not isinstance(entry, dict):
-                    continue
-                ok, reason, ckey = evaluate_candidate(
-                    entry,
-                    blocklist=blocklist,
-                    min_duration=args.min_duration,
-                    max_duration=args.max_duration,
-                    exclude_keywords=exclude_kws,
-                    seen_ids=seen_ids,
-                    channel_counts=channel_counts,
-                    max_per_channel=args.max_per_channel,
-                )
-                if not ok:
-                    drop_reasons[reason] += 1
-                    continue
-                vid = str(entry["id"]).strip()
-                seen_ids.add(vid)
-                channel_counts[ckey] += 1
-                group_counts[group_name] += 1
-                new_candidates.append(
-                    {
-                        "id": vid,
-                        "group": group_name,
-                        "query": query,
-                        "title": str(entry.get("title") or "").strip(),
-                        "channel": str(entry.get("channel") or entry.get("uploader") or "").strip(),
-                        "channel_id": str(entry.get("channel_id") or entry.get("uploader_id") or "").strip(),
-                        "creator_key": ckey,
-                        "duration": float(entry["duration"]),
-                        "url": f"https://www.youtube.com/watch?v={vid}",
-                        "thumbnail": str(entry.get("thumbnail") or ""),
-                    }
-                )
-            if args.delay > 0:
-                time.sleep(args.delay)
+
+    if args.search_mode == "local_json":
+        if args.local_json is None:
+            raise ValueError("--local-json is required when --search-mode local_json")
+        _sample_local_json(
+            args.local_json,
+            blocklist,
+            args,
+            exclude_kws,
+            seen_ids,
+            channel_counts,
+            group_counts,
+            drop_reasons,
+            new_candidates,
+        )
+    else:
+        yt_dlp = load_yt_dlp(args.yt_dlp_dir)
+        auth_opts = _build_auth_opts(args.cookies, args.cookies_from_browser)
+        if args.search_mode in {"sweep", "hybrid"}:
+            _sweep_channels(
+                yt_dlp,
+                auth_opts,
+                blocklist,
+                args,
+                exclude_kws,
+                seen_ids,
+                channel_counts,
+                group_counts,
+                drop_reasons,
+                new_candidates,
+            )
+        if args.search_mode in {"short_query", "hybrid"}:
+            _search_short_queries(
+                yt_dlp,
+                auth_opts,
+                blocklist,
+                args,
+                exclude_kws,
+                seen_ids,
+                channel_counts,
+                group_counts,
+                drop_reasons,
+                new_candidates,
+            )
+        if args.local_json is not None and args.local_json.exists():
+            _sample_local_json(
+                args.local_json,
+                blocklist,
+                args,
+                exclude_kws,
+                seen_ids,
+                channel_counts,
+                group_counts,
+                drop_reasons,
+                new_candidates,
+            )
 
     all_candidates = existing_candidates + new_candidates
     args.hn_dir.mkdir(parents=True, exist_ok=True)
@@ -302,8 +577,10 @@ def run_search(args: argparse.Namespace) -> list[dict[str, Any]]:
         encoding="utf-8",
     )
     summary = {
+        "search_mode": args.search_mode,
         "total_candidates": len(all_candidates),
         "new_candidates": len(new_candidates),
+        "unique_creators": len(channel_counts),
         "by_group": dict(group_counts),
         "by_creator": dict(channel_counts.most_common()),
         "drop_reasons": dict(drop_reasons),
@@ -462,8 +739,10 @@ def run_manifest(args: argparse.Namespace) -> list[dict[str, Any]]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Leakage-safe Hard-Negative crawler & manifest builder for v3.")
+    parser = argparse.ArgumentParser(description="Model-Driven Broad Discovery Hard-Negative crawler for v3.")
     parser.add_argument("--step", choices=("search", "download", "manifest", "all"), required=True)
+    parser.add_argument("--search-mode", choices=("sweep", "short_query", "hybrid", "local_json"), default="hybrid")
+    parser.add_argument("--local-json", type=Path, default=None, help="Optional other_child_related_videos.json path")
     parser.add_argument("--raw-dir", type=Path, default=DEFAULT_RAW_DIR)
     parser.add_argument("--hn-dir", type=Path, default=DEFAULT_HN_DIR)
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST_PATH)
@@ -473,14 +752,16 @@ def main() -> None:
     parser.add_argument("--cookies", type=Path, default=None)
     parser.add_argument("--cookies-from-browser", type=str, default=None)
     parser.add_argument("--per-group-target", type=int, default=95)
+    parser.add_argument("--sweep-depth", type=int, default=60, help="Recent videos fetched per channel /videos tab")
     parser.add_argument("--results-per-query", type=int, default=20)
     parser.add_argument("--min-duration", type=int, default=60)
     parser.add_argument("--max-duration", type=int, default=600)
-    parser.add_argument("--max-per-channel", type=int, default=25)
+    parser.add_argument("--max-per-channel", type=int, default=12)
     parser.add_argument("--max-height", type=int, default=360)
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--delay", type=float, default=1.0)
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--overwrite-search", action="store_true")
     parser.add_argument("--exclude-keywords", nargs="*", default=list(DEFAULT_EXCLUDE_KEYWORDS))
     args = parser.parse_args()
