@@ -354,6 +354,8 @@ Hệ thống tách biệt thành hai thành phần: Web Extension (Client) xử 
 | Web Extension | Giao diện chặn và cảnh báo; tạm dừng và phát video; gửi phân đoạn buffer; giữ hàng đợi thực thi theo mốc thời gian |
 | Backend API | Nhận dạng giọng nói; suy luận audio-visual; phân loại văn bản độc hại; trả kết quả theo cửa sổ kèm trạng thái từng nhãn |
 
+Chi tiết thiết kế Backend API 4 tầng (FastAPI bất đồng bộ 2 luồng, Redis `ZSET` cô lập phiên và Shared Cache lượng tử hóa, GPU Dynamic Batching, Fail-Closed Safe Curtain, Stress Test và hợp đồng API) xem tại [00-backend-architecture-overview.md](concepts/backend/00-backend-architecture-overview.md).
+
 ### 5.2 Ba tầng lọc phân cấp
 
 Để giảm chi phí tính toán cho Server, lưu lượng duyệt web đi qua ba tầng lọc:

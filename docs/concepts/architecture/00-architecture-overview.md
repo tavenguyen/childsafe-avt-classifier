@@ -65,3 +65,10 @@ Nhánh **Transcript** (`VAD → Faster-Whisper → Language Router → RoBERTa /
 | 05 | [05-visual-fusion-and-causal-conv1d.md](./05-visual-fusion-and-causal-conv1d.md) | Tư duy 2 luồng (Hướng A) vs 3 luồng (Hướng B), `LayerNorm`, Missing Flag và `Causal Conv1D` |
 | 06 | [06-weakly-supervised-mil-and-topk-head.md](./06-weakly-supervised-mil-and-topk-head.md) | $\text{Top-}K$ MIL Pooling (vs Mean / Ngưỡng cứng), Hard Negative Mining và `Masked BCE Loss` |
 | 07 | [07-production-bottlenecks-and-runtime-optimization.md](./07-production-bottlenecks-and-runtime-optimization.md) | FIFO Buffer $L$ (kèm Seek Reset), Mini-Batching 2–3 cửa sổ và bộ lọc Hysteresis check |
+
+---
+
+## 5. Bộ tài liệu liên quan khác
+
+- **Huấn luyện & Trích xuất đặc trưng:** [00-training-pipeline-overview.md](../training/00-training-pipeline-overview.md)
+- **Kiến trúc Backend API & Nền tảng Serving:** [00-backend-architecture-overview.md](../backend/00-backend-architecture-overview.md)
