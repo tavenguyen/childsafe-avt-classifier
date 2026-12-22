@@ -62,7 +62,7 @@ Popup ở góc thanh công cụ Chrome giữ gọn bốn nhóm thao tác:
 
 1. Công tắc bật/tắt chế độ bảo vệ.
 2. Đèn trạng thái Backend lấy từ `GET /readyz` (Xanh: sẵn sàng, Vàng: đang khởi động/Warmup `503`, Đỏ: mất kết nối) kèm nút **"Đánh thức server"** gọi `GET /readyz` trước khi mở YouTube (hữu ích khi container Modal vừa ngủ sau `180 s` rảnh).
-3. Ô cấu hình URL Backend (mặc định `https://<ten-app>.modal.run`, có thể đổi sang `http://localhost:8000` hoặc `https://*.trycloudflare.com`) và công tắc bật/tắt **Demo HUD**.
+3. Ô cấu hình URL Backend (mặc định `https://<ten-app>.modal.run`; hỗ trợ dán nhanh `https://*.trycloudflare.com` khi chuyển sang phương án dự phòng Google Colab T4 + Cloudflare Quick Tunnel vì máy cá nhân không có GPU, hoặc `http://localhost:8000` khi self-host — nhờ đã khai báo sẵn trong `host_permissions`), kèm công tắc bật/tắt **Demo HUD**.
 4. Tùy chọn kiểu `Soft Intervention` mặc định: **Tiếng Beep êm (`1000 Hz`)** hoặc **Chỉ tắt tiếng (Silent Mute)**, kèm bộ đếm số trang/video đã chặn trong phiên.
 
 ---

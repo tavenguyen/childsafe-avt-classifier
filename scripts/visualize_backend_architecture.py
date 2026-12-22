@@ -1078,22 +1078,22 @@ def draw_fig06_stress_test_latency_throughput() -> Path:
 
 
 def draw_fig07_deployment_modal_vs_selfhost() -> Path:
-    """Compare Live MVP on Modal Starter vs Self-Host Docker Compose deployment."""
-    fig = plt.figure(figsize=(15.4, 8.6), dpi=300)
+    """Compare Modal Starter (Primary), Colab T4 + Cloudflare Tunnel (Fallback), and Self-Host Docker Compose."""
+    fig = plt.figure(figsize=(15.6, 8.6), dpi=300)
     fig.text(
         0.5,
         0.968,
-        "Kiến trúc Hạ tầng Triển khai: Modal Starter (Live MVP) vs. Self-Host Docker Compose",
+        "Kiến trúc Hạ tầng Triển khai: Modal Starter · Dự phòng Colab Tunnel · Self-Host Docker",
         ha="center",
         va="top",
-        fontsize=14.6,
+        fontsize=14.4,
         fontweight="bold",
         color=PALETTE.text,
     )
     fig.text(
         0.5,
         0.924,
-        "Cùng giao thức Thin Extension (chỉ nhận JSON) · Chuyển đổi giữa Demo 0đ và Production mở rộng ngang",
+        "Cùng giao thức Thin Extension (chỉ nhận JSON) · Chọn đường dẫn linh hoạt trong Popup Extension",
         ha="center",
         va="top",
         fontsize=9.8,
@@ -1105,120 +1105,123 @@ def draw_fig07_deployment_modal_vs_selfhost() -> Path:
     ax.set_ylim(0, 1)
     ax.axis("off")
 
-    # Left half: A. Live MVP on Modal Starter
+    # Left column: A. Modal Starter (Primary)
     _zone(
-        ax, 0.015, 0.03, 0.47, 0.93,
-        "A. Live MVP trên Modal Starter (Mặc định Demo GitHub)",
-        "1 Container duy nhất · Scale-to-zero · Free Tier (giới hạn 30 USD/tháng)",
+        ax, 0.012, 0.04, 0.315, 0.92,
+        "A. Modal Starter (Chính — Demo GitHub)",
+        "URL cố định · Scale-to-zero · Limit 30 USD",
         PALETTE.teal, "#061412",
     )
-
     _node(
-        ax, 0.045, 0.70, 0.41, 0.16,
-        "Chrome Extension (Thin Client)",
-        "Tải nhẹ vài trăm KB · URL cố định https://<app>.modal.run\n"
-        "Nút Đánh thức /readyz · Cold-start SERVER_WAKING_UP $\\leq 35\\text{ s}$",
+        ax, 0.030, 0.72, 0.279, 0.145,
+        "Extension (Mặc định)",
+        "https://<app>.modal.run\nNút Đánh thức /readyz\nSERVER_WAKING_UP <= 35 s",
         PALETTE.blue,
     )
-
-    _zone(
-        ax, 0.040, 0.26, 0.42, 0.36,
+    _node(
+        ax, 0.030, 0.45, 0.279, 0.20,
         "1 Container duy nhất",
-        "max_containers=1 · scaledown=180 s · limit 30 USD",
+        "max_containers=1 · scaledown=180 s\ngpu=\"T4\" (AV FP16) · cpu=4.0 (240p\n+ Whisper int8 + RoBERTa CPU)\nmemory=12288 · memory_store",
         PALETTE.yellow, "#141207",
     )
     _node(
-        ax, 0.055, 0.285, 0.195, 0.23,
-        "Compute (GPU + CPU)",
-        "gpu=\"T4\" (AV FP16)\n"
-        "cpu=4.0 (ffmpeg 240p\n"
-        "+ Whisper int8 + RoBERTa)\n"
-        "memory=12288 MB",
+        ax, 0.030, 0.23, 0.279, 0.15,
+        "Bảo vệ & Secrets",
+        "Modal Secrets (Safe Browsing Key)\nRate Limit 30–60 req/phút/IP\nDEMO_ACCESS_CODE (tùy chọn)",
         PALETTE.orange,
     )
     _node(
-        ax, 0.260, 0.285, 0.185, 0.23,
-        "State & Bảo vệ",
-        "STORE_BACKEND=memory\n"
-        "(In-memory FIFO/Cache)\n"
-        "Modal Secrets\n"
-        "Rate Limit",
-        PALETTE.yellow,
-    )
-
-    _node(
-        ax, 0.045, 0.06, 0.41, 0.135,
+        ax, 0.030, 0.065, 0.279, 0.115,
         "Modal Volume (Lưới an toàn D1)",
-        "Pre-cached Demo Pack ($4$–$6$ video) · Fallback khi YouTube chặn IP cloud",
+        "Pre-cached Demo Pack (4–6 video)\nFallback khi YouTube chặn IP",
         PALETTE.red, "#1A0D0E",
     )
+    _arrow(ax, (0.17, 0.72), (0.17, 0.65), PALETTE.blue)
+    _arrow(ax, (0.17, 0.45), (0.17, 0.38), PALETTE.orange)
+    _arrow(ax, (0.17, 0.23), (0.17, 0.18), PALETTE.red, style="--")
 
-    _arrow(ax, (0.25, 0.70), (0.25, 0.62), PALETTE.blue)
-    ax.text(0.262, 0.66, "HTTPS JSON", fontsize=7.6, color=PALETTE.blue, va="center")
-    _arrow(ax, (0.25, 0.26), (0.25, 0.195), PALETTE.red, style="--")
-    ax.text(0.262, 0.228, "Fallback D1", fontsize=7.6, color=PALETTE.red, va="center")
-
-    # Right half: B. Self-Host Docker Compose
+    # Middle column: B. Colab T4 + Cloudflare Quick Tunnel (Practical Fallback)
     _zone(
-        ax, 0.515, 0.03, 0.47, 0.93,
-        "B. Self-Host Docker Compose (Mở rộng Production)",
-        "Stateless Gateway · Redis nguyên tử · Nhân bản ngang Multi-GPU",
-        PALETTE.blue, "#071118",
+        ax, 0.342, 0.04, 0.315, 0.92,
+        "B. Colab T4 + Tunnel (Dự phòng thực tế)",
+        "Thay máy cá nhân không có GPU rời",
+        PALETTE.purple, "#110B19",
     )
-
     _node(
-        ax, 0.545, 0.70, 0.41, 0.16,
-        "Chrome Extension (Thin Client)",
-        "Đổi URL sang http://localhost:8000 hoặc domain riêng\n"
-        "Cùng giao thức API · Không chứa trọng số mô hình",
+        ax, 0.360, 0.72, 0.279, 0.145,
+        "Extension (Dán URL vào Popup)",
+        "https://<slug>.trycloudflare.com\nLưu & Kiểm tra /readyz\n(cấp sẵn trong host_permissions)",
         PALETTE.blue,
     )
-
     _node(
-        ax, 0.545, 0.48, 0.41, 0.14,
+        ax, 0.360, 0.49, 0.279, 0.16,
+        "Cloudflare Quick Tunnel",
+        "cloudflared --url 127.0.0.1:8000\nĐường hầm HTTPS tạm thời\nRequest < 3 s (trần Tunnel 100 s)",
+        PALETTE.purple,
+    )
+    _node(
+        ax, 0.360, 0.24, 0.279, 0.18,
+        "Colab T4 (2 vCPU · 16 GB VRAM)",
+        "uvicorn --workers 1 · memory_store\nAV FP16 + TRANSCRIPT_DEVICE=cuda\n(int8_float16, giảm tải cho 2 vCPU)",
+        PALETTE.yellow, "#141207",
+    )
+    _node(
+        ax, 0.360, 0.065, 0.279, 0.125,
+        "Google Drive 5TB (Cache CF1/CF3)",
+        "Copy weights vào Colab (< 20 s)\nPre-cached Demo Pack dự phòng",
+        PALETTE.teal, "#071612",
+    )
+    _arrow(ax, (0.50, 0.72), (0.50, 0.65), PALETTE.blue)
+    _arrow(ax, (0.50, 0.49), (0.50, 0.42), PALETTE.purple)
+    _arrow(ax, (0.50, 0.24), (0.50, 0.19), PALETTE.teal, style="--")
+
+    # Right column: C. Self-Host Docker Compose (Production Scaling)
+    _zone(
+        ax, 0.672, 0.04, 0.315, 0.92,
+        "C. Self-Host Docker (Mở rộng ngang)",
+        "Stateless Gateway · Redis · Multi-GPU",
+        PALETTE.blue, "#071118",
+    )
+    _node(
+        ax, 0.690, 0.72, 0.279, 0.145,
+        "Extension (Domain riêng)",
+        "http://localhost:8000 hoặc HTTPS riêng\nCùng giao thức API · Chỉ nhận JSON",
+        PALETTE.blue,
+    )
+    _node(
+        ax, 0.690, 0.49, 0.279, 0.16,
         "FastAPI Gateways (Stateless)",
-        "uvicorn --workers N · Single-Flight & Rate Limit\n"
-        "Tiếp nhận video_id + timestamp · Điều phối tác vụ",
+        "uvicorn --workers N\nSingle-Flight & Rate Limit\nTiếp nhận video_id + timestamp",
         PALETTE.yellow,
     )
-
     _node(
-        ax, 0.545, 0.265, 0.41, 0.14,
+        ax, 0.690, 0.265, 0.279, 0.155,
         "Redis (Shared State & Cache)",
-        "STORE_BACKEND=redis · ZSET (Session FIFO)\n"
-        "Chính sách bộ nhớ allkeys-lru · Lua atomic",
+        "STORE_BACKEND=redis · ZSET FIFO\nChính sách allkeys-lru · Lua atomic",
         PALETTE.teal,
     )
-
     _node(
-        ax, 0.545, 0.06, 0.195, 0.14,
-        "Multi GPU Workers",
-        "1 Process / 1 GPU\nDynamic Batching (AV FP16)",
+        ax, 0.690, 0.065, 0.132, 0.14,
+        "Multi GPU\nWorkers",
+        "1 Proc / 1 GPU\nAV FP16",
         PALETTE.orange,
     )
     _node(
-        ax, 0.760, 0.06, 0.195, 0.14,
-        "Transcript CPU Pool",
-        "ffmpeg + Whisper int8\n+ RoBERTa (chạy nền)",
+        ax, 0.837, 0.065, 0.132, 0.14,
+        "Transcript\nCPU Pool",
+        "Whisper int8\n+ RoBERTa",
         PALETTE.purple,
     )
-
-    _arrow(ax, (0.75, 0.70), (0.75, 0.62), PALETTE.blue)
-    ax.text(0.762, 0.66, "REST JSON", fontsize=7.6, color=PALETTE.blue, va="center")
-
-    _arrow(ax, (0.73, 0.48), (0.73, 0.405), PALETTE.teal)
-    _arrow(ax, (0.77, 0.405), (0.77, 0.48), PALETTE.teal)
-    ax.text(0.785, 0.442, "Đọc/Ghi State", fontsize=7.5, color=PALETTE.teal, va="center")
-
-    _arrow(ax, (0.68, 0.265), (0.642, 0.20), PALETTE.orange)
-    _arrow(ax, (0.82, 0.265), (0.858, 0.20), PALETTE.purple)
+    _arrow(ax, (0.83, 0.72), (0.83, 0.65), PALETTE.blue)
+    _arrow(ax, (0.83, 0.49), (0.83, 0.42), PALETTE.teal)
+    _arrow(ax, (0.78, 0.265), (0.756, 0.205), PALETTE.orange)
+    _arrow(ax, (0.88, 0.265), (0.903, 0.205), PALETTE.purple)
 
     _callout(
         fig,
-        "Nguyên tắc triển khai: 100% model chạy trên GPU Server, Extension chỉ nhận JSON; "
-        "Modal dùng 1 container + Volume dự phòng cho Demo 0đ, còn Self-Host dùng Redis để mở rộng ngang.",
+        "Nguyên tắc dự phòng: Modal Starter (Chính) và Colab T4 + Cloudflare Tunnel (Dự phòng thực tế) đều chạy 100% AI trên T4, chỉ cần đổi Backend URL trong Popup Extension.",
         edge=PALETTE.blue,
-        face="#0A161F",
+        face="#0A1820",
     )
     return _save_figure(fig, "fig07_deployment_modal_vs_selfhost.png")
 

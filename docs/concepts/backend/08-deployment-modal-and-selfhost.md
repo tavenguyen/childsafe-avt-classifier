@@ -40,13 +40,13 @@ Nhờ tách bạch này, người test từ GitHub không cần máy tính có G
 
 Hệ thống giữ nguyên một bộ mã nguồn `src/childsafe_api/` và chuyển đổi hành vi qua biến môi trường (`STORE_BACKEND=memory` hoặc `STORE_BACKEND=redis`):
 
-| Khía cạnh | Chế độ A: Live MVP trên Modal Starter (Mặc định Demo) | Chế độ B: Self-Host Docker Compose (Mở rộng / Dự phòng) |
-|---|---|---|
-| **Hạ tầng** | **Modal Starter** (`$0/tháng` + `$30` credit miễn phí, GPU **T4 16 GB**) | Máy chủ Linux/PC có GPU NVIDIA + `docker-compose.yml` |
-| **Đường dẫn API** | HTTPS cố định `https://<ten-app>.modal.run` gắn sẵn trong Extension | `http://localhost:8000` (hoặc đổi URL trong Popup Extension) |
-| **Lưu trữ trạng thái** | `STORE_BACKEND=memory` trên **đúng 1 container** (`max_containers=1`) | `STORE_BACKEND=redis` dùng chung cho nhiều API Gateway và GPU Worker |
-| **Vòng đời container** | Tự ngủ về `0` sau `180 s` rảnh để tiết kiệm credit | Chạy thường trực `24/7` |
-| **Mục đích sử dụng** | Giảng viên và người xem GitHub test trực tiếp bất cứ lúc nào | Chứng minh khả năng mở rộng ngang (Horizontal Scaling) và chạy dự phòng |
+| Khía cạnh | Chế độ A: Modal Starter (Mặc định Demo GitHub) | Chế độ B: Colab T4 + Cloudflare Tunnel (Dự phòng thực tế) | Chế độ C: Self-Host Docker Compose (Mở rộng Production) |
+|---|---|---|---|
+| **Hạ tầng** | **Modal Starter** (`$0/tháng` + `$30` credit, GPU **T4 16 GB**, `4 vCPU`, `12 GB` RAM) | **Google Colab Free** (GPU **T4 16 GB**, `2 vCPU`, `~12.7 GB` RAM) | Máy chủ Linux/PC có GPU NVIDIA + `docker-compose.yml` |
+| **Đường dẫn API** | HTTPS cố định `https://<ten-app>.modal.run` gắn sẵn trong Extension | HTTPS tạm thời `https://<slug>.trycloudflare.com` dán vào Popup | `http://localhost:8000` (hoặc domain riêng trong Popup) |
+| **Lưu trữ trạng thái** | `STORE_BACKEND=memory` trên **1 container** (`max_containers=1`) | `STORE_BACKEND=memory` trên tiến trình `uvicorn` (`workers=1`) | `STORE_BACKEND=redis` dùng chung cho nhiều Gateway và Worker |
+| **Vòng đời** | Tự ngủ về `0` sau `180 s` rảnh để tiết kiệm credit | Chạy theo phiên Colab (tự ngắt khi rảnh `~90 phút`) | Chạy thường trực `24/7` |
+| **Mục đích** | Giảng viên và người xem GitHub test trực tiếp bất cứ lúc nào | Dự phòng 0đ khi Modal hết credit/lỗi mà máy cá nhân không có GPU | Chứng minh khả năng mở rộng ngang (Horizontal Scaling) |
 
 ![Đối chiếu triển khai Live MVP trên Modal Starter và Self-Host Docker Compose](./assets/fig07_deployment_modal_vs_selfhost.png)
 
@@ -108,16 +108,35 @@ Các dải IP cloud công cộng thường bị YouTube chặn bằng thông bá
 - **Trần chi tiêu cứng `$30`:** Cấu hình Spending Limit cứng ở `$30` trên tài khoản Modal (kèm cảnh báo ở `$15` và `$25`). Với đơn giá khoảng `$0.65–$0.75/giờ` cho cấu hình T4 + 4 vCPU + 12 GB RAM, `$30` tương đương khoảng `40 giờ` GPU chạy liên tục.
 - **Khóa dự phòng `DEMO_ACCESS_CODE`:** Bổ sung biến môi trường tùy chọn `DEMO_ACCESS_CODE`; khi cần hạn chế truy cập công khai, chỉ cần bật biến này trên Modal và nhập mã tương ứng trong Popup Extension.
 
-### 4.3 Phương án Fallback (Docker / Colab)
+### 4.3 Chuyển nhanh sang phương án dự phòng
 
-Nếu hết credit Modal hoặc muốn test video YouTube bất kỳ bằng IP dân cư (tránh chặn bot):
-
-- **Self-Host Docker Compose:** Chạy `docker compose up` trên máy có GPU NVIDIA, mở Popup Extension và đổi URL Backend từ `https://<ten-app>.modal.run` sang `http://localhost:8000`.
-- **Google Colab + Cloudflare Tunnel:** Chạy `src/childsafe_api/` trên GPU T4 của Colab và dán URL `https://*.trycloudflare.com` vào Popup Extension.
+Khi hết credit Modal, cần debug trực tiếp trên notebook hoặc máy cá nhân không có GPU rời, người dùng chỉ cần mở Popup Extension và đổi URL Backend sang **Google Colab T4 + Cloudflare Tunnel** (Mục 5) hoặc **Docker Compose** trên máy chủ Linux.
 
 ---
 
-## 5. Bảng tổng hợp 7 điểm yếu hạ tầng Modal (`D1–D7`)
+## 5. Phương án Dự phòng 1: Google Colab T4 + Cloudflare Quick Tunnel
+
+Vì máy tính cá nhân của người phát triển không có GPU rời phù hợp, **Google Colab T4 nối qua Cloudflare Quick Tunnel** là phương án dự phòng thực tế chính cho Modal Starter (tận dụng cùng T4 16 GB miễn phí và Google Drive 5TB đã lưu sẵn trọng số từ pipeline huấn luyện).
+
+### 5.1 Luồng vận hành 4 bước
+
+1. **Khởi chạy trên Colab:** Mở notebook triển khai trên Google Colab (`T4 16 GB`), copy trọng số từ Google Drive vào ổ cục bộ Colab (`< 20 s`) để không phải tải lại từ Hugging Face.
+2. **Chạy Backend API nội bộ:** Khởi động `uvicorn childsafe_api.main:create_app --factory --host 127.0.0.1 --port 8000 --workers 1` với `STORE_BACKEND=memory`.
+3. **Mở đường hầm HTTPS:** Chạy song song `cloudflared tunnel --url http://127.0.0.1:8000` để lấy URL tạm thời dạng `https://<random-slug>.trycloudflare.com`.
+4. **Kết nối từ Extension:** Mở Popup Chrome Extension $\rightarrow$ dán URL `trycloudflare.com` vào ô **Backend URL** $\rightarrow$ bấm **"Lưu & Kiểm tra `/readyz`"** $\rightarrow$ mở YouTube sử dụng bình thường.
+
+### 5.2 Bốn điểm yếu thực tế của Colab + Tunnel (`CF1–CF4`) & cách xử lý
+
+| Mã | Mức độ | Điểm yếu của Colab + Cloudflare Tunnel | Hậu quả thực tế | Hướng xử lý gọn nhẹ |
+|---|---|---|---|---|
+| **CF1** | Blocker | **Colab Free chỉ cấp `2 vCPU` (thấp hơn `4 vCPU` của Modal) & IP Google Cloud vẫn có thể bị YouTube hỏi bot** | Chạy Whisper/RoBERTa trên CPU như Modal sẽ làm `2 vCPU` nghẽn với `ffmpeg 240p`; hoặc `yt-dlp` gặp lỗi `429/bot` | Bật `TRANSCRIPT_DEVICE=cuda` ngay trên T4 (`faster-whisper int8_float16, beam_size=1` + `RoBERTa FP16`, chỉ thêm `~1.5 GB` trên `16 GB` VRAM); mount sẵn **Pre-cached Demo Pack** (4–6 video mẫu) trên Google Drive |
+| **CF2** | Major | **URL `*.trycloudflare.com` đổi mới mỗi lần bật lại & phiên rảnh tự ngắt sau `~90 phút`** | Extension giữ URL cũ sẽ báo mất kết nối (`Safe Curtain`) cho tới khi dán lại URL mới | Có ô **Backend URL** + nút **"Lưu & Kiểm tra `/readyz`"** ở Popup (đã cấp sẵn `https://*.trycloudflare.com/*` trong `host_permissions`), kèm keep-alive nhẹ khi đang demo |
+| **CF3** | Major | **Mất `2–4 phút` tải lại `~2.6–3.0 GB` weights mỗi phiên Colab mới** | Tốn thời gian chờ trước khi demo hoặc bảo vệ đồ án | Lưu sẵn trọng số Hugging Face và `runs/causal_fusion_v3/` trên Google Drive để copy sang ổ cục bộ Colab trong `< 20 s` |
+| **CF4** | Medium | **Giới hạn `100 s`/request của Cloudflare Quick Tunnel & link ngẫu nhiên không có lớp bảo vệ riêng** | Timeout nếu xử lý quá lâu hoặc người lạ gọi ké nếu lộ link trên màn hình | Các request `/infer/*` luôn trả `< 3 s` (dưới xa trần `100 s`); bật `DEMO_ACCESS_CODE` tùy chọn trong Popup khi cần khóa truy cập |
+
+---
+
+## 6. Bảng tổng hợp 7 điểm yếu hạ tầng Modal (`D1–D7`)
 
 | Mã | Mức độ | Điểm yếu phát hiện trên Modal | Hậu quả thực tế nếu bỏ qua | Hướng vá / gia cố trong kiến trúc |
 |---|---|---|---|---|
