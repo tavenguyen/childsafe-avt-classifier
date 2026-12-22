@@ -707,7 +707,7 @@ Ghi chú: ý tưởng gốc không chỉ định [P3] làm backbone; đây là t
 
 ## 10. Roadmap
 
-Đây là đề xuất thứ tự thực hiện, không phải cam kết trong ý tưởng gốc.
+Đây là đề xuất thứ tự thực hiện mức nghiên cứu, không phải cam kết trong ý tưởng gốc. Lộ trình triển khai kỹ thuật chi tiết (`Goals`, `Non-Goals`, `ADR-001`–`ADR-010`, checklist `Phase 0`–`Phase 5`, `Verification Gates` và `Rollback`) xem tại [implementation-roadmap.md](./implementation-roadmap.md).
 
 | Giai đoạn | Mục tiêu | Đầu ra | Phụ thuộc |
 |---|---|---|---|
