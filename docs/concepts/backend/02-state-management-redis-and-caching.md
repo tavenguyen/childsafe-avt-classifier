@@ -28,7 +28,7 @@ related: "docs/concepts/backend/00-backend-architecture-overview.md, docs/concep
 Backend dùng **Redis** làm tầng bộ nhớ tốc độ cao tách biệt khỏi tiến trình FastAPI, chia làm hai kho độc lập:
 
 1. **Kho Trạng thái Riêng theo Phiên (Session State):** Lưu hàng đợi lịch sử $L$ vector đặc trưng gần nhất dưới khóa `session:{session_id}:video:{video_id}:hist` dạng `ZSET` (sắp theo `window_idx`) và bộ đếm Hysteresis `hyst`, gắn TTL `300 s`. Lưu trên Server giúp đường truyền nhẹ gấp $L$ lần so với việc Extension gửi lại lịch sử mỗi lần gọi API.
-2. **Kho Cache Dùng chung toàn Server (Shared Cache):** Lưu kết quả suy luận theo khóa đã lượng tử hóa `cache:av:v3:{video_id}:w:{window_idx}` để mọi người xem lại hoặc người xem khác nhận câu trả lời trong vài mili-giây mà không cần chạy lại GPU. Kho này kèm thêm **Hot Feature Cache** ngắn hạn để tránh lỗ hổng lịch sử khi chuyển từ Cache Hit sang Cache Miss, và cơ chế xác nhận đa phiên để chống đầu độc cờ `HARD_BLOCK`.
+2. **Kho Cache Dùng chung toàn Server (Shared Cache):** Lưu kết quả suy luận theo khóa đa nền tảng gọn nhẹ đã lượng tử hóa `av_v3:{source}:{video_id}:w2:{window_idx}` để mọi người xem lại hoặc người xem khác nhận câu trả lời trong vài mili-giây mà không cần chạy lại GPU. Ngoài ra có hai khóa phụ trợ mới: `media_url:{source}:{video_id}` (URL stream từ `yt-dlp`, TTL ngắn) và `url_check:{hostname}` (kết quả lọc URL lớp 2, TTL `6–24 h`). Kho này kèm thêm **Hot Feature Cache** ngắn hạn để tránh lỗ hổng lịch sử khi chuyển từ Cache Hit sang Cache Miss, và cơ chế xác nhận đa phiên cho các ca báo động giả.
 
 ![Quản lý trạng thái và bộ nhớ đệm trên Redis](./assets/fig03_redis_state_and_cache_hardening.png)
 
@@ -48,7 +48,7 @@ Vì sao không lưu $L$ vector đó ngay trong biến Python (RAM nội bộ) c�
 
 Mỗi cửa sổ $W = 2.0\text{ s}$ sau khi qua 3 backbone đóng băng tạo ra 3 vector `768` chiều (tổng `2304` chiều, tương đương `4.6 KB` ở `FP16`).
 
-- **Nếu lưu trên Server (Redis):** Extension chỉ gửi đúng **1 cửa sổ mới nhất** (`video_id`, `session_id`, `timestamp_sec`, 16 ảnh `224x224` + audio 2 s). Server trích xuất 1 vector mới rồi ghép với $L - 1$ vector cũ đang nằm sẵn trong Redis.
+- **Nếu lưu trên Server (Redis):** Extension chỉ gửi tín hiệu nhẹ của **1 cửa sổ mới nhất** (`source`, `video_id`, `session_id`, `timestamp_sec`, `playback_rate`, `is_ad`, `audio_lang`). Server tự đọc media từ đệm RAM `20–30 s`, trích xuất 1 vector mới rồi ghép với $L - 1$ vector cũ đang nằm sẵn trong Redis.
 - **Nếu lưu trên Client:** Trình duyệt phải tự giữ và gửi lại cả mảng vector hoặc nhiều đoạn video cũ qua mạng ở mỗi bước, làm băng thông tăng gấp $L$ lần và dễ làm hỏng độ trễ `<= 500 ms`.
 
 ### 2.3 Chọn độ dài lịch sử $L$: Đối chiếu kết quả Ablation từ `causal_fusion_v3`
@@ -109,10 +109,13 @@ Cách xử lý gồm ba quy tắc:
 
 - **Lượng tử hóa mốc thời gian (Timestamp Quantization):** Người dùng tua tự do thường dừng ở các mốc lẻ như `120.2 s` hoặc `121.4 s`. Trước khi tra hoặc ghi cache, Backend quy mọi mốc thời gian về chỉ số lưới cố định:
   $$\text{window\_idx} = \left\lfloor \frac{\text{timestamp\_sec}}{W} \right\rfloor \quad (W = 2.0\text{ s})$$
-  Mọi mốc trong đoạn $[120.0, 122.0)$ đều khớp chung một khóa `cache:av:v3:{video_id}:w:60`, giúp giữ Cache Hit Rate ổn định khi tua. Gắn hậu tố phiên bản mô hình (`v3`) vào khóa cho phép vô hiệu hóa sạch cache cũ ngay khi nâng cấp lên `v4`.
-- **Chống đầu độc Cache toàn cục (Cache Poisoning):** Một ca báo động giả (hoặc kẻ xấu cố tình gửi khung hình bạo lực kèm `video_id` của phim hoạt hình sạch) không bao giờ được phép khóa vĩnh viễn video đó cho toàn bộ người dùng khác. Thiết kế tách rõ hai mức:
+  Mọi mốc trong đoạn $[120.0, 122.0)$ đều khớp chung một khóa `av_v3:youtube:{video_id}:w2:60`, giúp giữ Cache Hit Rate ổn định khi tua. Đưa `source` và hậu tố phiên bản (`av_v3`, `w2` = cửa sổ `2 s`) vào khóa cho phép hỗ trợ nhiều nền tảng và vô hiệu hóa sạch cache cũ ngay khi nâng cấp lên `v4`.
+- **Chống đầu độc Cache toàn cục (Cache Poisoning):** Với kiến trúc **Hướng 2 (Server-Fetch)**, Client không còn gửi ảnh/audio nên **triệt tiêu hoàn toàn** khả năng kẻ xấu giả mạo khung hình bạo lực để đầu độc Cache của một `video_id` sạch. Tuy vậy, một ca báo động giả ngẫu nhiên từ mô hình vẫn không nên khóa vĩnh viễn video đó cho toàn bộ người dùng khác. Thiết kế vẫn tách rõ hai mức:
   - **Mức phiên hiện tại:** Chặn ngay lập tức để bảo vệ an toàn cho đứa trẻ đang xem.
-  - **Mức toàn cục (`video_verdict:v3:{video_id}`):** Chỉ nâng lên `HARD_BLOCK` dùng chung khi thỏa đồng thời điều kiện đủ ngữ cảnh (`context_len >= L_min`) và đạt xác nhận lặp lại (Quorum từ nhiều phiên độc lập hoặc qua một Worker phía Server tự kiểm chứng lại video gốc), kèm TTL hữu hạn (`1–24 giờ`).
+  - **Mức toàn cục (`video_verdict:v3:{video_id}`):** Chỉ nâng lên `HARD_BLOCK` dùng chung khi thỏa đồng thời điều kiện đủ ngữ cảnh (`context_len >= L_min`) và đạt xác nhận lặp lại (Quorum từ nhiều phiên độc lập), kèm TTL hữu hạn (`1–24 giờ`).
+- **Hai khóa phụ trợ của Hướng 2:**
+  - `media_url:{source}:{video_id}`: Lưu URL stream ngắn hạn do `yt_dlp.YoutubeDL` phân giải (TTL ngắn hơn thời hạn chữ ký CDN của YouTube) để tránh gọi `yt-dlp` lặp lại khi người dùng tua hoặc mở lại cùng video.
+  - `url_check:{hostname}`: Lưu kết quả kiểm tra tên miền lớp 2 từ `POST /api/v1/url/check` (Google Safe Browsing + long-tail blocklist), TTL `6–24 h`, chỉ khóa theo `hostname` nên không lộ path/query người dùng.
 
 ### 3.3 Vá Điểm yếu #4 và #5: Hot Feature Cache và Single-Flight
 

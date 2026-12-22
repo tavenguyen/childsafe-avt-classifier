@@ -25,7 +25,9 @@ related: "docs/00-idea.md (mục 5.1, 5.4, 5.7), docs/concepts/backend/00-backen
 
 ## 1. Kết luận trước
 
-Backend API nhận yêu cầu từ Web Extension qua giao thức HTTP trên nền FastAPI bất đồng bộ. Nhánh Audio-Visual (`POST /api/v1/infer/av`, cửa sổ `2.0 s`) và nhánh Transcript (`POST /api/v1/infer/transcript`, đoạn `8.0 s` chồng lấn `2.0 s`) phải gọi tách rời nhau. Nếu gộp chung cả hai vào một request đồng bộ duy nhất, nhánh Audio-Visual dù tính xong trong khoảng `290 ms` vẫn bị kẹt chờ `Faster-Whisper` xử lý xong câu thoại (thường `1.5–2.5 s`), kéo dài màn hình chờ ở giây `0 s` và làm hỏng trải nghiệm khởi động an toàn (Safe Start UX).
+Backend API nhận tín hiệu nhẹ từ **Thin Extension** (`BaseVideoAdapter` + `YouTubeAdapter`, hỗ trợ cả `/watch?v=` và `/shorts/`) qua giao thức HTTP trên nền FastAPI bất đồng bộ. Extension không dùng thẻ `<video>` ẩn, không chụp `<canvas>` và không upload file WAV hay ảnh JPEG; toàn bộ media được Backend tự kéo bằng `media_fetcher.py` (Hướng 2). Nhánh Audio-Visual (`POST /api/v1/infer/av`, cửa sổ `2.0 s`) và nhánh Transcript (`POST /api/v1/infer/transcript`, đoạn `8.0 s` chồng lấn `2.0 s`) chạy song song, tách rời nhau. Nếu gộp chung cả hai vào một request đồng bộ duy nhất, nhánh Audio-Visual dù tính xong trong khoảng `290 ms` vẫn bị kẹt chờ `Faster-Whisper` xử lý xong câu thoại (thường `1.5–2.5 s`), kéo dài màn hình chờ ở giây `0 s`.
+
+Ngoài hai luồng suy luận, Backend cung cấp thêm hai endpoint nhẹ: `POST /api/v1/video/prepare` (Extension bắn sớm ngay lúc `onCommitted` để `yt-dlp` và `ffmpeg` kịp kéo đệm `20–30 s` vào RAM) và `POST /api/v1/url/check` (proxy Google Safe Browsing giấu API Key + long-tail blocklist + Redis Cache `6–24 h`, chỉ nhận `hostname`, không gửi path/query).
 
 ---
 
@@ -40,7 +42,7 @@ Mỗi HTTP Request gồm bốn phần chính:
 - **Method (Phương thức):** Cho biết hành động muốn làm. Trong dự án này, `GET` dùng để tra cứu dữ liệu không thay đổi trạng thái (ví dụ kiểm tra trạng thái video hoặc `/healthz`), còn `POST` dùng để gửi dữ liệu media lên suy luận hoặc gửi lệnh xóa bộ đệm phiên.
 - **URL Path (Đường dẫn):** Địa chỉ định danh chức năng, gắn phiên bản rõ ràng như `/api/v1/infer/av` để sau này nâng cấp lên `/v2` mà không làm hỏng Extension bản cũ.
 - **Headers (Tiêu đề):** Chứa siêu dữ liệu như loại dữ liệu gửi (`Content-Type: application/json` hoặc `multipart/form-data`) và khóa xác thực (`X-API-Key`).
-- **Body (Thân dữ liệu):** Chứa nội dung chính (metadata như `video_id`, `session_id`, `timestamp_sec`, cùng mảng khung hình và đoạn âm thanh).
+- **Body (Thân dữ liệu):** Chứa tín hiệu điều khiển cực nhẹ (`source`, `video_id`, `session_id`, `timestamp_sec`, `playback_rate`, `is_ad`, `audio_lang`), chỉ vài trăm byte mỗi request — không còn đính kèm khung hình hay âm thanh.
 
 Mỗi HTTP Response trả về một **Status Code** (mã trạng thái 3 chữ số) để Extension biết yêu cầu thành công hay gặp lỗi gì:
 
@@ -50,7 +52,7 @@ Mỗi HTTP Response trả về một **Status Code** (mã trạng thái 3 chữ 
 | `400` | Bad Request | Dữ liệu đúng định dạng nhưng sai logic (ví dụ `timestamp_sec < 0`) | Ghi log lỗi, không gửi lại y hệt |
 | `422` | Unprocessable Entity | Sai cấu trúc schema (thiếu trường bắt buộc, sai kiểu dữ liệu) | Kiểm tra lại phiên bản payload của Extension |
 | `429` | Too Many Requests | Vượt giới hạn tần suất (Rate Limit) | Giảm nhịp gửi theo Backoff |
-| `503` | Service Unavailable | Model chưa nạp xong hoặc GPU Worker tạm mất kết nối | Thử lại có giới hạn; quá `3 s` bật Safe Curtain |
+| `503` | Service Unavailable | Model chưa nạp xong hoặc GPU Worker tạm mất kết nối | Thử lại có giới hạn; quá `cold_start_timeout = 8 s` (giây `0 s`) hoặc `steady_state_timeout = 3 s` (steady-state) bật Safe Curtain |
 | `504` | Gateway Timeout | Quá thời gian chờ suy luận trên Server | Giống `503`, chuyển sang cơ chế Fail-Closed |
 
 ### 2.2 Đồng bộ (Synchronous) và Bất đồng bộ (Asynchronous)
@@ -98,7 +100,10 @@ Hai nhánh AI của dự án có bản chất tín hiệu và mức độ rủi 
 Như minh họa ở Hình 2:
 
 - Ở phương án **đồng bộ gộp (A)**, nhánh Audio-Visual xử lý xong cửa sổ đầu tiên $W_0$ chỉ sau `290 ms`, nhưng Server chưa trả HTTP Response về vì phải chờ nhánh Transcript gom đủ ngữ cảnh câu nói và chạy xong `Faster-Whisper` + `RoBERTa` (`~2100 ms`). Trẻ phải nhìn màn hình chờ trên 2 giây dù hình ảnh đã được xác nhận an toàn từ rất sớm.
-- Ở phương án **bất đồng bộ hai luồng (B)**, Extension bắn hai request độc lập. Request `/api/v1/infer/av` mang cờ ưu tiên `priority = "safe_start"` được xử lý và trả kết quả sau khoảng `320 ms`, lập tức mở khóa cho video chạy. Trong lúc đó, request `/api/v1/infer/transcript` chạy song song ở nền và trả về danh sách khoảng thời gian từng từ độc hại (`beep_spans: [{start_sec, end_sec}]`) để Extension đưa vào Action Queue và chèn tiếng Beep đúng lúc con trỏ phát đi qua.
+- Ở phương án **bất đồng bộ hai luồng (B)**, Extension bắn sớm `POST /api/v1/video/prepare` lúc `onCommitted`, sau đó gọi tách rời `/api/v1/infer/av` và `/api/v1/infer/transcript` (chỉ gửi tín hiệu nhẹ).
+  - **Cold-Start (`t = 0 s`, video mới chưa có cache):** Server phải chạy `yt-dlp` và kéo đoạn đệm đầu tiên vào RAM trước khi giải mã cửa sổ `W0`, nên Extension áp ngưỡng chờ **`cold_start_timeout = 8 s`**.
+  - **Steady-State (các cửa sổ tiếp theo):** Đọc thẳng từ đệm `20–30 s` (`240p` nén + PCM `16 kHz`) đã nằm sẵn trên RAM. Request `/api/v1/infer/av` mang cờ ưu tiên `priority = "safe_start"` (ở `t = 0 s` khi đã warm/cache) hoặc `normal` giữ độ trễ **$P_{95} \le 500\text{ ms}$**, với ngưỡng Safe Curtain **`steady_state_timeout = 3 s`**.
+  - Trong lúc đó, request `/api/v1/infer/transcript` chạy song song ở nền trên cùng đoạn audio trên RAM và trả về `beep_spans: [{start_sec, end_sec}]` để Extension chèn tiếng Beep đúng lúc con trỏ phát đi qua.
 
 ### 3.2 Điểm cần lưu ý khi tách hai luồng
 

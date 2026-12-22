@@ -1,5 +1,8 @@
 # Kế hoạch Thiết kế Kiến trúc Backend API, Tài liệu Nền tảng & Hình minh họa
 
+> [!NOTE]
+> **Cập nhật ranh giới Client–Server (Hướng 2):** Kế hoạch lịch sử dưới đây được lập theo giả định cũ (Extension gửi 16 ảnh JPEG `224×224` + audio). Ranh giới mới đã chốt (**Thin Extension + Server-Fetch Gọn `240p`/Audio Prefetch + URL Filter 2 lớp**, bỏ lọc từ khóa Metadata) được đặc tả đồng bộ tại [00-client-server-boundary-and-overview.md](../client/00-client-server-boundary-and-overview.md) và đã cập nhật vào bộ `docs/concepts/backend/00..07`.
+
 ## 1. Mục tiêu & Bối cảnh
 
 Xây dựng trọn bộ **thiết kế kiến trúc Backend API** cho hệ thống **ChildSafe Audio-Visual-Transcript**, đồng thời chuẩn hóa thành một bộ **tài liệu học thuật & kỹ thuật** tại `docs/concepts/backend/` (ngang hàng với `docs/concepts/architecture/` và `docs/concepts/training/`) kèm **6 hình minh họa chuẩn 3Blue1Brown**.

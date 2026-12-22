@@ -25,7 +25,7 @@ related: "docs/00-idea.md (mục 5.4, 5.7, 6), docs/concepts/backend/00-backend-
 
 ## 1. Kết luận trước
 
-Tầng Quyết định không so sánh trực tiếp điểm logit thô với một ngưỡng cố định `0.5`. Mỗi cửa sổ đầu ra từ `causal_fusion_v3` đi qua ba bước: hiệu chuẩn nhiệt độ (**Temperature Scaling**), chọn bộ ngưỡng theo miền nội dung (`animation` hoặc `live_action` qua **SigLIP Domain Router** khóa theo phiên) và lọc nhiễu bằng **Hysteresis 2 ngưỡng** ($\tau_{\text{med}}, \tau_{\text{high}}$). Khi gặp sự cố mạng hoặc quá tải GPU, Extension bắt buộc vận hành theo nguyên tắc **Fail-Closed**: giữ luồng phát nếu vùng đệm Look-ahead vẫn còn kết quả an toàn trong `< 3 s`, quá `3 s` lập tức bật **Safe Curtain** (tạm dừng, làm mờ, tắt tiếng) cho tới khi API phản hồi trở lại.
+Tầng Quyết định không so sánh trực tiếp điểm logit thô với một ngưỡng cố định `0.5`. Mỗi cửa sổ đầu ra từ `causal_fusion_v3` đi qua ba bước: hiệu chuẩn nhiệt độ (**Temperature Scaling**), chọn bộ ngưỡng theo miền nội dung (`animation` hoặc `live_action` qua **SigLIP Domain Router** khóa theo phiên) và lọc nhiễu bằng **Hysteresis 2 ngưỡng** ($\tau_{\text{med}}, \tau_{\text{high}}$). Ngoài ra, lỗi `age_restricted` từ `yt-dlp` được ánh xạ thẳng thành **`HARD_BLOCK (reason: "platform_age_restricted")`** mà không cần chạy GPU. Khi gặp sự cố mạng hoặc quá tải, Extension bắt buộc vận hành theo nguyên tắc **Fail-Closed** với 2 ngưỡng Safe Curtain tách biệt: **`cold_start_timeout = 8 s`** (giây `0 s` video mới chưa có cache, phải chờ `yt-dlp`) và **`steady_state_timeout = 3 s`** (khi đang phát, đọc từ đệm `20–30 s` trên RAM).
 
 ![Chính sách phản ứng phân cấp Hysteresis và máy trạng thái Fail-Closed](./assets/fig05_tiered_policy_and_fail_closed.png)
 
@@ -97,15 +97,15 @@ Khi Extension gửi một video YouTube mới lên, Backend chưa biết trướ
 |---|---|---|---|
 | `ALLOW` | Cả 3 nhãn AV dưới ngưỡng và không có đoạn `Toxic Speech` | `action: "ALLOW"`, `probs` | Phát bình thường |
 | `SOFT_INTERVENTION` | 3 nhãn AV đều an toàn; **chỉ** nhánh Transcript phát hiện `Toxic Speech` | `action: "SOFT_INTERVENTION"`, `beep_spans: [{start_sec, end_sec, word}]` | Giữ nguyên hình ảnh, tắt tiếng hoặc chèn tiếng Beep và che phụ đề đúng khoảng `[start_sec - pad, end_sec + pad]` |
-| `HARD_BLOCK` | Bất kỳ nhãn nào trong `violence`, `disturbing`, `nsfw` vượt $\tau_{\text{high}}$ (1 cửa sổ) hoặc vượt $\tau_{\text{med}}$ (2 cửa sổ liên tiếp) | `action: "HARD_BLOCK"`, `triggered_label`, `probs` | Khóa cứng trình phát trước khi con trỏ chạm mốc vi phạm; không làm mờ tạm rồi cho phát tiếp (tránh rò rỉ biên thời gian) |
+| `HARD_BLOCK` | Bất kỳ nhãn nào trong `violence`, `disturbing`, `nsfw` vượt $\tau_{\text{high}}$ (1 cửa sổ) hoặc vượt $\tau_{\text{med}}$ (2 cửa sổ liên tiếp), **hoặc** `yt-dlp` báo `age_restricted` | `action: "HARD_BLOCK"`, `triggered_label` (hoặc `reason: "platform_age_restricted"`), `probs` | Khóa cứng trình phát trước khi con trỏ chạm mốc vi phạm; không làm mờ tạm rồi cho phát tiếp (tránh rò rỉ biên thời gian) |
 
 ### 4.2 Quy trình máy trạng thái Safe Curtain (Fail-Closed)
 
-1. **Khởi động (`SAFE_START` tại `t = 0 s`):** Extension tạm dừng video, giữ ảnh thu nhỏ kèm lớp phủ kiểm tra trong lúc chờ kết quả cửa sổ đầu tiên $W_0$ (`~300 ms`). Nếu $W_0$ an toàn thì tự động phát; nếu vi phạm thì chuyển thẳng sang `HARD_BLOCK`.
-2. **Đang phát (`PLAYING_LOOKAHEAD`):** Gửi đón đầu trước con trỏ phát `5–10 s`.
-3. **Mất phản hồi dưới `3 s`:** Nếu API chậm hoặc trả `503`/`504` nhưng hàng đợi Look-ahead vẫn còn các cửa sổ đã duyệt an toàn phía trước con trỏ phát, video tiếp tục chạy bình thường trong lúc Extension chạy Retry (Exponential Backoff + Jitter).
-4. **Mất phản hồi từ `3 s` trở lên hoặc cạn vùng đệm an toàn (`SAFE_CURTAIN`):** Tự động tạm dừng, phủ lớp mờ (`backdrop-filter: blur`), tắt tiếng và hiện thông báo *"Đang kết nối lại máy chủ kiểm tra an toàn..."*. Ngay khi API trả `200 OK` trở lại, gỡ màn che và tiếp tục phát mà không cần tải lại trang.
-5. **Tua video (`Seek / Scrub`):** Bật ngay `SAFE_CURTAIN`, gửi lệnh xóa hàng đợi phiên (`is_seek = true`), chờ cửa sổ đầu tiên tại vị trí mới (`~300–500 ms`) rồi mở khóa lại.
+1. **Khởi động (`SAFE_START` tại `t = 0 s`, `cold_start_timeout = 8 s`):** Extension bắn sớm `POST /api/v1/video/prepare` lúc `onCommitted`, tạm dừng video và giữ ảnh thu nhỏ kèm lớp phủ kiểm tra trong lúc chờ cửa sổ đầu tiên $W_0$. Nếu video đã warm/cache, $W_0$ trả về nhanh (`~300 ms`); nếu là video mới phải chờ `yt-dlp` + kéo đoạn đệm đầu tiên, cho phép chờ tới **`cold_start_timeout = 8 s`**. Nếu `yt-dlp` báo `age_restricted`, chuyển thẳng sang `HARD_BLOCK (reason: "platform_age_restricted")`.
+2. **Đang phát (`PLAYING_LOOKAHEAD`):** Gửi tín hiệu đón đầu trước con trỏ phát `5–10 s` (Backend đọc từ đệm `20–30 s` trên RAM, $P_{95} \le 500\text{ ms}$).
+3. **Mất phản hồi dưới `3 s` (`steady_state_timeout`):** Nếu API chậm hoặc trả `503`/`504` nhưng hàng đợi Look-ahead vẫn còn các cửa sổ đã duyệt an toàn phía trước con trỏ phát, video tiếp tục chạy bình thường trong lúc Extension chạy Retry (Exponential Backoff + Jitter).
+4. **Mất phản hồi vượt ngưỡng (`>= 3 s` steady-state hoặc `>= 8 s` cold-start) hoặc cạn vùng đệm an toàn (`SAFE_CURTAIN`):** Tự động tạm dừng, phủ lớp mờ (`backdrop-filter: blur`), tắt tiếng và hiện thông báo *"Đang kết nối lại máy chủ kiểm tra an toàn..."*. Ngay khi API trả `200 OK` trở lại, gỡ màn che và tiếp tục phát mà không cần tải lại trang.
+5. **Tua video (`Seek / Scrub`, debounce `350 ms`):** Sau khi người dùng ngừng kéo thanh thời gian `350 ms`, bật `SAFE_CURTAIN`, gửi lệnh xóa hàng đợi phiên (`is_seek = true`; Backend tự `kill()` `ffmpeg` cũ của phiên nếu đang prefetch dở), chờ cửa sổ đầu tiên tại vị trí mới rồi mở khóa lại.
 
 ### 4.3 Ba ngoại lệ thực tế trên YouTube cần xử lý đồng bộ (Vá Điểm yếu #7)
 

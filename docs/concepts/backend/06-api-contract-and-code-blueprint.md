@@ -29,10 +29,12 @@ Mọi endpoint nghiệp vụ đặt dưới tiền tố `/api/v1`, yêu cầu he
 
 | Method | Đường dẫn | Mục đích | Mã phản hồi chuẩn |
 |---|---|---|---|
-| `POST` | `/api/v1/infer/av` | Suy luận nhánh Audio-Visual cho 1 cửa sổ `2.0 s` (ưu tiên cao, mở khóa Safe Start) | `200`, `400`, `413`, `422`, `429`, `503`, `504` |
-| `POST` | `/api/v1/infer/transcript` | Suy luận nhánh Transcript cho đoạn audio `8.0 s` (chạy nền, trả `beep_spans`) | `200`, `400`, `413`, `422`, `429`, `503`, `504` |
-| `GET` | `/api/v1/video/{video_id}/status` | Tra nhanh trạng thái `video_verdict` toàn cục tại giây `0 s` trước khi gửi media | `200`, `422`, `503` |
-| `POST` | `/api/v1/session/reset` | Xóa nguyên tử hàng đợi `ZSET` và bộ đếm Hysteresis khi người dùng tua (`Seek`) | `200`, `422` |
+| `POST` | `/api/v1/video/prepare` | Extension bắn sớm lúc `onCommitted` để `media_fetcher.py` phân giải `yt-dlp` và kéo sẵn đệm `20–30 s` (`240p` + PCM `16 kHz`) | `200`, `400`, `422`, `429`, `503` |
+| `POST` | `/api/v1/url/check` | Kiểm tra URL lớp 2 (chỉ nhận `hostname`, proxy Google Safe Browsing + long-tail blocklist + Redis Cache `6–24 h`) | `200`, `400`, `422`, `429`, `503` |
+| `POST` | `/api/v1/infer/av` | Suy luận nhánh Audio-Visual cho 1 cửa sổ `2.0 s` từ đệm RAM (ưu tiên cao, mở khóa Safe Start) | `200`, `400`, `422`, `429`, `503`, `504` |
+| `POST` | `/api/v1/infer/transcript` | Suy luận nhánh Transcript cho đoạn audio `8.0 s` từ đệm RAM (chạy nền, trả `beep_spans`) | `200`, `400`, `422`, `429`, `503`, `504` |
+| `GET` | `/api/v1/video/{video_id}/status` | Tra nhanh trạng thái `video_verdict` toàn cục tại giây `0 s` | `200`, `422`, `503` |
+| `POST` | `/api/v1/session/reset` | Xóa nguyên tử hàng đợi `ZSET`, bộ đếm Hysteresis và hủy `ffmpeg` prefetch cũ khi người dùng tua (`Seek`, debounce `350 ms`) | `200`, `422` |
 | `GET` | `/healthz` | Liveness Probe — kiểm tra tiến trình HTTP còn sống | `200` |
 | `GET` | `/readyz` | Readiness Probe — chỉ trả `200` khi đã nạp xong model và hoàn tất CUDA Warmup | `200`, `503` |
 
@@ -44,11 +46,12 @@ Mọi schema đầu vào cấu hình `ConfigDict(frozen=True, extra="forbid")` �
 
 ### 2.1 `POST /api/v1/infer/av`
 
-**Request (chế độ chuẩn Production — `multipart/form-data` hoặc JSON nhẹ):**
+**Request (JSON tín hiệu nhẹ — Hướng 2, không upload media từ Client):**
 
 ```json
 {
   "session_id": "a1f9c2d0-8e4b-4b2a-9c31-6f2d8e1a4b90",
+  "source": "youtube",
   "video_id": "dQw4w9WgXcQ",
   "timestamp_sec": 121.4,
   "window_sec": 2.0,
@@ -56,28 +59,29 @@ Mọi schema đầu vào cấu hình `ConfigDict(frozen=True, extra="forbid")` �
   "is_seek": false,
   "is_ad": false,
   "playback_rate": 1.0,
-  "has_audio": true,
-  "frames_jpeg_b64": ["<16 ảnh JPEG 224x224 mã hóa base64 hoặc gửi dạng multipart binary>"],
-  "audio_pcm16_b64": "<32.000 mẫu PCM16 mono 16 kHz cho 2.0 s, hoặc null nếu video câm>"
+  "audio_lang": "en"
 }
 ```
 
 Ràng buộc kiểm tra biên:
 - `session_id`: UUIDv4 hợp lệ (ephemeral, đổi mới theo từng tab, không chứa thông tin định danh cá nhân).
-- `video_id`: chuỗi `1–64` ký tự theo regex `^[A-Za-z0-9_-]+$`.
+- `source`: nền tảng nguồn (ví dụ `"youtube"`, hỗ trợ `/watch?v=` và `/shorts/`).
+- `video_id`: với `source == "youtube"`, bắt buộc khớp regex chặt `^[A-Za-z0-9_-]{11}$` (chống SSRF / Argument Injection).
 - `timestamp_sec >= 0.0`, `window_sec == 2.0`, `0.25 <= playback_rate <= 4.0`.
 - `priority`: thuộc `{"safe_start", "normal"}`.
-- Số lượng khung hình bắt buộc bằng `16`; giới hạn tổng dung lượng HTTP body `MAX_BODY_BYTES = 2 MB` (chế độ chuẩn) và `PIL.Image.MAX_IMAGE_PIXELS` chống Decompression Bomb.
+- `audio_lang`: mã ngôn ngữ BCP-47 tùy chọn hoặc `null` (Backend ưu tiên track âm thanh gốc không `dubbed`).
 
 **Response (`200 OK`):**
 
 ```json
 {
+  "source": "youtube",
   "video_id": "dQw4w9WgXcQ",
   "window_idx": 60,
   "window_start_sec": 120.0,
   "window_end_sec": 122.0,
   "action": "ALLOW",
+  "reason": null,
   "triggered_label": null,
   "domain": "animation",
   "probs": {
@@ -92,19 +96,22 @@ Ràng buộc kiểm tra biên:
 }
 ```
 
+*(Khi `yt-dlp` gặp lỗi `age_restricted`, endpoint trả `action: "HARD_BLOCK"`, `reason: "platform_age_restricted"`, `probs: null` mà không chạy GPU.)*
+
 ### 2.2 `POST /api/v1/infer/transcript`
 
-**Request:**
+**Request (JSON tín hiệu nhẹ — Backend cắt lát `8 s` overlap `2 s` từ đệm PCM `16 kHz` trên RAM):**
 
 ```json
 {
   "session_id": "a1f9c2d0-8e4b-4b2a-9c31-6f2d8e1a4b90",
+  "source": "youtube",
   "video_id": "dQw4w9WgXcQ",
   "chunk_start_sec": 12.0,
   "chunk_end_sec": 20.0,
   "overlap_sec": 2.0,
   "is_ad": false,
-  "audio_pcm16_b64": "<audio mono 16 kHz cho đoạn 8.0 s>"
+  "audio_lang": "en"
 }
 ```
 
@@ -112,6 +119,7 @@ Ràng buộc kiểm tra biên:
 
 ```json
 {
+  "source": "youtube",
   "video_id": "dQw4w9WgXcQ",
   "chunk_start_sec": 12.0,
   "chunk_end_sec": 20.0,
@@ -129,7 +137,28 @@ Ràng buộc kiểm tra biên:
 }
 ```
 
-### 2.3 `GET /api/v1/video/{video_id}/status` và `POST /api/v1/session/reset`
+### 2.3 `POST /api/v1/video/prepare` và `POST /api/v1/url/check`
+
+- **`POST /api/v1/video/prepare`** (bắn sớm lúc `onCommitted` khi mở `/watch?v=` hoặc `/shorts/`):
+  ```json
+  {
+    "session_id": "a1f9c2d0-8e4b-4b2a-9c31-6f2d8e1a4b90",
+    "source": "youtube",
+    "video_id": "dQw4w9WgXcQ",
+    "start_sec": 0.0,
+    "audio_lang": null
+  }
+  ```
+  Response (`200 OK`): `{"status": "warming", "verdict": "UNKNOWN", "reason": null, "estimated_ready_ms": 2400}` (hoặc `verdict: "HARD_BLOCK", reason: "platform_age_restricted"` ngay nếu bị giới hạn tuổi).
+- **`POST /api/v1/url/check`** (Background Service Worker gọi lớp 2; **chỉ gửi `hostname`, không gửi path/query**):
+  ```json
+  {
+    "hostname": "example.com"
+  }
+  ```
+  Response (`200 OK`): `{"hostname": "example.com", "blocked": false, "category": null, "cache_hit": true}`.
+
+### 2.4 `GET /api/v1/video/{video_id}/status` và `POST /api/v1/session/reset`
 
 - `GET /api/v1/video/{video_id}/status` trả về:
   ```json
@@ -140,10 +169,10 @@ Ràng buộc kiểm tra biên:
     "model_version": "causal_fusion_v3"
   }
   ```
-  (`verdict` nhận một trong `{"UNKNOWN", "SAFE_SEEN", "HARD_BLOCK"}`). Nếu trả `HARD_BLOCK`, Extension chặn ngay ở giây `0 s` mà không cần gửi khung hình.
-- `POST /api/v1/session/reset` nhận `{"session_id": "...", "video_id": "...", "reason": "seek"}`, thực thi Lua Script xóa nguyên tử cả `hist` và `hyst`, trả về `{"status": "reset_ok"}`.
+  (`verdict` nhận một trong `{"UNKNOWN", "SAFE_SEEN", "HARD_BLOCK"}`). Nếu trả `HARD_BLOCK`, Extension chặn ngay ở giây `0 s`.
+- `POST /api/v1/session/reset` nhận `{"session_id": "...", "source": "youtube", "video_id": "...", "reason": "seek"}`, thực thi Lua Script xóa nguyên tử cả `hist` và `hyst` đồng thời `kill()` tiến trình `ffmpeg` prefetch cũ của phiên, trả về `{"status": "reset_ok"}`.
 
-### 2.4 Hợp đồng lỗi tập trung (Error Contract)
+### 2.5 Hợp đồng lỗi tập trung (Error Contract)
 
 Mọi lỗi đều được xử lý qua Exception Handler tập trung, trả cấu trúc thống nhất và **không bao giờ lộ traceback, đường dẫn tệp nội bộ hay khóa bí mật**:
 
@@ -164,7 +193,9 @@ Cấu hình Redis bắt buộc: `maxmemory <ngưỡng RAM>`, `maxmemory-policy a
 |---|---|---|---|---|
 | `session:{sid}:video:{vid}:hist` | `ZSET` | Member = vector `FP16` (`2304` chiều, `4.6 KB`), Score = `window_idx` | `300 s` (sliding) | Giữ đúng $L$ cửa sổ gần nhất theo đúng thứ tự thời gian, cô lập từng phiên (`#1`) |
 | `session:{sid}:video:{vid}:hyst` | `Hash` | `last_window_idx`, `domain_ema`, `hits_violence`, `hits_disturbing`, `hits_nsfw` | `300 s` (sliding) | Theo dõi Hysteresis 2 ngưỡng và EMA phân miền; xóa nguyên tử cùng `hist` khi Seek (`#7`, `#10`) |
-| `cache:av:{ver}:{vid}:w:{idx}` | `String` (JSON) | Kết quả `{action, probs, domain, context_len}` (`~100 B`) | `1800–21600 s` | Shared Cache kết quả lượng tử hóa; chỉ ghi khi `context_len >= L_min` và `is_ad == false` (`#3`, `#4`, `#7`) |
+| `av_v3:{source}:{video_id}:w2:{idx}` | `String` (JSON) | Kết quả `{action, probs, domain, context_len}` (`~100 B`) | `1800–21600 s` | Shared Cache kết quả lượng tử hóa đa nền tảng (`w2` = `2 s`); chỉ ghi khi `context_len >= L_min` và `is_ad == false` (`#3`, `#4`, `#7`) |
+| `media_url:{source}:{video_id}` | `String` (JSON) | URL stream ngắn hạn từ `yt-dlp` + thông tin track âm thanh gốc | Ngắn (nhỏ hơn hạn chữ ký CDN) | Tránh gọi `yt-dlp` lặp lại khi tua hoặc nhiều người cùng xem |
+| `url_check:{hostname}` | `String` (JSON) | `{blocked, category, source}` cho lọc URL lớp 2 | `21600–86400 s` (`6–24 h`) | Cache kết quả Google Safe Browsing / long-tail blocklist theo `hostname` |
 | `feat:av:{ver}:{vid}:w:{idx}` | `String` (Bytes) | Vector đặc trưng `FP16` (`4.6 KB`) | `300–600 s` | Hot Feature Cache giúp nạp lại `[w-L+1..w-1]` trong `< 2 ms` khi chuyển từ Hit sang Miss (`#4`) |
 | `video_verdict:{ver}:{vid}` | `String` (JSON) | `{verdict, triggered_label, quorum_count}` (`~80 B`) | `3600–86400 s` | Chặn ngay từ giây `0 s` cho video đã xác nhận đa phiên / kiểm chứng (`#3`, `#8`) |
 | `quorum:{ver}:{vid}:voters` | `HyperLogLog` / `Set` | Tập băm các phiên độc lập báo `HARD_BLOCK` | `3600 s` | Đếm số phiên độc lập đồng thuận trước khi nâng lên Global `HARD_BLOCK` (`#8`) |
@@ -175,10 +206,11 @@ Cấu hình Redis bắt buộc: `maxmemory <ngưỡng RAM>`, `maxmemory-policy a
 
 Áp dụng trực tiếp các nguyên tắc trong `python-secure-coding`:
 
-1. **Xác thực và chống lạm dụng tài nguyên:** Bắt buộc `X-API-Key` (so bằng `hmac.compare_digest`), Rate Limiting theo `session_id` / IP và giới hạn kích thước HTTP body (`413 Payload Too Large`) chống GPU DoS.
-2. **Xử lý media an toàn:** Kiểm tra kích thước ảnh bằng `PIL.Image.MAX_IMAGE_PIXELS` trước khi giải mã; ở chế độ fallback clip nén chỉ gọi `ffmpeg` qua `subprocess.run([...], shell=False, timeout=5.0)` với `-protocol_whitelist pipe,file` và giới hạn thời lượng tối đa `3.0 s`.
-3. **Nạp mô hình an toàn:** Trọng số `causal_fusion_v3` dùng định dạng `safetensors` (`model_fp16.safetensors`), không dùng `pickle` hay `torch.load(..., weights_only=False)`. Các backbone Hugging Face pin rõ mã commit `revision` khi triển khai production.
-4. **Quyền riêng tư trẻ em (Zero-Retention):** Khung hình và âm thanh chỉ nằm trong RAM trong vòng đời request (`< 500 ms`), không ghi xuống đĩa và không xuất vào log. `session_id` là UUIDv4 tạm thời sinh theo từng tab, tự hủy sau `300 s`.
+1. **Xác thực và chống lạm dụng tài nguyên (SSRF / Amplification):** Bắt buộc `X-API-Key` (so bằng `hmac.compare_digest`), Rate Limiting theo `session_id` / IP. Với YouTube, bắt buộc kiểm tra `video_id` khớp regex **`^[A-Za-z0-9_-]{11}$`** trước khi truyền vào `yt_dlp.YoutubeDL` — không nhận URL thô tùy ý từ Client. Giới hạn **tối đa `1` active prefetch/session** và Single-Flight theo `(video_id, segment_idx)` để chống Amplification.
+2. **Xử lý media an toàn (`media_fetcher.py`):** Dùng `yt_dlp.YoutubeDL` persistent trong RAM, ưu tiên track âm thanh gốc không `dubbed`, gọi `ffmpeg` qua `subprocess` với `shell=False`, timeout cứng, tự `kill()` tiến trình cũ khi người dùng Seek; không lưu media xuống đĩa.
+3. **Proxy an toàn cho URL Check lớp 2:** `/api/v1/url/check` chỉ nhận `hostname` (từ chối path/query để giữ quyền riêng tư duyệt web), giấu Google Safe Browsing API Key ở Server.
+4. **Nạp mô hình an toàn:** Trọng số `causal_fusion_v3` dùng định dạng `safetensors` (`model_fp16.safetensors`), không dùng `pickle` hay `torch.load(..., weights_only=False)`. Các backbone Hugging Face pin rõ mã commit `revision` khi triển khai production.
+5. **Quyền riêng tư trẻ em (Zero-Retention):** Đệm `240p` nén và PCM `16 kHz` chỉ nằm trong RAM theo vòng đời phiên, không ghi xuống đĩa và không xuất vào log. `session_id` là UUIDv4 tạm thời sinh theo từng tab, tự hủy sau `300 s`.
 
 ---
 
@@ -211,7 +243,8 @@ src/childsafe_api/
 ├── adapters/
 │   ├── memory_store.py           # In-memory StateStore (ZSET + Cache + TTL + Hysteresis) cho test và fallback
 │   ├── redis_store.py            # Async Redis StateStore (redis.asyncio + Lua atomic Seek/Hysteresis)
-│   ├── media_decoder.py          # Giải mã 16 JPEG 224x224 + PCM16 và sandbox CPU Pool fallback
+│   ├── media_fetcher.py          # yt_dlp persistent + prefetch 20-30s (240p + PCM 16kHz), Single-Flight, kill() khi Seek
+│   ├── media_decoder.py          # Giải mã RGB cuốn chiếu 2s (16->4) từ đệm 240p nén & cắt lát 8s overlap 2s cho Whisper
 │   ├── av_engine.py              # Nạp causal_fusion_v3 (.safetensors) + calibration.json + 3 backbones + SigLIP Router
 │   └── transcript_engine.py      # Faster-Whisper + Silero VAD + RoBERTa + Lexicon
 └── api/
@@ -220,6 +253,8 @@ src/childsafe_api/
         └── routers/
             ├── av.py             # POST /api/v1/infer/av
             ├── transcript.py     # POST /api/v1/infer/transcript
+            ├── prepare.py        # POST /api/v1/video/prepare
+            ├── url_check.py      # POST /api/v1/url/check
             ├── session.py        # POST /api/v1/session/reset, GET /api/v1/video/{video_id}/status
             └── health.py         # GET /healthz, GET /readyz
 ```

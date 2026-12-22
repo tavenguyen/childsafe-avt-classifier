@@ -7,7 +7,7 @@ status: draft
 date: "2026-12-19"
 language: vi
 scope: "Bản đồ tổng thể kiến trúc Backend API chạy mô hình causal_fusion_v3 theo thời gian thực, danh mục kiến thức web/backend nền tảng và liên kết điều hướng tài liệu chi tiết"
-related: "docs/00-idea.md, docs/concepts/architecture/00-architecture-overview.md, docs/concepts/training/00-training-pipeline-overview.md, docs/training-log.md"
+related: "docs/00-idea.md, docs/concepts/architecture/00-architecture-overview.md, docs/concepts/client/00-client-server-boundary-and-overview.md, docs/concepts/training/00-training-pipeline-overview.md, docs/training-log.md"
 ---
 
 # Bản đồ Kiến trúc Backend API: ChildSafe Audio-Visual-Transcript
@@ -19,7 +19,7 @@ related: "docs/00-idea.md, docs/concepts/architecture/00-architecture-overview.m
 | Loại tài liệu | Explanation + Reference Map |
 | Đối tượng đọc | Nhóm nghiên cứu, kỹ sư ML, người xây dựng Backend API và Web Extension |
 | Mục tiêu | Nắm trọn cấu trúc Backend API 4 tầng, tra cứu nhanh kiến thức nền tảng để viết chương Thiết kế Hệ thống và Thực nghiệm Hiệu năng trong báo cáo |
-| Tài liệu liên quan | [00-idea.md](../../00-idea.md) · [00-architecture-overview.md](../architecture/00-architecture-overview.md) · [training-log.md](../../training-log.md) |
+| Tài liệu liên quan | [00-idea.md](../../00-idea.md) · [00-architecture-overview.md](../architecture/00-architecture-overview.md) · [00-client-server-boundary-and-overview.md](../client/00-client-server-boundary-and-overview.md) · [training-log.md](../../training-log.md) |
 
 ---
 
@@ -40,10 +40,10 @@ Toàn bộ hệ thống chia thành bốn tầng có ranh giới trách nhiệm 
 
 | Tầng | Công nghệ chính | Trách nhiệm | Ràng buộc then chốt |
 |---|---|---|---|
-| **1. Tiếp nhận & Điều phối** | FastAPI, Pydantic v2, `asyncio` | Nhận request `/v1/infer/av` và `/v1/infer/transcript`, kiểm tra schema, xác thực `X-API-Key`, giới hạn tải, gộp request trùng (Single-Flight) | Không chạy giải mã media hoặc suy luận AI trực tiếp trên Event Loop |
-| **2. Bộ nhớ đệm & Trạng thái** | Redis (`String/JSON`, `ZSET`, Lua Script) + In-Memory fallback | Lưu hàng đợi lịch sử $L$ vector theo từng phiên (`session_id + video_id`), bộ đếm Hysteresis nguyên tử, Shared Cache kết quả lượng tử hóa và Hot Feature Cache | TTL `300 s` cho trạng thái phiên; `allkeys-lru` cho cache dùng chung; timeout kết nối `50–100 ms` |
-| **3. Giải mã & Suy luận** | CPU Decoder Pool, Dynamic Batcher, GPU Worker (`FP16`), Transcript Worker | Giải mã 1 lần dùng chung `16 -> 4` khung hình, gom lô động $(B_{\max}, t_{\text{wait}})$ trên GPU cho VideoMAE + SigLIP + AST + `causal_fusion_v3`, chạy song song Faster-Whisper + RoBERTa | Tách tiến trình GPU AV khỏi Transcript (CPU INT8 hoặc GPU riêng) để tránh cạnh tranh CUDA kernel |
-| **4. Quyết định & Phản hồi** | Temperature Scaling, SigLIP Domain Router, Hysteresis, Fail-Closed | Hiệu chuẩn xác suất theo miền (`animation` / `live_action`), áp ngưỡng $\tau_{\text{med}}, \tau_{\text{high}}$, trả `ALLOW`, `SOFT_INTERVENTION` (kèm mốc từng từ) hoặc `HARD_BLOCK` | Extension bật Safe Curtain ngay khi mất phản hồi $\ge 3\text{ s}$ |
+| **1. Tiếp nhận & Điều phối** | FastAPI, Pydantic v2, `asyncio` | Nhận tín hiệu nhẹ từ Thin Extension (`/v1/infer/av`, `/v1/infer/transcript`, `/v1/video/prepare`, `/v1/url/check`), kiểm tra schema (`video_id` regex `^[A-Za-z0-9_-]{11}$`), xác thực `X-API-Key`, giới hạn tải, gộp request trùng (Single-Flight) | Không upload WAV/JPEG từ Client; không chạy giải mã media hoặc suy luận AI trực tiếp trên Event Loop |
+| **2. Bộ nhớ đệm & Trạng thái** | Redis (`String/JSON`, `ZSET`, Lua Script) + In-Memory fallback | Lưu hàng đợi lịch sử $L$ vector theo từng phiên (`session_id + video_id`), bộ đếm Hysteresis nguyên tử, Shared Cache `av_v3:{source}:{video_id}:w2:{window_idx}`, `media_url:{source}:{video_id}`, `url_check:{hostname}` (6–24 h) và Hot Feature Cache | TTL `300 s` cho trạng thái phiên; `allkeys-lru` cho cache dùng chung; timeout kết nối `50–100 ms` |
+| **3. Giải mã & Suy luận** | `media_fetcher.py` (`yt-dlp` persistent), CPU Decoder Pool, Dynamic Batcher, GPU Worker (`FP16`), Transcript Worker | Kéo đệm `20–30 s` (`240p` nén ~2–4 MB + PCM `16 kHz` ~960 KB) vào RAM, giải mã RGB cuốn chiếu từng cửa sổ `2 s` (`16 -> 4`), gom lô động $(B_{\max}, t_{\text{wait}})$ trên GPU cho VideoMAE + SigLIP + AST + `causal_fusion_v3`, chạy song song Faster-Whisper + RoBERTa (`8 s`, overlap `2 s`) | Tách tiến trình GPU AV khỏi Transcript; tối đa 1 active prefetch/session; tự `kill()` `ffmpeg` cũ khi Seek |
+| **4. Quyết định & Phản hồi** | Temperature Scaling, SigLIP Domain Router, Hysteresis, Fail-Closed | Hiệu chuẩn xác suất theo miền (`animation` / `live_action`), áp ngưỡng $\tau_{\text{med}}, \tau_{\text{high}}$, ánh xạ `age_restricted` thành `HARD_BLOCK (reason: "platform_age_restricted")`, trả `ALLOW`, `SOFT_INTERVENTION` hoặc `HARD_BLOCK` | Safe Curtain 2 ngưỡng: `cold_start_timeout = 8 s` (giây `0 s`) và `steady_state_timeout = 3 s` (steady-state) |
 
 ---
 
@@ -56,7 +56,7 @@ Bảng dưới đây gom toàn bộ khái niệm nền tảng về kiến trúc 
 | **1. Nền tảng Web & API** | Client–Server, HTTP Request/Response, REST & OpenAPI, JSON vs Binary/Multipart, HTTP Status Codes (`200`, `400`, `422`, `503`, `504`), CORS, API Key, Rate Limit | [01](./01-web-api-foundations-and-async-dual-stream.md), [06](./06-api-contract-and-code-blueprint.md) | Chương Thiết kế Giao tiếp Client–Server |
 | **2. Bất đồng bộ & Concurrency** | Sync (Blocking) vs Async (Non-blocking), `asyncio` Event Loop, `asyncio.to_thread` vs Worker Queue, Backpressure (`Semaphore`, Bounded Queue), `lifespan`, `/healthz` và `/readyz` | [01](./01-web-api-foundations-and-async-dual-stream.md), [03](./03-decoding-and-gpu-dynamic-batching.md), [06](./06-api-contract-and-code-blueprint.md) | Lý giải chọn FastAPI và tách 2 luồng AV / Transcript |
 | **3. Trạng thái & Bộ nhớ đệm** | Stateless vs Stateful, Client Cache vs Server Shared Cache, Redis (`String/JSON`, `ZSET`), TTL, LRU Eviction, ước lượng RAM cho 100k video và 1k phiên, Timestamp Quantization, Cache Poisoning, Hot Feature Cache, Single-Flight | [02](./02-state-management-redis-and-caching.md) | Chương Quản lý Trạng thái và Tối ưu Bộ nhớ |
-| **4. Media Decoding & GPU Serving** | Codec video/audio, CPU-Bound vs GPU-Bound, GPU Starvation, Client-side Downscale `224x224`, Shared Decoding `16 -> 4`, Dynamic Batching (`max_batch_size`, `max_wait_ms`, làn ưu tiên `t=0`), Dual Allocator OOM (PyTorch vs CTranslate2) | [03](./03-decoding-and-gpu-dynamic-batching.md) | Chương Tối ưu Suy luận Đa phương thức trên GPU |
+| **4. Media Decoding & GPU Serving** | Codec video/audio, Server-Fetch `240p`/Audio Prefetch (`media_fetcher.py`), CPU-Bound vs GPU-Bound, GPU Starvation, Shared Decoding `16 -> 4`, Dynamic Batching (`max_batch_size`, `max_wait_ms`, làn ưu tiên `t=0`), Dual Allocator OOM (PyTorch vs CTranslate2) | [03](./03-decoding-and-gpu-dynamic-batching.md) | Chương Tối ưu Suy luận Đa phương thức trên GPU |
 | **5. Chính sách & Chịu lỗi** | Fail-Open vs Fail-Closed, Timeout, Retry với Exponential Backoff + Jitter, Temperature Scaling, SigLIP Domain Router, Hysteresis 2 ngưỡng, Word-level Timestamps, cô lập quảng cáo YouTube | [04](./04-policy-fail-closed-and-resilience.md) | Chương Chính sách Phản ứng và An toàn Vận hành |
 | **6. Đo hiệu năng & Stress Test** | Latency vs Throughput, Tail Latency (`P50`, `P95`, `P99`) so với Average, GPU Warmup, `torch.cuda.synchronize()`, `torch.cuda.max_memory_allocated()`, Saturation Point, Horizontal Scaling | [05](./05-stress-testing-and-capacity-planning.md) | Chương Thực nghiệm Hiệu năng và Khả năng Chịu tải |
 | **7. Rủi ro, Bảo mật & Mở rộng** | 10 điểm yếu kiến trúc (`#1–#10`), Trust Boundary, Decompression Bomb, sandbox `ffmpeg`, Zero-Retention privacy, bẫy `uvicorn --workers N`, Graceful Degradation khi Redis gián đoạn | [06](./06-api-contract-and-code-blueprint.md), [07](./07-architecture-weaknesses-and-hardening-report.md) | Chương Phân tích Rủi ro, Bảo mật và Hạn chế |
@@ -73,4 +73,6 @@ Bảng dưới đây gom toàn bộ khái niệm nền tảng về kiến trúc 
 | 04 | [04-policy-fail-closed-and-resilience.md](./04-policy-fail-closed-and-resilience.md) | Explanation + Reference | Calibration của `causal_fusion_v3`, SigLIP Domain Router theo EMA, Hysteresis 2 ngưỡng, Word-level Beep và máy trạng thái Fail-Closed Safe Curtain |
 | 05 | [05-stress-testing-and-capacity-planning.md](./05-stress-testing-and-capacity-planning.md) | How-to + Explanation | Khái niệm `P50/P95/P99`, Throughput, Peak VRAM, Saturation Point và quy trình Stress Test chọn `(B_max, t_wait)` với dữ liệu thật |
 | 06 | [06-api-contract-and-code-blueprint.md](./06-api-contract-and-code-blueprint.md) | Reference | Đặc tả toàn bộ REST Endpoints, JSON Schema Pydantic v2, Redis Key Schema, chuẩn bảo mật và cây thư mục `src/childsafe_api/` |
-| 07 | [07-architecture-weaknesses-and-hardening-report.md](./07-architecture-weaknesses-and-hardening-report.md) | Reference | Báo cáo tổng hợp 10 điểm yếu kiến trúc (`#1–#10`), mức độ rủi ro, hướng vá và ràng buộc đồng bộ sang Web Extension và Hạ tầng |
+| 07 | [07-architecture-weaknesses-and-hardening-report.md](./07-architecture-weaknesses-and-hardening-report.md) | Reference | Báo cáo tổng hợp 10 điểm yếu kiến trúc (`#1–#10`), trạng thái sau Hướng 2 và ràng buộc đồng bộ sang Web Extension và Hạ tầng |
+
+> Xem thêm ranh giới Client–Server (Hướng 2: Thin Extension + Server-Fetch `240p`/Audio Prefetch + URL Filter 2 lớp) tại [00-client-server-boundary-and-overview.md](../client/00-client-server-boundary-and-overview.md).

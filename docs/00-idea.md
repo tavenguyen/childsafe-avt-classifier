@@ -347,26 +347,26 @@ Nguồn video đầu vào và luồng xử lý dữ liệu tách biệt hoàn to
 
 ### 5.1 Phân tách Client và Server
 
-Hệ thống tách biệt thành hai thành phần: Web Extension (Client) xử lý giao diện trên trình duyệt và Backend API (Server) chạy các mô hình học sâu trên GPU.
+Hệ thống tách biệt thành hai thành phần theo **Hướng 2 (Thin Extension + Server-Fetch Gọn `240p`/Audio Prefetch)**: Web Extension (`BaseVideoAdapter` + `YouTubeAdapter`, hỗ trợ `/watch?v=` và `/shorts/`) chỉ gửi tín hiệu nhẹ (`source`, `video_id`, `session_id`, `timestamp_sec`, `playback_rate`, `is_ad`, `audio_lang`) — không dùng `<video>` ẩn, không chụp `<canvas>` và không upload ảnh/audio.
 
 | Thành phần | Trách nhiệm |
 |---|---|
-| Web Extension | Giao diện chặn và cảnh báo; tạm dừng và phát video; gửi phân đoạn buffer; giữ hàng đợi thực thi theo mốc thời gian |
-| Backend API | Nhận dạng giọng nói; suy luận audio-visual; phân loại văn bản độc hại; trả kết quả theo cửa sổ kèm trạng thái từng nhãn |
+| Web Extension (Thin Client) | Lọc URL 2 lớp (`StevenBlack/hosts` tĩnh + gọi `/api/v1/url/check`); giao diện Safe Curtain 2 ngưỡng (`8 s` cold-start / `3 s` steady-state); bắn sớm `/api/v1/video/prepare` lúc `onCommitted`; debounce Seek `350 ms`; tạm dừng/phát và giữ hàng đợi thực thi |
+| Backend API | `media_fetcher.py` kéo đệm `20–30 s` (`240p` nén ~2–4 MB + PCM `16 kHz` ~960 KB) vào RAM; giải mã cuốn chiếu `16 -> 4`; chạy song song nhánh Audio-Visual + Transcript; proxy kiểm tra URL lớp 2; trả kết quả theo cửa sổ kèm trạng thái từng nhãn |
 
-Chi tiết thiết kế Backend API 4 tầng (FastAPI bất đồng bộ 2 luồng, Redis `ZSET` cô lập phiên và Shared Cache lượng tử hóa, GPU Dynamic Batching, Fail-Closed Safe Curtain, Stress Test và hợp đồng API) xem tại [00-backend-architecture-overview.md](concepts/backend/00-backend-architecture-overview.md).
+Chi tiết thiết kế Backend API xem tại [00-backend-architecture-overview.md](concepts/backend/00-backend-architecture-overview.md); ranh giới Client–Server Hướng 2 xem tại [00-client-server-boundary-and-overview.md](concepts/client/00-client-server-boundary-and-overview.md).
 
 ### 5.2 Ba tầng lọc phân cấp
 
-Để giảm chi phí tính toán cho Server, lưu lượng duyệt web đi qua ba tầng lọc:
+Để giảm chi phí tính toán cho Server, lưu lượng duyệt web đi qua bộ lọc URL 2 lớp phía Client trước khi kích hoạt AI đa phương thức (bỏ hẳn tầng lọc từ khóa Metadata do dễ bị lách và không đáng tin cậy):
 
 | Tầng | Đầu vào | Cơ chế | Kết quả | Chi phí |
 |---|---|---|---|---|
-| 1. Chặn tên miền | URL | Đối chiếu với danh sách tên miền đen mã nguồn mở | Chặn ngay ở tầng mạng các trang người lớn hoặc mã độc | Rất thấp |
-| 2. Lọc siêu dữ liệu | Tiêu đề, mô tả, từ khoá | Luật heuristic và từ khoá | Chặn, hoặc đẩy tiếp sang tầng 3 | Thấp |
-| 3. Học sâu đa phương thức | Phân đoạn video | Mô hình hai nhánh | Hard Block hoặc Soft Intervention | Cao; chỉ chạy trên nền tảng phát video hợp pháp |
+| 1. Chặn tên miền tĩnh (Client) | URL | `StevenBlack/hosts` chọn lọc (Adult/Gambling/Malware, nén eTLD+1 `<= 30.000` rules cho `declarativeNetRequest`) | Chặn ngay ở tầng mạng trên trình duyệt | Rất thấp |
+| 2. Kiểm tra tên miền trực tuyến (Client → Server) | Chỉ `hostname` (không path/query) | Background Service Worker gọi `POST /api/v1/url/check` (proxy Google Safe Browsing + long-tail blocklist + Redis Cache `6–24 h`) | Chặn tên miền nguy hiểm mới phát sinh | Thấp |
+| 3. Học sâu đa phương thức (Server) | Đệm `240p` + PCM `16 kHz` kéo qua `media_fetcher.py` | Mô hình hai nhánh song song (`causal_fusion_v3` + Transcript) | Hard Block hoặc Soft Intervention | Cao; chỉ chạy trên nền tảng video hợp pháp |
 
-Tầng 3 chỉ kích hoạt trên các nền tảng phát video hợp pháp như YouTube, bằng cơ chế cửa sổ trượt cuốn chiếu.
+Tầng 3 chỉ kích hoạt trên các nền tảng phát video hợp pháp như YouTube (`/watch?v=` và `/shorts/`), bằng cơ chế cửa sổ trượt cuốn chiếu.
 
 ### 5.3 Cơ chế cửa sổ trượt nhìn trước
 

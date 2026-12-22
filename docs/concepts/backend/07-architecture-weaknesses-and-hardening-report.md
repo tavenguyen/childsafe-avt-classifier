@@ -28,13 +28,13 @@ related: "docs/concepts/backend/00-backend-architecture-overview.md, docs/concep
 | Mã | Mức độ | Tầng ảnh hưởng | Điểm yếu | Hướng xử lý cốt lõi |
 |---|---|---|---|---|
 | **#1** | Blocker | Redis / State | Xung đột hàng đợi 8–16 vector giữa nhiều người xem & lệch thứ tự thời gian (`t+1` xong trước `t`) | Tách khóa theo `session:{sid}:video:{vid}:hist` dạng `ZSET` sắp theo `window_idx`, kèm Seek Flush |
-| **#2** | Blocker | Extension / CPU | Gửi clip 1080p/4K nén làm nghẽn băng thông upload và bão hòa CPU giải mã trước khi tới GPU | Hạ độ phân giải `224×224` + audio `16 kHz` ngay trên Extension (`~80–150 KB/2s`); tách CPU Decoder Pool cho fallback |
+| **#2** | Đã cập nhật (Hướng 2) | Server-Fetch / CPU | Thay vì bắt Client gửi clip 1080p/4K hay chụp `<canvas>` 16 ảnh JPEG `224×224`, Backend dùng `media_fetcher.py` kéo đệm `20–30 s` (**video nén `240p` ~2–4 MB** + **PCM `16 kHz` ~960 KB**) rồi giải mã RGB cuốn chiếu trên CPU Decoder Pool | Giải quyết tận gốc bài toán CORS/DRM & tải máy trẻ em; theo dõi điểm yếu mới `H1–H6` ở tài liệu Client |
 | **#3** | Major | Redis / Cache | Tua mốc lẻ (`121.4s`) gây trượt khóa cache; một ca báo động giả ghi `HARD_BLOCK` làm chặn oan toàn hệ thống | Lượng tử hóa `window_idx = floor(t / W)`; gắn `model_version` vào khóa; đặt TTL ngắn + điều kiện xác nhận trước khi khóa toàn video |
 | **#4** | Blocker | ML / Redis | **Cache-Hit History Hole:** chuỗi Cache Hit làm rỗng `ZSET` của user mới; sang cửa sổ Cache Miss kế tiếp, `causal_fusion_v3` mất sạch ngữ cảnh quá khứ. Ngược lại, cold-start sau khi tua dễ làm bẩn Shared Cache | Chỉ ghi Shared Verdict Cache khi `context_len >= L_min`; thêm Hot Feature Cache (`FP16`, `4,6 KB/cửa sổ`, TTL 5–10 phút) để nạp lại lịch sử trong `< 2ms` |
 | **#5** | Major | Concurrency | **Cache Stampede:** nhiều người mở cùng 1 video mới tại `t = 0s` gây hàng chục Cache Miss giống hệt nhau đổ vào GPU | Áp dụng Single-Flight / Request Coalescing theo `(video_id, window_idx)` để các request trùng chờ chung 1 `asyncio.Future` |
 | **#6** | Blocker | GPU Hardware | **GPU Contention & Dual Allocator OOM:** AV (PyTorch) và Transcript (`Faster-Whisper` CTranslate2 + `RoBERTa`) chạy chung 1 GPU làm kẹt hàng đợi CUDA kernel và tranh chấp 2 pool VRAM rời nhau | Đưa `Faster-Whisper` (`int8`) + `ONNX INT8 RoBERTa` sang CPU Pool hoặc GPU riêng; nếu bắt buộc chung 1 GPU thì dùng `beam_size=1`, giới hạn fraction VRAM và ưu tiên tuyệt đối cho AV |
 | **#7** | Major | YouTube / Policy | Cắt biên câu ở Transcript làm đứt từ; quảng cáo YouTube nằm chung `<video>` làm bẩn cache video chính; tốc độ `2.0x` cắt đôi thời gian đệm; vách đá ngưỡng `8×` (`0.10` vs `0.8077`) khi phân miền từng cửa sổ | Cắt audio Transcript chồng lấn (`8s`, overlap `2s`); Extension bỏ qua trạng thái quảng cáo & gửi `playback_rate`; khóa miền `animation`/`live_action` theo EMA cấp phiên |
-| **#8** | Major | Security / Privacy | Tin mù `(video_id, frames)` từ client dễ bị tấn công đầu độc Global Cache; rủi ro GPU DoS, JPEG Decompression Bomb và lộ lịch sử xem của trẻ | Tách chặn tức thì theo phiên với ghi Global Cache (cần Quorum đa phiên hoặc worker kiểm chứng); bắt buộc API Key, Rate Limit, `MAX_BODY_BYTES`, `PIL.MAX_IMAGE_PIXELS`, `ffmpeg -protocol_whitelist`; Zero-Retention RAM-only + `session_id` tạm |
+| **#8** | Đã giảm thiểu lớn (Hướng 2) | Security / Privacy | Hướng 2 **tự triệt tiêu** rủi ro Client giả mạo khung hình đầu độc Cache, JPEG Decompression Bomb từ Client và lệch pha tiền xử lý Client–Server; phần còn lại là SSRF/Amplification qua `video_id`, GPU DoS và quyền riêng tư | Kiểm tra regex `^[A-Za-z0-9_-]{11}$` cho YouTube `video_id`, `1 active prefetch/session`, API Key, Rate Limit; `/url/check` chỉ nhận `hostname`; Zero-Retention RAM-only + `session_id` tạm |
 | **#9** | Major | Deployment | Chạy `uvicorn --workers N` chung tiến trình với model làm nhân $N$ lần VRAM và xé vụn lô Dynamic Batching; Redis sập làm chết cả API; sốc độ trễ lúc mới khởi động CUDA | Tách FastAPI Gateway khỏi GPU Inference Worker (1 process/GPU); đặt Redis timeout `50–100ms` + fallback In-Memory cục bộ; chỉ mở `/readyz` sau khi xong CUDA Warmup |
 | **#10** | Medium | Redis / Policy | **Hysteresis State Drift:** xóa `ZSET` khi tua video nhưng quên xóa nguyên tử bộ đếm Hysteresis khiến 2 cảnh rời nhau bị cộng dồn thành `HARD_BLOCK` | Lưu `last_window_idx` + `consecutive_hits` cùng vòng đời phiên và cập nhật/xóa nguyên tử (Redis Lua / Pipeline) chung với `ZSET` |
 
@@ -48,17 +48,16 @@ related: "docs/concepts/backend/00-backend-architecture-overview.md, docs/concep
 - **Tác động:** Đầu vào của `causal_fusion_v3` bị trộn ngữ cảnh sai lệch, khiến xác suất dự đoán nhảy loạn hoặc bỏ sót cảnh nguy hiểm.
 - **Hướng vá:** Đổi khóa sang `session:{session_id}:video:{video_id}:hist`, dùng cấu trúc **Redis Sorted Set (`ZSET`)** lấy `window_idx` làm điểm sắp xếp (`score`), tự động cắt giữ đúng `L` phần tử mới nhất và xóa sạch (`Flush Queue`) mỗi khi phát hiện bước nhảy `|new_idx - prev_idx| > 1` hoặc cờ `is_seek = true`.
 
-### #2. Nút thắt giải mã CPU và băng thông upload (`Blocker`)
+### #2. Nút thắt giải mã CPU và băng thông upload (`Đã cập nhật — Hướng 2`)
 
-- **Tình huống lỗi:** Extension cắt nguyên đoạn video nén 1080p hoặc 4K gửi lên Backend API. Server vừa chịu tải mạng lớn vừa phải dùng CPU giải mã H.264/VP9 và tách âm thanh cho hàng chục luồng cùng lúc.
-- **Tác động:** CPU chạm ngưỡng 100% trước khi kịp gom đủ lô cho GPU (hiện tượng GPU Starvation), đồng thời thời gian upload clip độ phân giải cao tự nó đã vượt ngưỡng `P95 <= 500ms`.
-- **Hướng vá:** Extension hạ độ phân giải khung hình xuống đúng `224×224` (16 khung hình JPEG) và tách âm thanh mono `16 kHz` ngay trên trình duyệt, giảm dung lượng mỗi cửa sổ `2s` xuống còn khoảng `80–150 KB`. Với chế độ fallback nhận clip nén để kiểm thử, tách riêng một **CPU Decoder Worker Pool** chạy ngoài vòng lặp `asyncio` và độc lập với GPU Worker.
+- **Tình huống lỗi ban đầu:** Thiết kế cũ định để Extension gửi clip 1080p/4K nén hoặc chụp `<canvas>` 16 ảnh JPEG `224×224` + audio gửi lên Backend API. Cách này vừa dễ vỡ do CORS/DRM trên trình duyệt, vừa dồn tải CPU sang máy trẻ em và tạo rủi ro lệch pha tiền xử lý Client–Server.
+- **Hướng xử lý đã chốt (Hướng 2):** Chuyển sang **Thin Extension + Server-Fetch Gọn `240p`/Audio Prefetch**: Extension chỉ gửi tín hiệu nhẹ (`source`, `video_id`, `session_id`, `timestamp_sec`, `playback_rate`, `is_ad`, `audio_lang`). Backend dùng `media_fetcher.py` (`yt_dlp.YoutubeDL` persistent) kéo đệm `20–30 s` (**video nén `240p` ~2–4 MB** + **audio PCM `16 kHz` ~960 KB**) vào RAM và giải mã RGB cuốn chiếu từng cửa sổ `2 s` trên **CPU Decoder Worker Pool** độc lập. Các rủi ro mới phía `media_fetcher.py` được theo dõi ở `H1–H6` trong [02-server-media-fetcher-and-hardening.md](../client/02-server-media-fetcher-and-hardening.md).
 
 ### #3. Trượt khóa Cache và đầu độc Cache toàn cục do báo động giả (`Major`)
 
 - **Tình huống lỗi:** Cache kết quả dùng trực tiếp mốc thời gian dạng số thực do trình duyệt gửi lên (ví dụ `121.4s` thay vì `120.0s`). Ngoài ra, nếu một ca báo động giả trên video lành mạnh bị ghi ngay thành cờ `HARD_BLOCK` dùng chung toàn cầu, mọi người dùng sau mở video đó từ giây `0s` đều bị chặn oan.
 - **Tác động:** Tỷ lệ trúng cache (Cache Hit Rate) tụt mạnh mỗi khi người xem tua tự do, còn một lỗi đơn lẻ của mô hình có thể khóa nhầm vĩnh viễn video sạch cho toàn bộ hệ thống.
-- **Hướng vá:** Lượng tử hóa thời gian về lưới cố định `window_idx = floor(timestamp_sec / W)` (với `W = 2.0s`, mọi mốc trong `[120.0, 122.0)` đều quy về `window_idx = 60`), đưa phiên bản mô hình vào khóa (`cache:av:v3:{video_id}:w:{idx}`), và đặt **TTL hữu hạn** kèm điều kiện xác nhận lặp lại trước khi nâng trạng thái video lên `HARD_BLOCK` toàn cục.
+- **Hướng vá:** Lượng tử hóa thời gian về lưới cố định `window_idx = floor(timestamp_sec / W)` (với `W = 2.0s`, mọi mốc trong `[120.0, 122.0)` đều quy về `window_idx = 60`), đưa `source` và phiên bản mô hình vào khóa (`av_v3:{source}:{video_id}:w2:{idx}`), và đặt **TTL hữu hạn** kèm điều kiện xác nhận lặp lại trước khi nâng trạng thái video lên `HARD_BLOCK` toàn cục.
 
 ---
 
@@ -95,16 +94,17 @@ related: "docs/concepts/backend/00-backend-architecture-overview.md, docs/concep
   2. Extension phát hiện trạng thái quảng cáo (`.ad-showing`) để tách luồng và cấm ghi Shared Cache dưới `video_id` chính trong lúc quảng cáo đang chạy; gửi kèm `playback_rate` để tự co giãn khoảng Look-ahead.
   3. Khóa miền `animation` / `live_action` theo **EMA hoặc bỏ phiếu đa số cấp phiên** trên $K$ cửa sổ đầu thay vì quyết định từng cửa sổ, đồng thời hiệu chỉnh lại ngưỡng `tau_high` cho vận hành online theo từng cửa sổ đơn lẻ.
 
-### #8. Ranh giới tin cậy (Trust Boundary), tấn công đầu độc Cache, DoS GPU và quyền riêng tư (`Major`)
+### #8. Ranh giới tin cậy (Trust Boundary), SSRF/Amplification và quyền riêng tư (`Đã giảm thiểu lớn — Hướng 2`)
 
-- **Tình huống lỗi:**
-  1. *Tấn công đầu độc Cache có chủ đích:* Backend nhận `(video_id, frames)` từ trình duyệt (môi trường không tin cậy) và không có cách kiểm chứng mật mã rằng ảnh gửi lên thực sự thuộc về `video_id` đó. Kẻ xấu có thể gửi khung hình bạo lực kèm `video_id` của video học tập để gài cờ `HARD_BLOCK` toàn hệ thống.
-  2. *DoS GPU và Bom giải nén:* Thiếu xác thực/giới hạn tần suất cho phép kẻ tấn công bắn hàng loạt request làm đầy hàng đợi GPU, ép mọi trẻ em đang xem rơi vào màn che Fail-Closed Safe Curtain. Ảnh JPEG giả mạo có thể gây Decompression Bomb (file vài chục KB giải nén thành hàng trăm MB RAM), hoặc luồng media nén độc hại khai thác `ffmpeg`.
-  3. *Quyền riêng tư trẻ em:* Cặp `(session_id, video_id, timestamp)` mô tả chi tiết lịch sử xem của trẻ; nếu Extension bị lỗi cấu hình sang trang gọi video cá nhân, dữ liệu riêng tư có thể bị gửi lên Server.
+- **Điểm đã tự triệt tiêu nhờ Hướng 2:** Vì Client không còn gửi khung hình/audio thô lên Server, các rủi ro **Client giả mạo khung hình để đầu độc Cache toàn cục**, **JPEG Decompression Bomb từ Client** và **lệch pha tiền xử lý Client–Server** đã bị loại bỏ từ gốc.
+- **Phần rủi ro còn lại cần kiểm soát:**
+  1. *SSRF / Amplification qua `media_fetcher.py`:* Nếu nhận URL thô hoặc `video_id` không kiểm tra chặt, kẻ tấn công có thể ép Server tải tài nguyên nội bộ hoặc mở nhiều luồng `ffmpeg` đồng thời.
+  2. *GPU DoS:* Thiếu xác thực/giới hạn tần suất làm đầy hàng đợi GPU, ép người xem rơi vào màn che Fail-Closed Safe Curtain.
+  3. *Quyền riêng tư trẻ em:* Cặp `(session_id, video_id, timestamp)` và các URL duyệt web lớp 2 cần được giữ tối thiểu hóa.
 - **Hướng vá:**
-  1. Tách quyết định **chặn tức thì trong phiên hiện tại** với quyền **ghi vào Global `HARD_BLOCK` Cache**: chỉ nâng cấp toàn cục khi có sự đồng thuận (Quorum) từ nhiều phiên/tài khoản độc lập hoặc qua một worker phía Server tự xác minh lại video gốc.
-  2. Áp dụng `X-API-Key` / JWT, Rate Limiting theo phiên, giới hạn `MAX_BODY_BYTES`, đặt trần `PIL.Image.MAX_IMAGE_PIXELS`, và gọi `ffmpeg` với `shell=False`, `-protocol_whitelist pipe,file`, giới hạn thời lượng và timeout cứng.
-  3. Giữ nguyên tắc **Zero-Retention** (mọi khung hình và âm thanh chỉ nằm trên RAM, không lưu đĩa và không ghi log), dùng `session_id` ngẫu nhiên theo từng tab (ephemeral UUIDv4, TTL 5 phút, không gắn danh tính), và khóa chặt danh sách tên miền được phép chụp media trên Extension.
+  1. Không nhận URL thô; kiểm tra `video_id` YouTube theo regex chặt **`^[A-Za-z0-9_-]{11}$`**, giới hạn **`1 active prefetch/session`**, Single-Flight theo `(video_id, segment_idx)` và tự `kill()` `ffmpeg` cũ khi Seek.
+  2. Vẫn tách chặn tức thì theo phiên với ghi Global `HARD_BLOCK` Cache (cần Quorum đa phiên cho báo động giả); bắt buộc `X-API-Key` và Rate Limiting theo phiên/IP.
+  3. `/api/v1/url/check` chỉ nhận `hostname` (không gửi path/query). Giữ nguyên tắc **Zero-Retention** (đệm `240p` + PCM `16 kHz` chỉ nằm trên RAM, không lưu đĩa và không ghi log) và dùng `session_id` ngẫu nhiên theo tab (TTL 5 phút).
 
 ### #9. Bẫy triển khai `uvicorn --workers N`, điểm lỗi đơn Redis và sốc khởi động CUDA (`Major`)
 
@@ -127,15 +127,22 @@ related: "docs/concepts/backend/00-backend-architecture-overview.md, docs/concep
 
 ## 4. Ràng buộc cần mang sang khi thiết kế các phần kiến trúc tiếp theo
 
-Để các phần bạn sắp tìm hiểu và chốt tiếp theo khớp chặt với Backend API mà không phải sửa lại từ đầu, cần giữ sẵn 3 nhóm đầu mối sau:
+### 4.1 Ràng buộc đồng bộ sang Web Extension (Thin Client) và Hạ tầng
 
-1. **Khi thiết kế Web Extension (Client):**
-   - Đọc rõ hợp đồng tiền xử lý: hạ khung hình xuống `224×224` (16 frames/2s) và audio mono `16 kHz` (xử lý `#2`).
-   - Tách 2 vòng lặp gửi độc lập: AV (`2s` không chồng lấn) và Transcript (`8s`, chồng lấn `2s`) (xử lý `#7`).
-   - Nhận diện quảng cáo YouTube (`.ad-showing`), gửi kèm `playback_rate`, sinh `session_id` ngẫu nhiên theo tab, khóa allowlist tên miền và giữ nguyên trạng thái **Fail-Closed Safe Curtain** khi mất phản hồi `>= 3s` (xử lý `#7`, `#8`).
+Để các phần tiếp theo khớp chặt với Backend API (Hướng 2), cần giữ sẵn 3 nhóm đầu mối sau:
+
+1. **Khi thiết kế Web Extension (Thin Client — `BaseVideoAdapter` + `YouTubeAdapter`):**
+   - Lọc URL 2 lớp: (1) blocklist tĩnh chọn lọc `StevenBlack/hosts` (Adult/Gambling/Malware, nén eTLD+1 `<= 30.000` rules cho `declarativeNetRequest`, không nhồi `OISD` full); (2) Background Service Worker gọi `POST /api/v1/url/check` (chỉ gửi `hostname`). Bỏ hẳn lọc từ khóa Metadata.
+   - Không dùng `<video>` ẩn, không chụp `<canvas>`, không gửi ảnh/audio. Chỉ gửi tín hiệu nhẹ (`source`, `video_id`, `session_id`, `timestamp_sec`, `playback_rate`, `is_ad`, `audio_lang`).
+   - Hỗ trợ cả `/watch?v=` và `/shorts/`, debounce Seek `350 ms`, bắn sớm `POST /api/v1/video/prepare` lúc `onCommitted`.
+   - Áp 2 ngưỡng Safe Curtain (Fail-Closed): **`cold_start_timeout = 8 s`** (giây `0 s` video mới) và **`steady_state_timeout = 3 s`** (steady-state).
 2. **Khi thiết kế Hạ tầng triển khai (Deployment / Infra):**
    - Tách riêng tiến trình API Gateway và GPU Worker (`1 worker / 1 GPU`, không dùng `uvicorn --workers N` nhúng model) (xử lý `#9`).
    - Chọn vị trí chạy cho nhánh Transcript (CPU INT8 Pool hay GPU riêng) để không đè lên độ trễ `P95 <= 500ms` của nhánh AV (xử lý `#6`).
    - Cấu hình Redis giới hạn bộ nhớ cứng (`maxmemory`) với chính sách `allkeys-lru` và cơ chế fallback khi Redis gián đoạn (xử lý `#3`, `#9`).
 3. **Khi viết Báo cáo đồ án sau này:**
    - Bộ 10 điểm yếu trên là khung chuẩn cho tiểu mục **"Phân tích thách thức triển khai & Gia cố kiến trúc hệ thống"**, gắn trực tiếp số liệu từ `causal_fusion_v3` (`calibration.json`, `ablation_L_report.json`) với các quyết định thiết kế thực tế.
+
+### 4.2 Liên kết sang 6 điểm yếu mới (`H1–H6`) của Hướng 2
+
+Việc chuyển sang Server-Fetch Gọn `240p`/Audio Prefetch tự triệt tiêu các lỗi từ Client upload (giả mạo frame đầu độc Cache, JPEG Decompression Bomb từ Client, lệch pha tiền xử lý Client–Server), nhưng sinh ra **6 rủi ro vận hành mới (`H1–H6`)** phía `media_fetcher.py`. Chi tiết phân tích và biện pháp gia cố xem tại [02-server-media-fetcher-and-hardening.md](../client/02-server-media-fetcher-and-hardening.md).

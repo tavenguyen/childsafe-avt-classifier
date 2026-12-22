@@ -72,3 +72,4 @@ Nhánh **Transcript** (`VAD → Faster-Whisper → Language Router → RoBERTa /
 
 - **Huấn luyện & Trích xuất đặc trưng:** [00-training-pipeline-overview.md](../training/00-training-pipeline-overview.md)
 - **Kiến trúc Backend API & Nền tảng Serving:** [00-backend-architecture-overview.md](../backend/00-backend-architecture-overview.md)
+- **Kiến trúc Client & Ranh giới Client–Server:** [00-client-server-boundary-and-overview.md](../client/00-client-server-boundary-and-overview.md)

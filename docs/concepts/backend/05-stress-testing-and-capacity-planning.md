@@ -53,7 +53,7 @@ Thay vào đó, hệ thống bắt buộc đo ba mốc phân vị (**Percentiles
 1. **Làm nóng GPU (CUDA Warmup):** 5–10 lượt chạy đầu tiên luôn chậm hơn nhiều do CUDA phải nạp thư viện cuDNN, biên dịch kernel và cấp phát vùng nhớ đệm. Mọi phép đo chỉ bắt đầu sau khi đã hoàn tất Warmup.
 2. **Đồng bộ hóa bằng `torch.cuda.synchronize()`:** Lệnh gọi model trong PyTorch trên GPU chạy bất đồng bộ với CPU — CPU chỉ đẩy lệnh vào hàng đợi GPU rồi chạy tiếp sang dòng code sau ngay lập tức. Nếu bấm giờ bằng `time.perf_counter()` mà quên gọi `torch.cuda.synchronize()` ngay trước khi bắt đầu và ngay trước khi dừng đồng hồ, thời gian đo được sẽ sai lệch hoàn toàn (chỉ đo thời gian đẩy lệnh chứ không đo thời gian GPU tính xong).
 3. **Đo đỉnh bộ nhớ bằng `torch.cuda.max_memory_allocated()`:** Reset bằng `torch.cuda.reset_peak_memory_stats()` trước mỗi cấu hình $B$ để ghi nhận chính xác đỉnh VRAM thực tế, đồng thời chừa biên an toàn `20–25%` so với tổng VRAM vật lý (đặc biệt nếu có CTranslate2 chạy cùng máy).
-4. **Dùng dữ liệu đầu vào thật, không dùng `torch.randn`:** Tensor ngẫu nhiên bỏ qua hoàn toàn chi phí mạng, giải nén JPEG `224 x 224`, tách Log-Mel Spectrogram và đọc/ghi Redis — những thành phần thực tế chiếm tỷ trọng lớn trong độ trễ đầu cuối.
+4. **Dùng dữ liệu đầu vào thật, không dùng `torch.randn`:** Tensor ngẫu nhiên bỏ qua hoàn toàn chi phí mạng, `yt-dlp`/prefetch (ở Cold-Start), giải mã RGB từ luồng `240p` nén, tách Log-Mel Spectrogram và đọc/ghi Redis — những thành phần thực tế chiếm tỷ trọng lớn trong độ trễ đầu cuối.
 
 ### 2.3 Điểm bão hòa GPU (Saturation Point) và Đánh đổi Cấu hình A vs. Cấu hình B
 
@@ -70,13 +70,16 @@ Xét ví dụ đánh đổi giữa hai cấu hình trong Hình 6:
 
 ## 3. Quy trình 5 bước chạy Stress Test cho báo cáo
 
-Khi triển khai xong Backend API (Đợt 2) trên máy chủ có GPU đích, chạy kịch bản đo tự động (bằng `scripts/benchmark_backend_batching.py` kết hợp `asyncio` + `httpx` hoặc `Locust` / `k6`) theo đúng trình tự sau:
+Khi triển khai xong Backend API (Đợt 2) trên máy chủ có GPU đích, chạy kịch bản đo tự động (bằng `scripts/benchmark_backend_batching.py` kết hợp `asyncio` + `httpx` hoặc `Locust` / `k6`) theo đúng trình tự sau (phản ánh **Hướng 2**, không còn upload 16 ảnh JPEG từ Client):
 
-1. **Chuẩn bị tập mẫu thật:** Lấy `50` cửa sổ `2.0 s` thật (16 ảnh JPEG `224 x 224` + audio `16 kHz` mono) cắt từ các video test trong dự án, gán các `video_id` và `session_id` ngẫu nhiên để ép **100% Cache Miss** (đo đúng trường hợp tải nặng nhất trên GPU).
+1. **Chuẩn bị tập mẫu thật và tách 2 pha đo:** Chọn `50` `video_id` thật để đo riêng:
+   - **Pha Cold-Start (`t = 0 s`, chưa cache):** Đo tổng thời gian từ `POST /api/v1/video/prepare` (chạy `yt-dlp` phân giải URL + kéo đoạn đệm đầu tiên vào RAM) tới khi trả kết quả cửa sổ `W0` (đối chiếu với **`cold_start_timeout = 8 s`**).
+   - **Pha Steady-State (đọc từ đệm `20–30 s` trên RAM):** Gán `session_id` ngẫu nhiên để ép **100% Cache Miss** ở tầng suy luận `av_v3`, đo đúng độ trễ giải mã cuốn chiếu `240p` + GPU batching + Redis (đối chiếu với **$P_{95} \le 500\text{ ms}$** và **`steady_state_timeout = 3 s`**).
 2. **Khởi động hệ thống và kiểm tra `/readyz`:** Đảm bảo GPU Worker đã nạp `runs/causal_fusion_v3/model_fp16.safetensors` cùng 3 backbone và hoàn tất Warmup.
 3. **Quét lưới cấu hình `(max_batch_size, max_wait_ms)`:**
    - $B_{\max} \in \{1, 2, 4, 8, 16, 32\}$
    - $t_{\text{wait}} \in \{20\text{ ms}, 35\text{ ms}, 50\text{ ms}\}$
    - Các mức tải người dùng đồng thời (Concurrent Users): `5, 10, 20, 40` video phát song song.
-4. **Ghi nhận bảng kết quả chuẩn hóa:** Với mỗi cặp cấu hình, chạy ổn định tối thiểu `60 s` và xuất file CSV/JSON gồm: `concurrency`, `B_max`, `t_wait_ms`, `p50_ms`, `p95_ms`, `p99_ms`, `throughput_win_per_s`, `peak_vram_gb`, `error_rate_503_504`.
+4. **Ghi nhận bảng kết quả chuẩn hóa:** Với mỗi cặp cấu hình, chạy ổn định tối thiểu `60 s` và xuất file CSV/JSON gồm: `phase` (`cold_start` / `steady_state`), `concurrency`, `B_max`, `t_wait_ms`, `p50_ms`, `p95_ms`, `p99_ms`, `throughput_win_per_s`, `peak_vram_gb`, `ram_buffer_mb_per_session`, `error_rate_503_504`.
 5. **Tách riêng phép đo Cache Hit và Cache Miss:** Chạy thêm 1 kịch bản mô phỏng phân phối thực tế (ví dụ 70% Cache Hit trên video phổ biến, 30% Cache Miss) để đưa cả hai nhóm số liệu vào chương Thực nghiệm Hiệu năng của báo cáo.
+6. **Kiểm chứng độ nhạy phân giải nguồn (`144p / 240p / 360p`):** Đo so sánh băng thông tải, mức RAM đệm `20–30 s`, thời gian giải mã CPU và độ lệch điểm xác suất (`Macro PR-AUC`, `Macro F2`) của `causal_fusion_v3` khi kéo nguồn `144p`, `240p` và `360p` trước khi phóng xuống `224 x 224` — xác nhận `240p` là điểm cân bằng tối ưu giữa chất lượng nhận diện và chi phí RAM/băng thông.

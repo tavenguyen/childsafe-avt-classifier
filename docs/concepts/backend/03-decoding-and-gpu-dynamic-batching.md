@@ -1,7 +1,7 @@
 ---
 doc_id: CONCEPT-BACK-003
 title: "Giải mã Media, Nút thắt CPU và GPU Dynamic Batching"
-subtitle: "Hạ độ phân giải phía Client, Shared Decoding 16->4, gom lô động trên GPU, cô lập Transcript và bẫy đa worker"
+subtitle: "Server-Fetch 240p/Audio Prefetch (media_fetcher.py), Shared Decoding 16->4, gom lô động trên GPU, cô lập Transcript và bẫy đa worker"
 version: "0.1.0"
 status: draft
 date: "2026-12-19"
@@ -27,7 +27,7 @@ related: "docs/concepts/backend/00-backend-architecture-overview.md, docs/concep
 
 Để giữ độ trễ suy luận $P_{95} \le 500\text{ ms}$ khi nhiều người xem đồng thời, tầng giải mã và suy luận tuân theo bốn quyết định kiến trúc:
 
-1. **Hạ độ phân giải tại Client (Vá Điểm yếu #2):** Extension thu nhỏ 16 khung hình về `224 x 224` và tách âm thanh mono `16 kHz` trước khi gửi (`~80–150 KB/2 s`), triệt tiêu nút thắt giải mã H.264/VP9 trên CPU Server. Chế độ nhận clip nén chỉ dùng làm fallback qua **CPU Decoder Worker Pool** tách rời.
+1. **Server-Fetch Gọn `240p` + Audio Prefetch (`media_fetcher.py`):** Thay vì bắt Extension chụp `<canvas>` và upload 16 ảnh JPEG `224 x 224` + audio qua mạng (dễ vỡ bởi CORS/DRM và tốn CPU phía máy trẻ em), Backend tự dùng `yt_dlp.YoutubeDL` persistent trong RAM để kéo đệm `20–30 s` (**video nén `240p` ~2–4 MB** + **audio PCM `16 kHz` ~960 KB** trong RAM, Single-Flight theo `(video_id, segment_idx)`, tối đa 1 active prefetch/session, tự `kill()` `ffmpeg` cũ khi Seek). Sau đó **CPU Decoder Pool** giải mã RGB cuốn chiếu từng cửa sổ `2 s` ngay từ luồng `240p` gọn nhẹ này.
 2. **Shared Decoding (`16 -> 4`):** Giải mã đúng một lần cho VideoMAE (`16` khung hình), tái sử dụng trực tiếp 4 khung hình tại chỉ số `(2, 6, 10, 14)` cho SigLIP.
 3. **Dynamic Batching có làn ưu tiên `t = 0 s`:** Gom tối đa $B_{\max}$ cửa sổ từ nhiều video khác nhau trong cửa sổ chờ ngắn $t_{\text{wait}}$ (`20–50 ms`) để chạy GPU một lượt; riêng cửa sổ giây `0 s` (Safe Start UX) đi làn ưu tiên để không phải chờ đầy lô.
 4. **Tách tiến trình và cô lập GPU (Vá Điểm yếu #6 và #9):** Tách FastAPI Gateway khỏi GPU Inference Worker (`1 process / 1 GPU`), đồng thời không để `Faster-Whisper` (CTranslate2) tranh chấp hàng đợi CUDA và VRAM với nhánh Audio-Visual (PyTorch).
@@ -63,14 +63,14 @@ Cách kết hợp hai điều kiện này giữ cân bằng hai đầu: lúc ít
 
 ## 3. Đường đi của dữ liệu trong Tầng 3
 
-### 3.1 Hai chế độ Payload để vá Điểm yếu #2
+### 3.1 Đường nạp Media Hướng 2 (`media_fetcher.py` → CPU Decoder Pool)
 
-| Tiêu chí | Chế độ chuẩn (Production Extension) | Chế độ Fallback (Dev / Test độc lập) |
-|---|---|---|
-| Dữ liệu gửi lên | `16` ảnh JPEG `224 x 224` + audio PCM/Opus `16 kHz` mono `2.0 s` | Đoạn clip nén ngắn (`.mp4` / `.webm`) |
-| Dung lượng mỗi cửa sổ `2 s` | `~80–150 KB` | `500 KB – 4 MB` (tùy độ phân giải gốc) |
-| Tải CPU trên Server | Rất thấp (chỉ giải nén 16 ảnh nhỏ `224 x 224`) | Cao (cần `ffmpeg` tách luồng hình và âm) |
-| Biện pháp bảo vệ | Giới hạn `MAX_BODY_BYTES` và `PIL.Image.MAX_IMAGE_PIXELS` chống Decompression Bomb | Đẩy sang **CPU Decoder Pool** riêng, gọi `ffmpeg` với `shell=False`, `-protocol_whitelist pipe,file` và timeout cứng |
+| Thành phần | Cơ chế hoạt động | Mức dùng RAM / Băng thông | Biện pháp bảo vệ |
+|---|---|---|---|
+| **Tải đệm (`media_fetcher.py`)** | `yt_dlp.YoutubeDL` persistent trong RAM, ưu tiên track âm thanh gốc không `dubbed`, gọi `ffmpeg` kéo đệm `20–30 s` | Video nén `240p` **~2–4 MB** + audio PCM `16 kHz` **~960 KB** / phiên | Kiểm tra regex `video_id`, Single-Flight theo `(video_id, segment_idx)`, tối đa `1` active prefetch/session, tự `kill()` `ffmpeg` cũ khi Seek |
+| **Giải mã cuốn chiếu (CPU Decoder Pool)** | Chỉ giải mã RGB từ luồng `240p` nén cho đúng cửa sổ `2 s` đang cần (`16` khung hình `224 x 224`); cắt lát `8 s` overlap `2 s` cho Whisper từ cùng đệm PCM `16 kHz` | Rất thấp (không bung sẵn toàn bộ `20–30 s` ra ảnh RGB thô) | Tách ngoài Event Loop, `ffmpeg` với `shell=False`, `-protocol_whitelist` và timeout cứng |
+
+> Lỗi `age_restricted` từ `yt-dlp` được ánh xạ thẳng thành `HARD_BLOCK (reason: "platform_age_restricted")` ngay tại tầng này mà không cần tải media hay chạy GPU.
 
 ### 3.2 Quy trình Dynamic Batching 4 bước trên GPU AV Worker
 

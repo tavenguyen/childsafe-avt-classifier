@@ -301,23 +301,23 @@ def draw_fig01_backend_4layer_architecture() -> Path:
     _zone(ax, 0.595, 0.12, 0.215, 0.84, "Tầng 3: Workers", "Giải mã & Suy luận song song", PALETTE.orange, "#160E07")
     _zone(ax, 0.83, 0.12, 0.16, 0.84, "Tầng 4: Policy", "Hiệu chuẩn & Phản ứng", PALETTE.red, "#170A0A")
 
-    # Client nodes
+    # Client nodes (Thin Extension — Option 2)
     _node(
         ax, 0.022, 0.69, 0.141, 0.17,
-        "Look-ahead Buffer",
-        "Đón đầu $5\\text{–}10\\text{ s}$\nBỏ qua quảng cáo\nGửi playback_rate",
+        "URL Filter 2 lớp",
+        "StevenBlack eTLD+1\n($\\leq 30\\text{k}$ rules, $<1\\text{ ms}$)\nProxy /url/check",
         PALETTE.blue,
     )
     _node(
         ax, 0.022, 0.45, 0.141, 0.18,
-        "Tiền xử lý nhẹ",
-        "$16$ ảnh $224 \\times 224$\nAudio $16\\text{ kHz}$ mono\n$\\approx 80\\text{–}150\\text{ KB}/2\\text{ s}$",
+        "YouTubeAdapter",
+        "Chỉ gửi tín hiệu nhẹ:\nvideo_id + timestamp\n(is_ad, audio_lang)",
         PALETTE.blue,
     )
     _node(
         ax, 0.022, 0.16, 0.141, 0.21,
         "Action Queue &\nSafe Curtain",
-        "Fail-Closed $\\geq 3\\text{ s}$\nBlur + Mute + Pause\nBeep theo mốc từ",
+        "Cold $\\leq 8\\text{ s}$ | Play $\\leq 3\\text{ s}$\nBlur + Mute + Pause\nBeep theo mốc từ",
         PALETTE.red, "#1A0D0E",
     )
 
@@ -325,7 +325,7 @@ def draw_fig01_backend_4layer_architecture() -> Path:
     _node(
         ax, 0.207, 0.69, 0.151, 0.17,
         "POST /v1/infer/av",
-        "Ưu tiên cao ($W=2\\text{ s}$)\nSingle-Flight chống\nCache Stampede",
+        "Ưu tiên cao ($W=2\\text{ s}$)\nChỉ nhận video_id + t\nSingle-Flight Stampede",
         PALETTE.yellow,
     )
     _node(
@@ -336,8 +336,8 @@ def draw_fig01_backend_4layer_architecture() -> Path:
     )
     _node(
         ax, 0.207, 0.16, 0.151, 0.22,
-        "Session & Probes",
-        "GET /video/{id}/status\nPOST /session/reset\n/healthz · /readyz\nRate Limit + API Key",
+        "Prepare & URL Proxy",
+        "POST /video/prepare\nPOST /url/check (hostname)\nPOST /session/reset\n/healthz · /readyz",
         PALETTE.muted,
     )
 
@@ -345,7 +345,7 @@ def draw_fig01_backend_4layer_architecture() -> Path:
     _node(
         ax, 0.402, 0.67, 0.161, 0.19,
         "Shared Verdict Cache",
-        "Lượng tử hóa $\\lfloor t/W \\rfloor$\ncache:av:v3:{vid}:w:{idx}\nQuorum + TTL chống\nCache Poisoning",
+        "Lượng tử hóa $\\lfloor t/W \\rfloor$\nav_v3:{src}:{vid}:w2:{idx}\nQuorum + TTL (báo giả)\nmedia_url & url_check",
         PALETTE.teal,
     )
     _node(
@@ -364,8 +364,8 @@ def draw_fig01_backend_4layer_architecture() -> Path:
     # Layer 3: Workers
     _node(
         ax, 0.607, 0.70, 0.191, 0.16,
-        "CPU Decoder Pool",
-        "Chạy ngoài Event Loop\nShared Decode $16 \\rightarrow 4$\nSandbox ffmpeg fallback",
+        "media_fetcher.py (RAM)",
+        "yt_dlp persistent (gốc)\nĐệm $20\\text{–}30\\text{ s}$: $240\\text{p}$ nén\n+ PCM $16\\text{ kHz}$ (Single-Flight)",
         PALETTE.orange,
     )
     _node(
@@ -462,10 +462,10 @@ def draw_fig02_sync_vs_async_dual_stream() -> Path:
     fig.text(
         0.5,
         0.918,
-        "Tách riêng Audio-Visual (ưu tiên gỡ Safe Curtain) khỏi Transcript (gom đủ câu $8\\text{ s}$) để tránh kéo trễ khởi động",
+        "Pha Steady-State (đọc từ đệm RAM sau prepare): tách AV (<= 500 ms) khỏi Transcript; khác Cold-Start $2.0\\text{–}4.5\\text{ s}$ khi video mới",
         ha="center",
         va="top",
-        fontsize=9.8,
+        fontsize=9.4,
         color=PALETTE.blue,
     )
 
@@ -660,8 +660,8 @@ def draw_fig03_redis_state_and_cache_hardening() -> Path:
     # Quantization box
     _node(
         ax, 0.535, 0.68, 0.43, 0.18,
-        "1. Lượng tử hóa mốc thời gian (Vá trượt khóa #3)",
-        "Tua mốc lẻ $120.2\\text{ s},\\ 121.4\\text{ s} \\rightarrow \\lfloor t / 2.0 \\rfloor = 60$\nKhóa chuẩn: cache:av:v3:{video_id}:w:60  (gắn model_version)",
+        "1. Lượng tử hóa mốc thời gian (Đa nền tảng #3)",
+        "Tua mốc lẻ $120.2\\text{ s},\\ 121.4\\text{ s} \\rightarrow \\lfloor t / 2.0 \\rfloor = 60$\nKhóa chuẩn: av_v3:{source}:{video_id}:w2:60  (gắn model_version)",
         PALETTE.yellow,
     )
 
@@ -676,8 +676,8 @@ def draw_fig03_redis_state_and_cache_hardening() -> Path:
     # Anti-poisoning Global Verdict box
     _node(
         ax, 0.535, 0.09, 0.43, 0.25,
-        "3. Chống đầu độc Global HARD_BLOCK (Vá #3 & #8)",
-        "Khóa: video_verdict:v3:{video_id}  (JSON $\\approx 80\\text{ B}$, TTL $1\\text{–}24\\text{ h}$)\n• Phiên hiện tại: chặn ngay lập tức để bảo vệ trẻ\n• Toàn hệ thống: chỉ nâng HARD_BLOCK khi đạt điều kiện xác nhận\n  (context_len $\\geq L_{\\min}$ + Quorum đa phiên / Worker kiểm chứng)",
+        "3. Chống báo động giả khóa oan Global HARD_BLOCK",
+        "Khóa: video_verdict:v3:{source}:{video_id}  (JSON $\\approx 80\\text{ B}$, TTL $1\\text{–}24\\text{ h}$)\n• Hướng 2 triệt tiêu giả mạo frame từ Client (Server tự tải video thật)\n• Toàn hệ thống: vẫn giữ điều kiện xác nhận để tránh báo động giả\n  (context_len $\\geq L_{\\min}$ + Quorum đa phiên)",
         PALETTE.red, "#1A0D0E",
     )
 
@@ -738,10 +738,10 @@ def draw_fig04_cpu_decode_and_dynamic_batching() -> Path:
     # Stage 1: Incoming requests
     _zone(ax, 0.01, 0.08, 0.19, 0.85, "1. Nhiều video cùng lúc", "10 trẻ mở 10 video", PALETTE.blue, "#071018")
     req_specs = [
-        (0.70, "Video #1 (t=0s)", "PRIORITY: Safe Start", PALETTE.yellow),
-        (0.51, "Video #2 (t=44s)", "16 ảnh 224x224 + 16kHz", PALETTE.blue),
-        (0.32, "Video #3 (t=128s)", "16 ảnh 224x224 + 16kHz", PALETTE.blue),
-        (0.13, "Video #N (clip nén)", "Fallback $\\rightarrow$ CPU Pool", PALETTE.orange),
+        (0.70, "Video #1 (t=0s)", "PRIORITY: video_id + t", PALETTE.yellow),
+        (0.51, "Video #2 (t=44s)", "Tín hiệu nhẹ: vid + t", PALETTE.blue),
+        (0.32, "Video #3 (t=128s)", "Tín hiệu nhẹ: vid + t", PALETTE.blue),
+        (0.13, "Đệm RAM 20–30 s", "media_fetcher.py (240p)", PALETTE.orange),
     ]
     for ry, title, body, col in req_specs:
         _node(ax, 0.024, ry, 0.162, 0.14, title, body, col, title_fs=8.0, body_fs=7.0)
@@ -762,8 +762,8 @@ def draw_fig04_cpu_decode_and_dynamic_batching() -> Path:
     )
     _node(
         ax, 0.245, 0.12, 0.18, 0.19,
-        "CPU Decoder Pool",
-        "Tách tiến trình riêng\nSandbox ffmpeg fallback\nChặn Decompression Bomb",
+        "media_fetcher.py",
+        "Đệm $20\\text{–}30\\text{ s}$: $240\\text{p}$ nén\n+ PCM $16\\text{ kHz}$ trên RAM\nGiải mã cuốn chiếu $2\\text{ s}$",
         PALETTE.orange,
     )
 
@@ -818,7 +818,7 @@ def draw_fig04_cpu_decode_and_dynamic_batching() -> Path:
 
     _callout(
         fig,
-        "Điểm then chốt: Hạ kích thước 224x224 ngay tại Client triệt tiêu nghẽn CPU; tách 1 GPU Worker duy nhất khỏi FastAPI tránh nhân N lần VRAM khi chạy đa worker.",
+        "Điểm then chốt: Server tự kéo đệm 240p + PCM 16 kHz (giải mã cuốn chiếu từng 2 s); tách 1 GPU Worker duy nhất khỏi FastAPI tránh nhân N lần VRAM khi chạy đa worker.",
         edge=PALETTE.orange,
         face="#1C1208",
     )
