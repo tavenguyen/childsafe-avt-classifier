@@ -1202,8 +1202,150 @@ def draw_fig07_deployment_modal_vs_selfhost() -> Path:
     return _save_figure(fig, "fig07_deployment_modal_vs_selfhost.png")
 
 
+def draw_fig08_transcript_pipeline_and_word_beep() -> Path:
+    """Visualize the Transcript branch: VAD -> Whisper small -> RoBERTa ONNX INT8 -> Lexicon Hybrid & Silent Mute."""
+    fig = plt.figure(figsize=(15.4, 8.2), dpi=300)
+    fig.text(
+        0.5,
+        0.968,
+        "Kiến trúc Nhánh Transcript: Whisper small · RoBERTa ONNX INT8 · Lexicon Hybrid",
+        ha="center",
+        va="top",
+        fontsize=14.6,
+        fontweight="bold",
+        color=PALETTE.text,
+    )
+    fig.text(
+        0.5,
+        0.922,
+        "Lát âm thanh 8.0 s (trượt 6.0 s, overlap 2.0 s) · Khoanh từ Beep chính xác hoặc Silent Mute đúng câu độc hại ngầm",
+        ha="center",
+        va="top",
+        fontsize=9.6,
+        color=PALETTE.blue,
+    )
+
+    ax = fig.add_axes([0.02, 0.10, 0.96, 0.80])
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 1)
+    ax.axis("off")
+
+    _zone(ax, 0.012, 0.10, 0.21, 0.84, "1. Tiền xử lý & ASR", "Từ đệm PCM 16 kHz", PALETTE.blue, "#071018")
+    _zone(ax, 0.245, 0.10, 0.23, 0.84, "2. Định tuyến & Ngữ cảnh", "Gác cổng bằng RoBERTa", PALETTE.yellow, "#141207")
+    _zone(ax, 0.498, 0.10, 0.26, 0.84, "3. Khoanh từ & Fallback", "Quyết định DD-16", PALETTE.purple, "#110B19")
+    _zone(ax, 0.780, 0.10, 0.208, 0.84, "4. Đầu ra Extension", "Khử trùng vùng overlap", PALETTE.teal, "#071612")
+
+    # Stage 1
+    _node(
+        ax, 0.026, 0.64, 0.182, 0.18,
+        "Silero VAD (< 5 ms)",
+        "Cắt khoảng lặng / nhạc nền\nKhông có lời -> trả ALLOW ngay\nTránh Whisper bịa chữ",
+        PALETTE.teal,
+    )
+    _node(
+        ax, 0.026, 0.36, 0.182, 0.22,
+        "faster-whisper small",
+        "Modal: CPU int8 (~0.8–1.6 s)\nColab: CUDA int8_fp16 (~0.35 s)\nword_timestamps = True",
+        PALETTE.blue,
+    )
+    _node(
+        ax, 0.026, 0.14, 0.182, 0.16,
+        "Mốc từ xuất ra",
+        "\"Get [10.0], ... <tục> [11.1–11.5]\nright [11.5], now [11.7]\"",
+        PALETTE.muted, title_fs=8.0, body_fs=6.9,
+    )
+
+    # Stage 2
+    _node(
+        ax, 0.262, 0.64, 0.196, 0.18,
+        "Language Router",
+        "en -> RoBERTa EN\nvi -> Phase sau (ViSoBERT)\nKhác -> chỉ tra Lexicon",
+        PALETTE.yellow,
+    )
+    _node(
+        ax, 0.262, 0.37, 0.196, 0.21,
+        "RoBERTa Toxicity",
+        "s-nlp/roberta_toxicity\nModal: ONNX INT8 CPU (~90 ms)\nColab: FP16 GPU (~30 ms)",
+        PALETTE.orange,
+    )
+    _node(
+        ax, 0.262, 0.14, 0.196, 0.17,
+        "Gác cổng ngữ cảnh",
+        "Nếu câu < tau_toxic:\nBỏ qua từ game vô hại\n(\"double kill!\") -> ALLOW",
+        PALETTE.teal,
+    )
+
+    # Stage 3
+    _node(
+        ax, 0.515, 0.62, 0.226, 0.20,
+        "Tra Lexicon (LDNOOBW)",
+        "Bảng set Python (< 0.01 ms)\nTìm chính xác từ chửi thề\ntrong câu vượt tau_toxic",
+        PALETTE.purple,
+    )
+    _node(
+        ax, 0.515, 0.37, 0.226, 0.19,
+        "Nhánh A: Khớp từ Lexicon",
+        "Ví dụ: \"... stupid <tục> ...\"\nChỉ lấy đúng mốc từ [11.1, 11.5]\ngửi vào beep_spans",
+        PALETTE.teal, "#081714",
+    )
+    _node(
+        ax, 0.515, 0.14, 0.226, 0.18,
+        "Nhánh B: Silent Mute (DD-16)",
+        "Câu độc hại ngầm (\"go die!\")\nKhông khớp từ Lexicon ->\nTắt tiếng êm cả câu [1.5–3.0 s]",
+        PALETTE.red, "#1A0D0E",
+    )
+
+    # Stage 4
+    _node(
+        ax, 0.796, 0.58, 0.176, 0.24,
+        "Khử trùng Overlap",
+        "Lát 8 s trượt 6 s (overlap 2 s)\nGiữ token có điểm giữa\ntrong vùng [s+1.0, e-1.0]",
+        PALETTE.yellow,
+    )
+    _node(
+        ax, 0.796, 0.20, 0.176, 0.30,
+        "JSON trả Extension",
+        "SOFT_INTERVENTION\nbeep_spans: [{start, end,\nmode: 'beep'|'silent_mute'}]\nNới biên ±0.15 s ở Client",
+        PALETTE.teal, "#081A16",
+    )
+
+    # Arrows
+    _arrow(ax, (0.117, 0.64), (0.117, 0.58), PALETTE.blue)
+    _arrow(ax, (0.117, 0.36), (0.117, 0.30), PALETTE.muted)
+    _arrow(ax, (0.208, 0.47), (0.262, 0.73), PALETTE.yellow, lw=1.4)
+    _arrow(ax, (0.360, 0.64), (0.360, 0.58), PALETTE.orange)
+    _arrow(ax, (0.360, 0.37), (0.360, 0.31), PALETTE.teal, style="--")
+
+    # RoBERTa >= tau -> Lexicon
+    _arrow(ax, (0.458, 0.48), (0.515, 0.72), PALETTE.purple, lw=1.45)
+    ax.text(
+        0.486, 0.615, "p >= tau",
+        fontsize=6.8, fontweight="bold", color=PALETTE.yellow, ha="center", va="center",
+        bbox={"boxstyle": "round,pad=0.14", "facecolor": "#000000", "edgecolor": PALETTE.yellow, "lw": 0.6},
+        zorder=8,
+    )
+
+    _arrow(ax, (0.628, 0.62), (0.628, 0.56), PALETTE.teal)
+    _arrow(ax, (0.741, 0.72), (0.796, 0.70), PALETTE.muted, style=":", lw=1.0)
+    # Branch B from Lexicon miss
+    ax.plot([0.515, 0.495, 0.495], [0.68, 0.68, 0.23], color=PALETTE.red, linewidth=1.25, linestyle="--", zorder=5)
+    _arrow(ax, (0.495, 0.23), (0.515, 0.23), PALETTE.red, lw=1.25, style="--")
+
+    _arrow(ax, (0.741, 0.46), (0.796, 0.66), PALETTE.teal, lw=1.4)
+    _arrow(ax, (0.741, 0.23), (0.796, 0.34), PALETTE.red, lw=1.35)
+    _arrow(ax, (0.884, 0.58), (0.884, 0.50), PALETTE.yellow, lw=1.35)
+
+    _callout(
+        fig,
+        "Điểm then chốt: RoBERTa (ONNX INT8 trên CPU Modal) gác cổng theo ngữ cảnh câu để không bắt nhầm từ game; Lexicon khoanh chính xác từ cần Beep, còn câu độc hại ngầm dùng Silent Mute đúng câu.",
+        edge=PALETTE.purple,
+        face="#120C1A",
+    )
+    return _save_figure(fig, "fig08_transcript_pipeline_and_word_beep.png")
+
+
 def main() -> None:
-    """Render all 7 backend architecture diagrams."""
+    """Render all 8 backend architecture diagrams."""
     configure_matplotlib()
     outputs = [
         draw_fig01_backend_4layer_architecture(),
@@ -1213,6 +1355,7 @@ def main() -> None:
         draw_fig05_tiered_policy_and_fail_closed(),
         draw_fig06_stress_test_latency_throughput(),
         draw_fig07_deployment_modal_vs_selfhost(),
+        draw_fig08_transcript_pipeline_and_word_beep(),
     ]
     for path in outputs:
         print(f"Saved: {path}")
