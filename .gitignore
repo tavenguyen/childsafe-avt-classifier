@@ -39,6 +39,7 @@ vNonPorn*.mp4
 # Environment, Python cache, and notebook artifacts
 .env
 .env.*
+!.env.example
 .venv/
 __pycache__/
 *.pyc

@@ -97,12 +97,12 @@ Bảng chốt 10 quyết định kiến trúc bất biến trong quá trình tri
 - `[NEW]` `scripts/spike_modal_ytdlp.py`: hàm Modal tối giản 25 dòng kiểm tra IP Modal với `yt-dlp` (`android_vr` / `tv`) trên 3 video YouTube công khai.
 
 #### Checklist hoàn thành
-- [ ] Tạo `pyproject.toml` và chạy `uv sync --extra dev` sạch lỗi.
-- [ ] Thêm `!.env.example` vào `.gitignore` và tạo `.env.example` đầy đủ biến `CHILDSAFE_*` (không chứa secret thật).
-- [ ] Chạy **Spike 1 (`D1`)** trên Modal xác nhận mức độ bị chặn bot của `yt-dlp` từ IP Modal.
-- [ ] Chạy **Spike 2 (`ADR-004`)** xác nhận độ nhạy `SinusoidalPositionalEncoding` khi cắt lát `L = 8` ở mốc `t > 60 s`.
-- [ ] Chạy **Spike 3 (`ADR-004`)** đo FPR cấp cửa sổ trên video hoạt hình sạch cho `disturbing (animation)` ở `tau_high = 0.10`.
-- [ ] Chốt kết quả 3 Spike thành cấu hình mặc định trong `config.py` / `calibration_online.json` (nếu cần) và commit.
+- [x] Tạo `pyproject.toml` và chạy `uv sync --extra dev` sạch lỗi (`CPython 3.11.18`, `torch 2.16.0`, `ruff 0.17.8`, `bandit 1.9.4`, `pytest 8.4.2`).
+- [x] Thêm `!.env.example` vào `.gitignore` và tạo `.env.example` đầy đủ biến `CHILDSAFE_*` (không chứa secret thật).
+- [ ] Chạy **Spike 1 (`D1`)** trên Modal xác nhận mức độ bị chặn bot của `yt-dlp` từ IP Modal (đã tạo sẵn `scripts/spike_modal_ytdlp.py`, chờ người dùng chạy `modal setup`).
+- [x] Chạy **Spike 2 (`ADR-004`)** xác nhận độ nhạy `SinusoidalPositionalEncoding` khi cắt lát `L = 8` ở mốc `t > 60 s` — **phát hiện quan trọng:** lệch logit tối đa `4.491855` (trung bình `2.439743`, lệch xác suất tối đa `0.833944`) khi dùng PE tương đối `0..7`; thêm `start_pos` giảm xuống `0.499859` (phần dư do 2 lớp `CausalConv1d` `kernel_size=3` left-pad ở đầu lát cắt `L = 8`); right-pad `seq_mask = False` khi `k < 8` khớp gần tuyệt đối (`1e-06`).
+- [ ] Chạy **Spike 3 (`ADR-004`)** đo FPR cấp cửa sổ trên video hoạt hình sạch cho `disturbing (animation)` ở `tau_high = 0.10` (`SKIPPED` — đã hỗ trợ `--features-dir` trong `scripts/spike_verify_online_parity.py`, chờ thư mục feature).
+- [ ] Chốt kết quả 3 Spike thành cấu hình mặc định trong `config.py` / `calibration_online.json` (nếu cần) và commit (ghi nhận cho Phase 2: bắt buộc truyền `start_pos` vào `SinusoidalPositionalEncoding` tại `av_engine.py`, cân nhắc buffer thêm vài cửa sổ warm-up cho `CausalConv1d`).
 
 #### Verification Gates (Cổng Kiểm chứng)
 ```powershell

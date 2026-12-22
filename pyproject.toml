@@ -1,0 +1,60 @@
+[project]
+name = "childsafe-avt"
+version = "0.1.0"
+description = "ChildSafe Audio-Visual-Transcript real-time harmful video detection backend and scripts"
+requires-python = ">=3.11,<3.13"
+dependencies = []
+
+[project.optional-dependencies]
+api = [
+    "fastapi>=0.115,<1.0",
+    "uvicorn[standard]>=0.32,<1.0",
+    "pydantic>=2.9,<3.0",
+    "pydantic-settings>=2.6,<3.0",
+    "httpx>=0.27,<1.0",
+    "numpy>=1.26,<3.0",
+]
+ml = [
+    "torch>=2.4,<3.0",
+    "safetensors>=0.4.5,<1.0",
+    "transformers>=4.46,<5.0",
+    "yt-dlp>=2024.10.22",
+    "faster-whisper>=1.0.3,<2.0",
+    "onnxruntime>=1.19,<2.0",
+    "optimum>=1.23,<2.0",
+    "Pillow>=10.4,<12.0",
+]
+deploy = [
+    "modal>=0.68,<2.0",
+]
+dev = [
+    "pytest>=8.3,<9.0",
+    "pytest-asyncio>=0.24,<1.0",
+    "httpx>=0.27,<1.0",
+    "ruff>=0.7,<1.0",
+    "bandit>=1.7.10,<2.0",
+    "pip-audit>=2.7,<3.0",
+    "torch>=2.4,<3.0",
+    "safetensors>=0.4.5,<1.0",
+    "numpy>=1.26,<3.0",
+]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "scripts", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "S"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+addopts = "-ra"
