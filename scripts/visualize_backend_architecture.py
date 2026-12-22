@@ -1,4 +1,4 @@
-"""Render 6 3Blue1Brown-styled diagrams for ChildSafe Backend API Architecture."""
+"""Render 7 3Blue1Brown-styled diagrams for ChildSafe Backend API Architecture."""
 
 from __future__ import annotations
 
@@ -1077,8 +1077,154 @@ def draw_fig06_stress_test_latency_throughput() -> Path:
     return _save_figure(fig, "fig06_stress_test_latency_throughput.png")
 
 
+def draw_fig07_deployment_modal_vs_selfhost() -> Path:
+    """Compare Live MVP on Modal Starter vs Self-Host Docker Compose deployment."""
+    fig = plt.figure(figsize=(15.4, 8.6), dpi=300)
+    fig.text(
+        0.5,
+        0.968,
+        "Kiến trúc Hạ tầng Triển khai: Modal Starter (Live MVP) vs. Self-Host Docker Compose",
+        ha="center",
+        va="top",
+        fontsize=14.6,
+        fontweight="bold",
+        color=PALETTE.text,
+    )
+    fig.text(
+        0.5,
+        0.924,
+        "Cùng giao thức Thin Extension (chỉ nhận JSON) · Chuyển đổi giữa Demo 0đ và Production mở rộng ngang",
+        ha="center",
+        va="top",
+        fontsize=9.8,
+        color=PALETTE.blue,
+    )
+
+    ax = fig.add_axes([0.02, 0.10, 0.96, 0.80])
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 1)
+    ax.axis("off")
+
+    # Left half: A. Live MVP on Modal Starter
+    _zone(
+        ax, 0.015, 0.03, 0.47, 0.93,
+        "A. Live MVP trên Modal Starter (Mặc định Demo GitHub)",
+        "1 Container duy nhất · Scale-to-zero · Free Tier (giới hạn 30 USD/tháng)",
+        PALETTE.teal, "#061412",
+    )
+
+    _node(
+        ax, 0.045, 0.70, 0.41, 0.16,
+        "Chrome Extension (Thin Client)",
+        "Tải nhẹ vài trăm KB · URL cố định https://<app>.modal.run\n"
+        "Nút Đánh thức /readyz · Cold-start SERVER_WAKING_UP $\\leq 35\\text{ s}$",
+        PALETTE.blue,
+    )
+
+    _zone(
+        ax, 0.040, 0.26, 0.42, 0.36,
+        "1 Container duy nhất",
+        "max_containers=1 · scaledown=180 s · limit 30 USD",
+        PALETTE.yellow, "#141207",
+    )
+    _node(
+        ax, 0.055, 0.285, 0.195, 0.23,
+        "Compute (GPU + CPU)",
+        "gpu=\"T4\" (AV FP16)\n"
+        "cpu=4.0 (ffmpeg 240p\n"
+        "+ Whisper int8 + RoBERTa)\n"
+        "memory=12288 MB",
+        PALETTE.orange,
+    )
+    _node(
+        ax, 0.260, 0.285, 0.185, 0.23,
+        "State & Bảo vệ",
+        "STORE_BACKEND=memory\n"
+        "(In-memory FIFO/Cache)\n"
+        "Modal Secrets\n"
+        "Rate Limit",
+        PALETTE.yellow,
+    )
+
+    _node(
+        ax, 0.045, 0.06, 0.41, 0.135,
+        "Modal Volume (Lưới an toàn D1)",
+        "Pre-cached Demo Pack ($4$–$6$ video) · Fallback khi YouTube chặn IP cloud",
+        PALETTE.red, "#1A0D0E",
+    )
+
+    _arrow(ax, (0.25, 0.70), (0.25, 0.62), PALETTE.blue)
+    ax.text(0.262, 0.66, "HTTPS JSON", fontsize=7.6, color=PALETTE.blue, va="center")
+    _arrow(ax, (0.25, 0.26), (0.25, 0.195), PALETTE.red, style="--")
+    ax.text(0.262, 0.228, "Fallback D1", fontsize=7.6, color=PALETTE.red, va="center")
+
+    # Right half: B. Self-Host Docker Compose
+    _zone(
+        ax, 0.515, 0.03, 0.47, 0.93,
+        "B. Self-Host Docker Compose (Mở rộng Production)",
+        "Stateless Gateway · Redis nguyên tử · Nhân bản ngang Multi-GPU",
+        PALETTE.blue, "#071118",
+    )
+
+    _node(
+        ax, 0.545, 0.70, 0.41, 0.16,
+        "Chrome Extension (Thin Client)",
+        "Đổi URL sang http://localhost:8000 hoặc domain riêng\n"
+        "Cùng giao thức API · Không chứa trọng số mô hình",
+        PALETTE.blue,
+    )
+
+    _node(
+        ax, 0.545, 0.48, 0.41, 0.14,
+        "FastAPI Gateways (Stateless)",
+        "uvicorn --workers N · Single-Flight & Rate Limit\n"
+        "Tiếp nhận video_id + timestamp · Điều phối tác vụ",
+        PALETTE.yellow,
+    )
+
+    _node(
+        ax, 0.545, 0.265, 0.41, 0.14,
+        "Redis (Shared State & Cache)",
+        "STORE_BACKEND=redis · ZSET (Session FIFO)\n"
+        "Chính sách bộ nhớ allkeys-lru · Lua atomic",
+        PALETTE.teal,
+    )
+
+    _node(
+        ax, 0.545, 0.06, 0.195, 0.14,
+        "Multi GPU Workers",
+        "1 Process / 1 GPU\nDynamic Batching (AV FP16)",
+        PALETTE.orange,
+    )
+    _node(
+        ax, 0.760, 0.06, 0.195, 0.14,
+        "Transcript CPU Pool",
+        "ffmpeg + Whisper int8\n+ RoBERTa (chạy nền)",
+        PALETTE.purple,
+    )
+
+    _arrow(ax, (0.75, 0.70), (0.75, 0.62), PALETTE.blue)
+    ax.text(0.762, 0.66, "REST JSON", fontsize=7.6, color=PALETTE.blue, va="center")
+
+    _arrow(ax, (0.73, 0.48), (0.73, 0.405), PALETTE.teal)
+    _arrow(ax, (0.77, 0.405), (0.77, 0.48), PALETTE.teal)
+    ax.text(0.785, 0.442, "Đọc/Ghi State", fontsize=7.5, color=PALETTE.teal, va="center")
+
+    _arrow(ax, (0.68, 0.265), (0.642, 0.20), PALETTE.orange)
+    _arrow(ax, (0.82, 0.265), (0.858, 0.20), PALETTE.purple)
+
+    _callout(
+        fig,
+        "Nguyên tắc triển khai: 100% model chạy trên GPU Server, Extension chỉ nhận JSON; "
+        "Modal dùng 1 container + Volume dự phòng cho Demo 0đ, còn Self-Host dùng Redis để mở rộng ngang.",
+        edge=PALETTE.blue,
+        face="#0A161F",
+    )
+    return _save_figure(fig, "fig07_deployment_modal_vs_selfhost.png")
+
+
 def main() -> None:
-    """Render all 6 backend architecture diagrams."""
+    """Render all 7 backend architecture diagrams."""
     configure_matplotlib()
     outputs = [
         draw_fig01_backend_4layer_architecture(),
@@ -1087,6 +1233,7 @@ def main() -> None:
         draw_fig04_cpu_decode_and_dynamic_batching(),
         draw_fig05_tiered_policy_and_fail_closed(),
         draw_fig06_stress_test_latency_throughput(),
+        draw_fig07_deployment_modal_vs_selfhost(),
     ]
     for path in outputs:
         print(f"Saved: {path}")

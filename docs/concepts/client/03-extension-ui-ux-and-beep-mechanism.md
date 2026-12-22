@@ -48,7 +48,7 @@ Bên trong Shadow DOM có ba chế độ hiển thị tương ứng với trạn
 
 | Chế độ | Khi nào hiện | Thiết kế giao diện & hành vi |
 |---|---|---|
-| **Safe Start / Safe Curtain** | Đang chờ `W_0` ở giây `0 s` (`cold_start_timeout = 8 s`) hoặc mất phản hồi Backend `>= 3 s` (`steady_state_timeout = 3 s`) | Phủ `backdrop-filter: blur(22px) brightness(0.65)`, biểu tượng khiên dịu mắt và dòng chữ ngắn (*"Đang kiểm tra độ an toàn video..."* hoặc *"Đang kết nối lại máy chủ an toàn..."*). Tự động biến mất ngay khi nhận `200 OK` an toàn. |
+| **Safe Start / Safe Curtain** | Đang chờ container Modal ngủ dậy (`SERVER_WAKING_UP <= 35 s`), chờ `W_0` ở giây `0 s` (`cold_start_timeout = 8 s`) hoặc mất phản hồi Backend `>= 3 s` (`steady_state_timeout = 3 s`) | Phủ `backdrop-filter: blur(22px) brightness(0.65)`, biểu tượng khiên dịu mắt và dòng chữ ngắn (*"Đang đánh thức máy chủ GPU..."*, *"Đang kiểm tra độ an toàn video..."* hoặc *"Đang kết nối lại máy chủ an toàn..."*). Tự động biến mất ngay khi nhận `200 OK` an toàn. |
 | **Hard Block** | Dính bất kỳ nhãn nặng nào (`Violence`, `Disturbing`, `NSFW`) hoặc `platform_age_restricted` | Nền tối mờ đục che kín 100% khung hình (không để lọt ảnh phản cảm), hiển thị lý do chặn rõ ràng kèm một nút lớn *"Quay về Trang chủ YouTube"*. |
 | **Demo HUD** *(mặc định TẮT)* | Người thuyết trình bật công tắc trong Popup khi bảo vệ đồ án | Thẻ nổi bán trong suốt ở góc trên bên phải của player, hiển thị realtime xác suất 4 nhãn, miền (`animation` / `live_action`), trạng thái `Cache Hit/Miss` và độ trễ `ms`. Mặc định tắt để trẻ nhỏ không bị rối mắt. |
 
@@ -61,8 +61,8 @@ Khi Lớp 1 (`declarativeNetRequest`) hoặc Lớp 2 (`chrome.tabs.update` sau `
 Popup ở góc thanh công cụ Chrome giữ gọn bốn nhóm thao tác:
 
 1. Công tắc bật/tắt chế độ bảo vệ.
-2. Đèn trạng thái Backend lấy từ `GET /readyz` (Xanh: sẵn sàng, Vàng: đang nạp/Warmup `503`, Đỏ: mất kết nối).
-3. Ô cấu hình URL Backend (`http://localhost:8000` hoặc đường dẫn Cloudflare Tunnel) và công tắc bật/tắt **Demo HUD**.
+2. Đèn trạng thái Backend lấy từ `GET /readyz` (Xanh: sẵn sàng, Vàng: đang khởi động/Warmup `503`, Đỏ: mất kết nối) kèm nút **"Đánh thức server"** gọi `GET /readyz` trước khi mở YouTube (hữu ích khi container Modal vừa ngủ sau `180 s` rảnh).
+3. Ô cấu hình URL Backend (mặc định `https://<ten-app>.modal.run`, có thể đổi sang `http://localhost:8000` hoặc `https://*.trycloudflare.com`) và công tắc bật/tắt **Demo HUD**.
 4. Tùy chọn kiểu `Soft Intervention` mặc định: **Tiếng Beep êm (`1000 Hz`)** hoặc **Chỉ tắt tiếng (Silent Mute)**, kèm bộ đếm số trang/video đã chặn trong phiên.
 
 ---

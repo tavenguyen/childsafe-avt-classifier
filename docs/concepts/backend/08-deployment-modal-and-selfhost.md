@@ -1,0 +1,130 @@
+---
+doc_id: CONCEPT-BACK-008
+title: "Kiến trúc Hạ tầng Triển khai GPU: Modal Starter Live MVP và Self-Host"
+subtitle: "Chạy 100% mô hình trên GPU T4 của Modal cho bản demo GitHub, tối ưu Cold-Start và dự phòng mở rộng với Docker Compose + Redis"
+version: "0.1.0"
+status: draft
+date: "2026-12-22"
+language: vi
+scope: "Thiết kế hạ tầng triển khai Backend API (src/childsafe_api/) cho mô hình causal_fusion_v3 theo hai chế độ: Modal Starter Live MVP và Self-Host Docker Compose, cùng 7 điểm yếu hạ tầng (D1-D7)"
+related: "docs/concepts/backend/00-backend-architecture-overview.md, docs/concepts/backend/06-api-contract-and-code-blueprint.md, docs/concepts/client/01-extension-architecture-and-url-filter.md, docs/concepts/client/03-extension-ui-ux-and-beep-mechanism.md"
+---
+
+# Kiến trúc Hạ tầng Triển khai GPU: Modal Starter Live MVP và Self-Host
+
+## Thông tin tài liệu
+
+| Trường | Giá trị |
+|---|---|
+| Loại tài liệu | Explanation + Deployment Reference |
+| Đối tượng đọc | Giảng viên chấm đồ án, người test từ GitHub và nhóm triển khai hệ thống |
+| Mục tiêu | Làm rõ cách đóng gói bản demo chạy trực tiếp qua URL cố định trên GPU Modal Starter, đồng thời giữ đường nâng cấp sang Self-Host nhiều worker |
+| Tham chiếu mô hình | `causal_fusion_v3` (`240p` / `426x240`, `history_len = 8`, `W = 2.0 s`, `N_CLIP = 4`) |
+
+---
+
+## 1. Kết luận thiết kế & Luồng sử dụng cho người test GitHub
+
+Toàn bộ phần nặng về tính toán (tải luồng video `240p`, tách tiếng `16 kHz`, giải mã khung hình và suy luận 5 mô hình AI cùng `causal_fusion_v3` với `L = 8`) chạy **100% trên GPU T4 của Modal**. Chrome Extension chỉ là một gói nhẹ vài trăm KB, gắn sẵn đường dẫn HTTPS cố định `https://<ten-app>.modal.run`, gửi các tín hiệu thời gian nhẹ (`video_id`, `session_id`, `timestamp_sec`, `playback_rate`, `is_ad`, `audio_lang`) và nhận JSON kết quả (`ALLOW`, `SOFT_INTERVENTION`, `HARD_BLOCK`).
+
+Nhờ tách bạch này, người test từ GitHub không cần máy tính có GPU NVIDIA, không cần cài Python hay Docker:
+
+1. Chạy `git clone` repository về máy.
+2. Mở `chrome://extensions`, bật *Developer mode* và chọn **Load unpacked** thư mục `extension/`.
+3. *(Khuyên dùng nếu server vừa ngủ)* Mở Popup Extension và bấm **"Đánh thức server"** (`GET /readyz`) để đợi container T4 khởi động xong.
+4. Mở YouTube và phát video: Extension tự kết nối tới `https://<ten-app>.modal.run` và bảo vệ màn hình theo thời gian thực.
+
+---
+
+## 2. So sánh 2 chế độ triển khai trên cùng mã nguồn `src/childsafe_api/`
+
+Hệ thống giữ nguyên một bộ mã nguồn `src/childsafe_api/` và chuyển đổi hành vi qua biến môi trường (`STORE_BACKEND=memory` hoặc `STORE_BACKEND=redis`):
+
+| Khía cạnh | Chế độ A: Live MVP trên Modal Starter (Mặc định Demo) | Chế độ B: Self-Host Docker Compose (Mở rộng / Dự phòng) |
+|---|---|---|
+| **Hạ tầng** | **Modal Starter** (`$0/tháng` + `$30` credit miễn phí, GPU **T4 16 GB**) | Máy chủ Linux/PC có GPU NVIDIA + `docker-compose.yml` |
+| **Đường dẫn API** | HTTPS cố định `https://<ten-app>.modal.run` gắn sẵn trong Extension | `http://localhost:8000` (hoặc đổi URL trong Popup Extension) |
+| **Lưu trữ trạng thái** | `STORE_BACKEND=memory` trên **đúng 1 container** (`max_containers=1`) | `STORE_BACKEND=redis` dùng chung cho nhiều API Gateway và GPU Worker |
+| **Vòng đời container** | Tự ngủ về `0` sau `180 s` rảnh để tiết kiệm credit | Chạy thường trực `24/7` |
+| **Mục đích sử dụng** | Giảng viên và người xem GitHub test trực tiếp bất cứ lúc nào | Chứng minh khả năng mở rộng ngang (Horizontal Scaling) và chạy dự phòng |
+
+![Đối chiếu triển khai Live MVP trên Modal Starter và Self-Host Docker Compose](./assets/fig07_deployment_modal_vs_selfhost.png)
+
+> [!IMPORTANT]
+> Với `STORE_BACKEND=memory`, **bắt buộc khóa `max_containers=1`**. Nếu để Modal tự mở nhiều container T4 khi Extension gửi song song các request (`prepare`, `W_0..W_2`, `transcript`), các cửa sổ của cùng một video sẽ rơi vào những container khác nhau, làm mất lịch sử `ZSET` (`L = 8`), mất đệm `20–30 s` và tốn gấp nhiều lần credit.
+
+---
+
+## 3. Cấu hình tài nguyên & Tối ưu Cold-Start trên Modal
+
+### 3.1 Phân bổ tài nguyên và tránh tranh chấp VRAM
+
+Container Modal được khai báo tường minh cả GPU, CPU và RAM để `ffmpeg` (`240p`) và nhánh Transcript không bị thiếu tài nguyên mặc định:
+
+- **`gpu="T4"` (16 GB VRAM):** Dành riêng cho nhánh Audio-Visual (`VideoMAE` + `SigLIP` + `AST` + `causal_fusion_v3`, FP16), giữ mức tiêu thụ quanh `2.5–4.0 GB` VRAM ở `B = 4–8`.
+- **`cpu=4.0`, `memory=12288` (4 vCPU, 12 GB RAM):** Đủ cho `ffmpeg` giải mã `240p`, `Faster-Whisper` (`int8`) và `RoBERTa` chạy trên CPU, cùng bộ nhớ đệm `20–30 s` và `memory_store`. Chạy Transcript trên CPU giúp triệt tiêu nguy cơ `CUDA OOM` do PyTorch và CTranslate2 tranh chấp VRAM trên cùng thẻ T4.
+- **`@modal.concurrent(max_inputs=64)` & `scaledown_window=180`:** Một container phục vụ đồng thời nhiều request bất đồng bộ và tự tắt sau `180 s` (3 phút) không có truy cập.
+
+```python
+@app.cls(
+    image=childsafe_image,           # Bake sẵn weights VideoMAE, SigLIP, AST, Whisper, RoBERTa, causal_fusion_v3
+    gpu="T4",
+    cpu=4.0,
+    memory=12288,
+    max_containers=1,                # Khóa 1 container khi dùng STORE_BACKEND=memory
+    scaledown_window=180,            # Tự ngủ sau 180 s rảnh
+    secrets=[modal.Secret.from_name("childsafe-secrets")],
+    volumes={"/demo-cache": demo_volume},
+)
+@modal.concurrent(max_inputs=64)
+class ChildSafeServer:
+    ...
+```
+
+### 3.2 Rút ngắn Cold-Start và xử lý trạng thái `SERVER_WAKING_UP`
+
+Nếu container tải lại `~2.6–3.0 GB` trọng số từ Hugging Face mỗi lần thức dậy, thời gian chờ sẽ lên tới `45–90 s`, vượt quá `cold_start_timeout = 8 s` của Safe Curtain. Thiết kế xử lý bằng 3 lớp:
+
+1. **Bake sẵn toàn bộ weights vào Modal Image** lúc build (hoặc gắn trên Modal Volume), kết hợp Memory Snapshot nếu môi trường hỗ trợ để kéo thời gian khởi động container xuống khoảng `10–20 s`.
+2. **Nạp nhánh Audio-Visual trước, mở `/readyz` sớm:** Container nạp xong mô hình AV lên GPU T4 là chuyển `/readyz` sang sẵn sàng để mở khóa màn hình chờ; `Faster-Whisper` và `RoBERTa` tiếp tục nạp trên CPU ở luồng nền.
+3. **Bổ sung trạng thái `SERVER_WAKING_UP` (`<= 35 s`) và nút đánh thức:** Nếu người test mở thẳng YouTube khi server đang ngủ, Safe Curtain chuyển sang `SERVER_WAKING_UP` (chờ tối đa `35 s`) thay vì báo lỗi sau `8 s`. Trong Popup Extension (`popup.html`) có nút **"Đánh thức server"** gọi `GET /readyz` trước khi mở video. Sau khi container đã thức, mọi video mới vẫn dùng `cold_start_timeout = 8 s` và `steady_state_timeout = 3 s` như bình thường.
+
+---
+
+## 4. Đường lùi khi YouTube chặn IP cloud & Bảo vệ `$30` credit
+
+### 4.1 Khi YouTube chặn IP datacenter của Modal (`YOUTUBE_BOT_BLOCKED`)
+
+Các dải IP cloud công cộng thường bị YouTube chặn bằng thông báo *"Sign in to confirm you're not a bot"*, khiến `yt-dlp` không kéo được luồng `240p` hay âm thanh `16 kHz`. Hệ thống bố trí 3 lớp phòng thủ:
+
+1. **Kiểm chứng client `yt-dlp`:** Thử nghiệm sớm trên Modal với client `android_vr` / `tv` và tùy chọn PO Token hoặc cookies test lưu trong Modal Secret.
+2. **Pre-cached Demo Pack trên Modal Volume (`/demo-cache`):** Lưu sẵn **4–6 video mẫu** (ghi rõ danh sách link trong `README.md`) dưới dạng file đã chuẩn bị sẵn trên Modal Volume. Khi người test mở đúng các video mẫu này, server đọc thẳng từ `/demo-cache` mà không phụ thuộc `yt-dlp`, bảo đảm demo chạy thông suốt 100%. Mọi video YouTube khác vẫn đi qua `yt-dlp` bình thường.
+3. **Tách mã lỗi `YOUTUBE_BOT_BLOCKED` khỏi `platform_age_restricted`:** Khi `yt-dlp` bị YouTube chặn bot, Backend trả riêng mã `YOUTUBE_BOT_BLOCKED` để Extension hiển thị thông báo hướng dẫn thử video mẫu hoặc chuyển sang Self-Host, không gán nhầm thành `HARD_BLOCK` (`platform_age_restricted`).
+
+### 4.2 Bảo vệ `$30` credit và API Key
+
+- **Modal Secrets:** Toàn bộ khóa nhạy cảm (Google Safe Browsing API Key, cookies test nếu có) lưu trong Modal Secrets, tuyệt đối không đưa vào mã nguồn hay `extension/`.
+- **Rate Limit & giới hạn container:** Áp Rate Limit `30–60 req/phút/IP` ngay ở tầng tiếp nhận, kết hợp `max_containers=1` và `scaledown_window=180` để tránh một IP spam làm T4 chạy liên tục.
+- **Trần chi tiêu cứng `$30`:** Cấu hình Spending Limit cứng ở `$30` trên tài khoản Modal (kèm cảnh báo ở `$15` và `$25`). Với đơn giá khoảng `$0.65–$0.75/giờ` cho cấu hình T4 + 4 vCPU + 12 GB RAM, `$30` tương đương khoảng `40 giờ` GPU chạy liên tục.
+- **Khóa dự phòng `DEMO_ACCESS_CODE`:** Bổ sung biến môi trường tùy chọn `DEMO_ACCESS_CODE`; khi cần hạn chế truy cập công khai, chỉ cần bật biến này trên Modal và nhập mã tương ứng trong Popup Extension.
+
+### 4.3 Phương án Fallback (Docker / Colab)
+
+Nếu hết credit Modal hoặc muốn test video YouTube bất kỳ bằng IP dân cư (tránh chặn bot):
+
+- **Self-Host Docker Compose:** Chạy `docker compose up` trên máy có GPU NVIDIA, mở Popup Extension và đổi URL Backend từ `https://<ten-app>.modal.run` sang `http://localhost:8000`.
+- **Google Colab + Cloudflare Tunnel:** Chạy `src/childsafe_api/` trên GPU T4 của Colab và dán URL `https://*.trycloudflare.com` vào Popup Extension.
+
+---
+
+## 5. Bảng tổng hợp 7 điểm yếu hạ tầng Modal (`D1–D7`)
+
+| Mã | Mức độ | Điểm yếu phát hiện trên Modal | Hậu quả thực tế nếu bỏ qua | Hướng vá / gia cố trong kiến trúc |
+|---|---|---|---|---|
+| **D1** | Blocker | **YouTube chặn IP datacenter của Modal** (`"Sign in to confirm you're not a bot"`) | Server-Fetch không kéo được `240p` lẫn tiếng `16 kHz`, bản Live Demo chết hoàn toàn | Thử client `android_vr`/`tv` + Secret; dựng **Pre-cached Demo Pack** (4–6 video mẫu) trên Modal Volume; tách mã lỗi `YOUTUBE_BOT_BLOCKED` khỏi `platform_age_restricted` |
+| **D2** | Blocker | **Modal Autoscaling phá vỡ `STORE_BACKEND=memory` (Split-Brain)** | Extension bắn song song 5–6 request làm Modal mở nhiều container, mất lịch sử `ZSET` (`L = 8`), mất đệm và đốt credit nhanh gấp nhiều lần | Khóa cứng `max_containers=1`, bật `@modal.concurrent(max_inputs=64)` và `scaledown_window=180` |
+| **D3** | Blocker | **Cold-Start `45–90 s` vượt ngưỡng `cold_start_timeout = 8 s`** | Người test mở thẳng YouTube khi server đang ngủ sẽ thấy báo lỗi sau `8 s` | Bake sẵn weights vào Modal Image; nạp AV trước mở `/readyz`, nạp Transcript ở nền; thêm trạng thái `SERVER_WAKING_UP (<= 35 s)` và nút *"Đánh thức server"* |
+| **D4** | Major | **Public URL trên GitHub dễ bị spam đốt `$30` credit & lộ API Key** | Cháy sạch `$30` credit sau vài ngày chạy liên tục hoặc lộ Safe Browsing API Key | Lưu secrets trong Modal Secrets; bật Rate Limit `30–60 req/phút/IP`; đặt Spending Limit cứng `$30`; dự phòng `DEMO_ACCESS_CODE` |
+| **D5** | Major | **Lệch chuẩn `144p` vs `240p` và tranh chấp VRAM T4 (16 GB)** | Hạ về `144p` làm giảm Recall trên chi tiết nhỏ; chạy chung PyTorch AV + Faster-Whisper trên T4 dễ gây `CUDA OOM` | Giữ cứng chuẩn `240p` (`426x240`) và `L = 8`; chạy `Faster-Whisper` (`int8`) + `RoBERTa` trên CPU, dành 100% T4 cho nhánh AV |
+| **D6** | Major | **Thiếu CPU/RAM mặc định trên container Modal** | Chỉ khai báo `gpu="T4"` khiến `ffmpeg` + Transcript trên CPU chạy chậm `6–10 s` hoặc bị OOM Kill | Khai báo tường minh `gpu="T4", cpu=4.0, memory=12288` |
+| **D7** | Medium | **Quyền `host_permissions` trong Chrome MV3 quá hẹp** | Đổi URL sang `http://localhost:8000` hoặc Cloudflare Tunnel trong Popup bị Chrome chặn `fetch()` | Khai báo sẵn `https://*.modal.run/*`, `http://localhost:*/*`, `http://127.0.0.1:*/*` và `https://*.trycloudflare.com/*` trong `manifest.json` |

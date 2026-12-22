@@ -85,15 +85,19 @@ Vì vậy, Safe Curtain tách rõ hai ngưỡng chờ (vá **`H2`**):
 
 | Pha vận hành | Điều kiện áp dụng | Ngưỡng timeout | Kỳ vọng độ trễ thực tế | Hành vi khi vượt ngưỡng |
 |---|---|---|---|---|
-| **Cold-Start** | Giây `0 s` của video mới chưa có đệm hoặc cache (`Cache Miss`) | **`cold_start_timeout = 8 s`** | `2.0–4.5 s` (đã giảm nhờ gọi sớm `/video/prepare`) | Giữ màn che tạm dừng và hiển thị trạng thái lỗi kết nối an toàn (Fail-Closed) |
+| **Server Waking Up** | Container GPU trên Modal vừa ngủ dậy sau `180 s` rảnh (`/readyz` chưa sẵn sàng) | **`waking_up_timeout = 35 s`** | `10–20 s` (nhờ bake sẵn weights vào Image) | Giữ màn che tạm dừng và nhắc người dùng thử lại hoặc kiểm tra trạng thái server trong Popup |
+| **Cold-Start** | Giây `0 s` của video mới chưa có đệm hoặc cache (`Cache Miss`) khi server đã thức | **`cold_start_timeout = 8 s`** | `2.0–4.5 s` (đã giảm nhờ gọi sớm `/video/prepare`) | Giữ màn che tạm dừng và hiển thị trạng thái lỗi kết nối an toàn (Fail-Closed) |
 | **Steady-State** | Các cửa sổ `W_1..W_T` khi video đang phát ổn định (đọc từ đệm RAM `20–30 s`) | **`steady_state_timeout = 3 s`** | **`P95 <= 500 ms`** | Đóng Safe Curtain để che hình/tắt tiếng theo hướng Fail-Closed cho tới khi Backend phản hồi |
 
 Các chuyển trạng thái chính của Safe Curtain:
 
-1. **`IDLE -> BUFFERING_COLD_START`:** mở video mới hoặc nhảy sang mốc `timestamp_sec` chưa có đệm; kích hoạt bộ đếm `8 s` và giữ video tạm dừng sau màn che.
-2. **`BUFFERING_COLD_START -> PLAYING_SAFE`:** nhận `ALLOW` cho cửa sổ đầu tiên; chuyển bộ đếm sang `steady_state_timeout = 3 s`.
-3. **`PLAYING_SAFE -> SOFT_INTERVENTION`:** nhận cảnh báo ngôn từ/âm thanh nhẹ; giữ hình chạy bình thường và chèn tiếng bíp theo mốc từ (`word_timestamps`).
-4. **`PLAYING_SAFE / BUFFERING_COLD_START -> HARD_BLOCK`:** nhận `HARD_BLOCK` từ mô hình `causal_fusion_v3` hoặc lý do `platform_age_restricted` từ Backend (vá **`H6`**); khóa màn hình và dừng phát hẳn.
-5. **`PLAYING_SAFE -> CURTAIN_LOCKED`:** mất phản hồi quá `3 s` hoặc lỗi mạng/5xx; che màn hình an toàn và thử gọi lại theo backoff.
+1. **`IDLE -> SERVER_WAKING_UP`:** mở video khi Backend Modal đang ngủ (nhận `503` từ `/readyz` hoặc quá trình khởi động container); kích hoạt bộ đếm tối đa `35 s` và giữ video tạm dừng sau màn che. Khi `/readyz` sẵn sàng, chuyển sang `BUFFERING_COLD_START`.
+2. **`IDLE -> BUFFERING_COLD_START`:** mở video mới hoặc nhảy sang mốc `timestamp_sec` chưa có đệm khi server đã thức; kích hoạt bộ đếm `8 s` và giữ video tạm dừng sau màn che.
+3. **`BUFFERING_COLD_START -> PLAYING_SAFE`:** nhận `ALLOW` cho cửa sổ đầu tiên; chuyển bộ đếm sang `steady_state_timeout = 3 s`.
+4. **`PLAYING_SAFE -> SOFT_INTERVENTION`:** nhận cảnh báo ngôn từ/âm thanh nhẹ; giữ hình chạy bình thường và chèn tiếng bíp theo mốc từ (`word_timestamps`).
+5. **`PLAYING_SAFE / BUFFERING_COLD_START -> HARD_BLOCK`:** nhận `HARD_BLOCK` từ mô hình `causal_fusion_v3` hoặc lý do `platform_age_restricted` từ Backend (vá **`H6`**); khóa màn hình và dừng phát hẳn. Lưu ý: nếu YouTube chặn IP cloud của Backend, server trả mã lỗi **`YOUTUBE_BOT_BLOCKED`** tách biệt hoàn toàn khỏi `platform_age_restricted` để không khóa oan `HARD_BLOCK` (Extension hiển thị thông báo chuyển sang video mẫu trên Modal Volume hoặc Self-Host).
+6. **`PLAYING_SAFE -> CURTAIN_LOCKED`:** mất phản hồi quá `3 s` hoặc lỗi mạng/5xx; che màn hình an toàn và thử gọi lại theo backoff.
+
+> **Lưu ý quyền `host_permissions` trong `manifest.json`:** Khai báo sẵn `https://*.modal.run/*`, `http://localhost:*/*`, `http://127.0.0.1:*/*` và `https://*.trycloudflare.com/*` để người dùng có thể đổi URL Backend giữa Modal, Docker cục bộ và Colab Tunnel ngay trong Popup mà không bị Chrome MV3 chặn `fetch()`.
 
 Chi tiết cấu trúc Shadow DOM giữ nguyên màn che khi Fullscreen, các bề mặt giao diện (`popup.html`, `blocked.html`, `Demo HUD`) và quy trình đồng bộ chèn tiếng Beep xem tại [03-extension-ui-ux-and-beep-mechanism.md](./03-extension-ui-ux-and-beep-mechanism.md).
