@@ -1,12 +1,12 @@
 ---
 doc_id: CONCEPT-BACK-008
 title: "Kiến trúc Hạ tầng Triển khai GPU: Modal Starter Live MVP và Self-Host"
-subtitle: "Chạy 100% mô hình trên GPU T4 của Modal cho bản demo GitHub, tối ưu Cold-Start và dự phòng mở rộng với Docker Compose + Redis"
+subtitle: "Chạy 100% mô hình trên GPU T4 của Modal cho bản demo GitHub, dự phòng Google Colab + Cloudflare Tunnel và hướng mở rộng tương lai"
 version: "0.1.0"
 status: draft
 date: "2026-12-22"
 language: vi
-scope: "Thiết kế hạ tầng triển khai Backend API (src/childsafe_api/) cho mô hình causal_fusion_v3 theo hai chế độ: Modal Starter Live MVP và Self-Host Docker Compose, cùng 7 điểm yếu hạ tầng (D1-D7)"
+scope: "Thiết kế hạ tầng triển khai Backend API (src/childsafe_api/) theo hai phương án thực tế: Modal Starter (Chính) và Google Colab T4 + Cloudflare Tunnel (Dự phòng), cùng hướng mở rộng Redis + Multi-GPU"
 related: "docs/concepts/backend/00-backend-architecture-overview.md, docs/concepts/backend/06-api-contract-and-code-blueprint.md, docs/concepts/client/01-extension-architecture-and-url-filter.md, docs/concepts/client/03-extension-ui-ux-and-beep-mechanism.md"
 ---
 
@@ -18,7 +18,7 @@ related: "docs/concepts/backend/00-backend-architecture-overview.md, docs/concep
 |---|---|
 | Loại tài liệu | Explanation + Deployment Reference |
 | Đối tượng đọc | Giảng viên chấm đồ án, người test từ GitHub và nhóm triển khai hệ thống |
-| Mục tiêu | Làm rõ cách đóng gói bản demo chạy trực tiếp qua URL cố định trên GPU Modal Starter, đồng thời giữ đường nâng cấp sang Self-Host nhiều worker |
+| Mục tiêu | Làm rõ cách đóng gói bản demo chạy trực tiếp qua URL cố định trên GPU Modal Starter, phương án dự phòng Colab T4 + Tunnel khi không có máy GPU riêng, và hướng mở rộng Redis về sau |
 | Tham chiếu mô hình | `causal_fusion_v3` (`240p` / `426x240`, `history_len = 8`, `W = 2.0 s`, `N_CLIP = 4`) |
 
 ---
@@ -36,19 +36,19 @@ Nhờ tách bạch này, người test từ GitHub không cần máy tính có G
 
 ---
 
-## 2. So sánh 2 chế độ triển khai trên cùng mã nguồn `src/childsafe_api/`
+## 2. So sánh 2 phương án triển khai thực tế của đồ án
 
-Hệ thống giữ nguyên một bộ mã nguồn `src/childsafe_api/` và chuyển đổi hành vi qua biến môi trường (`STORE_BACKEND=memory` hoặc `STORE_BACKEND=redis`):
+Hệ thống giữ nguyên một bộ mã nguồn `src/childsafe_api/` (`STORE_BACKEND=memory`), không cần dựng cụm Docker GPU riêng trên máy cá nhân:
 
-| Khía cạnh | Chế độ A: Modal Starter (Mặc định Demo GitHub) | Chế độ B: Colab T4 + Cloudflare Tunnel (Dự phòng thực tế) | Chế độ C: Self-Host Docker Compose (Mở rộng Production) |
-|---|---|---|---|
-| **Hạ tầng** | **Modal Starter** (`$0/tháng` + `$30` credit, GPU **T4 16 GB**, `4 vCPU`, `12 GB` RAM) | **Google Colab Free** (GPU **T4 16 GB**, `2 vCPU`, `~12.7 GB` RAM) | Máy chủ Linux/PC có GPU NVIDIA + `docker-compose.yml` |
-| **Đường dẫn API** | HTTPS cố định `https://<ten-app>.modal.run` gắn sẵn trong Extension | HTTPS tạm thời `https://<slug>.trycloudflare.com` dán vào Popup | `http://localhost:8000` (hoặc domain riêng trong Popup) |
-| **Lưu trữ trạng thái** | `STORE_BACKEND=memory` trên **1 container** (`max_containers=1`) | `STORE_BACKEND=memory` trên tiến trình `uvicorn` (`workers=1`) | `STORE_BACKEND=redis` dùng chung cho nhiều Gateway và Worker |
-| **Vòng đời** | Tự ngủ về `0` sau `180 s` rảnh để tiết kiệm credit | Chạy theo phiên Colab (tự ngắt khi rảnh `~90 phút`) | Chạy thường trực `24/7` |
-| **Mục đích** | Giảng viên và người xem GitHub test trực tiếp bất cứ lúc nào | Dự phòng 0đ khi Modal hết credit/lỗi mà máy cá nhân không có GPU | Chứng minh khả năng mở rộng ngang (Horizontal Scaling) |
+| Khía cạnh | Phương án A: Modal Starter (Chính — Demo GitHub) | Phương án B: Colab T4 + Cloudflare Tunnel (Dự phòng thực tế) |
+|---|---|---|
+| **Hạ tầng** | **Modal Starter** (`$0/tháng` + `$30` credit, GPU **T4 16 GB**, `4 vCPU`, `12 GB` RAM) | **Google Colab Free** (GPU **T4 16 GB**, `2 vCPU`, `~12.7 GB` RAM) |
+| **Đường dẫn API** | HTTPS cố định `https://<ten-app>.modal.run` gắn sẵn trong Extension | HTTPS tạm thời `https://<slug>.trycloudflare.com` dán vào Popup |
+| **Lưu trữ trạng thái** | `STORE_BACKEND=memory` trên **1 container** (`max_containers=1`) | `STORE_BACKEND=memory` trên tiến trình `uvicorn` (`workers=1`) |
+| **Vòng đời** | Tự ngủ về `0` sau `180 s` rảnh để tiết kiệm credit | Chạy theo phiên Colab (tự ngắt khi rảnh `~90 phút`) |
+| **Mục đích** | Giảng viên và người xem GitHub test trực tiếp bất cứ lúc nào | Dự phòng 0đ khi Modal hết credit/lỗi mà máy cá nhân không có GPU |
 
-![Đối chiếu triển khai Live MVP trên Modal Starter và Self-Host Docker Compose](./assets/fig07_deployment_modal_vs_selfhost.png)
+![Đối chiếu hạ tầng Modal Starter và Google Colab T4 + Cloudflare Tunnel](./assets/fig07_deployment_modal_vs_selfhost.png)
 
 > [!IMPORTANT]
 > Với `STORE_BACKEND=memory`, **bắt buộc khóa `max_containers=1`**. Nếu để Modal tự mở nhiều container T4 khi Extension gửi song song các request (`prepare`, `W_0..W_2`, `transcript`), các cửa sổ của cùng một video sẽ rơi vào những container khác nhau, làm mất lịch sử `ZSET` (`L = 8`), mất đệm `20–30 s` và tốn gấp nhiều lần credit.
@@ -110,7 +110,7 @@ Các dải IP cloud công cộng thường bị YouTube chặn bằng thông bá
 
 ### 4.3 Chuyển nhanh sang phương án dự phòng
 
-Khi hết credit Modal, cần debug trực tiếp trên notebook hoặc máy cá nhân không có GPU rời, người dùng chỉ cần mở Popup Extension và đổi URL Backend sang **Google Colab T4 + Cloudflare Tunnel** (Mục 5) hoặc **Docker Compose** trên máy chủ Linux.
+Khi hết credit Modal hoặc cần debug trực tiếp trên notebook, người dùng chỉ cần mở Popup Extension và dán URL của **Google Colab T4 + Cloudflare Tunnel** (Mục 5). Việc tự host bằng Docker GPU được lược bỏ khỏi phạm vi thực thi của đồ án do không có máy chủ NVIDIA riêng để kiểm chứng; đường mở rộng lên Redis + Multi-GPU được tách riêng ở Mục 7.
 
 ---
 
@@ -146,4 +146,13 @@ Vì máy tính cá nhân của người phát triển không có GPU rời phù 
 | **D4** | Major | **Public URL trên GitHub dễ bị spam đốt `$30` credit & lộ API Key** | Cháy sạch `$30` credit sau vài ngày chạy liên tục hoặc lộ Safe Browsing API Key | Lưu secrets trong Modal Secrets; bật Rate Limit `30–60 req/phút/IP`; đặt Spending Limit cứng `$30`; dự phòng `DEMO_ACCESS_CODE` |
 | **D5** | Major | **Lệch chuẩn `144p` vs `240p` và tranh chấp VRAM T4 (16 GB)** | Hạ về `144p` làm giảm Recall trên chi tiết nhỏ; chạy chung PyTorch AV + Faster-Whisper trên T4 dễ gây `CUDA OOM` | Giữ cứng chuẩn `240p` (`426x240`) và `L = 8`; chạy `Faster-Whisper` (`int8`) + `RoBERTa` trên CPU, dành 100% T4 cho nhánh AV |
 | **D6** | Major | **Thiếu CPU/RAM mặc định trên container Modal** | Chỉ khai báo `gpu="T4"` khiến `ffmpeg` + Transcript trên CPU chạy chậm `6–10 s` hoặc bị OOM Kill | Khai báo tường minh `gpu="T4", cpu=4.0, memory=12288` |
-| **D7** | Medium | **Quyền `host_permissions` trong Chrome MV3 quá hẹp** | Đổi URL sang `http://localhost:8000` hoặc Cloudflare Tunnel trong Popup bị Chrome chặn `fetch()` | Khai báo sẵn `https://*.modal.run/*`, `http://localhost:*/*`, `http://127.0.0.1:*/*` và `https://*.trycloudflare.com/*` trong `manifest.json` |
+| **D7** | Medium | **Quyền `host_permissions` trong Chrome MV3 quá hẹp** | Đổi URL sang Cloudflare Tunnel hoặc Mock API `localhost` trong Popup bị Chrome chặn `fetch()` | Khai báo sẵn `https://*.modal.run/*`, `https://*.trycloudflare.com/*`, `http://localhost:*/*` và `http://127.0.0.1:*/*` trong `manifest.json` |
+
+---
+
+## 7. Hướng mở rộng Production trong tương lai (Future Scaling)
+
+Trong phạm vi đồ án, hệ thống chạy hoàn toàn bằng `STORE_BACKEND=memory` trên 1 tiến trình/container (Modal hoặc Colab) để giữ chi phí 0đ. Tuy nhiên, mã nguồn `src/childsafe_api/` vẫn tách sẵn giao diện `StateStore` (`Protocol`) để sẵn sàng chuyển sang `STORE_BACKEND=redis` khi triển khai thương mại:
+
+- **Tách Gateway khỏi GPU Worker:** Chạy nhiều bản sao FastAPI Gateway (`uvicorn --workers N`) phía trước cụm **Multi-GPU Workers** (`1 Process / 1 GPU`) và **Transcript CPU Pool**.
+- **Redis dùng chung nguyên tử:** Toàn bộ `ZSET` lịch sử, bộ đếm Hysteresis (Lua Script) và Shared Verdict Cache (`av_v3:{source}:{video_id}:w2:{idx}`) chuyển sang Redis với `allkeys-lru`, cho phép mở rộng ngang không giới hạn số container mà không đổi giao thức phía Chrome Extension.
