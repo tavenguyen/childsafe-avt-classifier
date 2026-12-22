@@ -95,3 +95,5 @@ Các chuyển trạng thái chính của Safe Curtain:
 3. **`PLAYING_SAFE -> SOFT_INTERVENTION`:** nhận cảnh báo ngôn từ/âm thanh nhẹ; giữ hình chạy bình thường và chèn tiếng bíp theo mốc từ (`word_timestamps`).
 4. **`PLAYING_SAFE / BUFFERING_COLD_START -> HARD_BLOCK`:** nhận `HARD_BLOCK` từ mô hình `causal_fusion_v3` hoặc lý do `platform_age_restricted` từ Backend (vá **`H6`**); khóa màn hình và dừng phát hẳn.
 5. **`PLAYING_SAFE -> CURTAIN_LOCKED`:** mất phản hồi quá `3 s` hoặc lỗi mạng/5xx; che màn hình an toàn và thử gọi lại theo backoff.
+
+Chi tiết cấu trúc Shadow DOM giữ nguyên màn che khi Fullscreen, các bề mặt giao diện (`popup.html`, `blocked.html`, `Demo HUD`) và quy trình đồng bộ chèn tiếng Beep xem tại [03-extension-ui-ux-and-beep-mechanism.md](./03-extension-ui-ux-and-beep-mechanism.md).

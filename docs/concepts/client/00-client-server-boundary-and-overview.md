@@ -84,5 +84,6 @@ Lý do chọn Hướng 2 cho đồ án rất thực tế: số lượng phần p
 |---|---|---|
 | 01 | [01-extension-architecture-and-url-filter.md](./01-extension-architecture-and-url-filter.md) | Bộ lọc URL 2 lớp trên Chrome MV3, giới hạn với trang 18+ mới mở, thiết kế `BaseVideoAdapter` / `YouTubeAdapter` và máy trạng thái Safe Curtain (`8 s` / `3 s`) |
 | 02 | [02-server-media-fetcher-and-hardening.md](./02-server-media-fetcher-and-hardening.md) | Cơ chế `media_fetcher.py` (Single-Flight, đệm `20–30 s` nén `240p` + PCM `16 kHz`), phòng thủ Amplification DoS/SSRF và bảng tổng hợp 6 điểm yếu mới `H1–H6` |
+| 03 | [03-extension-ui-ux-and-beep-mechanism.md](./03-extension-ui-ux-and-beep-mechanism.md) | Kiến trúc UI/UX (Shadow DOM trong `#movie_player`, `blocked.html`, `popup.html`, `Demo HUD`), cơ chế Beep `1000 Hz` bằng `rAF` + Web Audio API và 5 bẫy trình duyệt `U1–U5` |
 
 Để xem cách Backend tiếp nhận tín hiệu, gom lô trên GPU và quản lý Redis sau ranh giới này, chuyển sang [00-backend-architecture-overview.md](../backend/00-backend-architecture-overview.md).

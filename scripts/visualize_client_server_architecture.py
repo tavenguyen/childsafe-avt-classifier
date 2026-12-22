@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import matplotlib.pyplot as plt
+import numpy as np
 from matplotlib import patches
 
 
@@ -605,13 +606,146 @@ def draw_fig03_server_media_prefetch_and_lifecycle() -> Path:
     return _save_figure(fig, "fig03_server_media_prefetch_and_lifecycle.png")
 
 
+def draw_fig04_extension_ui_shadowdom_and_beep_pipeline() -> Path:
+    """Visualize Shadow DOM Overlay inside #movie_player and 3-channel Beep pipeline."""
+    fig = plt.figure(figsize=(15.4, 8.4), dpi=300)
+    fig.text(
+        0.5,
+        0.968,
+        "Kiến trúc UI/UX Extension (Shadow DOM) & Cơ chế Chèn Tiếng Beep",
+        ha="center",
+        va="top",
+        fontsize=14.8,
+        fontweight="bold",
+        color=PALETTE.text,
+    )
+    fig.text(
+        0.5,
+        0.922,
+        "Gắn Shadow DOM bên trong #movie_player để giữ màn che khi Fullscreen · Đồng bộ rAF 16.6 ms cho Mute + Oscillator 1000 Hz + Ẩn phụ đề",
+        ha="center",
+        va="top",
+        fontsize=9.6,
+        color=PALETTE.blue,
+    )
+
+    # Left half: DOM hierarchy & 4 UI surfaces
+    ax_l = fig.add_axes([0.02, 0.11, 0.46, 0.78])
+    ax_l.set_xlim(0, 1)
+    ax_l.set_ylim(0, 1)
+    ax_l.axis("off")
+
+    _zone(
+        ax_l, 0.01, 0.03, 0.98, 0.94,
+        "A. Cấu trúc DOM & 4 Bề mặt UI (Chống thoát Fullscreen U1–U2)",
+        "Gắn trong #movie_player để Chrome đưa cùng lên Top Layer khi nhấn F",
+        PALETTE.blue, "#071018",
+    )
+    _node(
+        ax_l, 0.06, 0.73, 0.88, 0.14,
+        "YouTube Player (#movie_player / #shorts-player)",
+        "<video class='html5-main-video'>  +  .ytp-caption-window-container (phụ đề)",
+        PALETTE.muted, "#0D1117",
+    )
+    _node(
+        ax_l, 0.10, 0.46, 0.80, 0.20,
+        "Shadow DOM Host (mode: 'open', cô lập CSS 100%)",
+        "1. Safe Curtain: backdrop-filter: blur(22px) (Cold <= 8 s | Steady <= 3 s)\n2. Hard Block: Che kín khung hình + nút Về Trang chủ\n3. Demo HUD (mặc định TẮT): 4 nhãn realtime + độ trễ ms",
+        PALETTE.teal, "#081714",
+    )
+    _node(
+        ax_l, 0.10, 0.25, 0.80, 0.15,
+        "Enforcement Guard (Vá U2 & SPA yt-navigate-finish)",
+        "Chặn Space/K/M/Mũi tên & play/volumechange khi đang khóa\nReset ngay Beep + Action Queue khi đổi video không tải lại trang",
+        PALETTE.red, "#1A0D0E",
+    )
+    _node(
+        ax_l, 0.06, 0.06, 0.42, 0.14,
+        "Popup (popup.html)",
+        "Bật/Tắt · URL Backend · /readyz\nBật Demo HUD · Kiểu Beep/Mute",
+        PALETTE.yellow,
+    )
+    _node(
+        ax_l, 0.52, 0.06, 0.42, 0.14,
+        "Trang chặn (blocked.html)",
+        "Lớp 1/Lớp 2 chặn toàn trang\nDùng textContent chống XSS",
+        PALETTE.orange,
+    )
+    _arrow(ax_l, (0.50, 0.73), (0.50, 0.66), PALETTE.teal, lw=1.4)
+    _arrow(ax_l, (0.50, 0.46), (0.50, 0.40), PALETTE.red, lw=1.35)
+
+    # Right half: Beep timeline & 3 synchronized channels
+    ax_r = fig.add_axes([0.52, 0.14, 0.46, 0.73])
+    ax_r.set_facecolor(PALETTE.panel)
+    ax_r.tick_params(colors=PALETTE.muted, labelsize=8.0)
+    for spine in ("top", "right"):
+        ax_r.spines[spine].set_visible(False)
+    for spine in ("bottom", "left"):
+        ax_r.spines[spine].set_color(PALETTE.grid)
+    ax_r.grid(True, color=PALETTE.grid, linestyle="--", linewidth=0.5, alpha=0.45)
+
+    ax_r.set_xlim(14.8, 16.4)
+    ax_r.set_ylim(-0.15, 3.35)
+    ax_r.set_yticks([0.45, 1.45, 2.50])
+    ax_r.set_yticklabels(["Kênh C:\nPhụ đề", "Kênh B:\nWeb Audio\n(1000 Hz)", "Kênh A:\nVideo Mute"], color=PALETTE.text, fontsize=8.4)
+    ax_r.set_xlabel("Thời gian phát video (giây) — canh giờ bằng requestAnimationFrame (~16.6 ms)", fontsize=8.4, color=PALETTE.text)
+    ax_r.set_title("B. Đồng bộ 3 kênh Soft Intervention (Nới biên ±0.15 s & Fade 15 ms)", fontsize=9.8, fontweight="bold", color=PALETTE.yellow, pad=10)
+
+    # Span highlight [15.17, 16.03] from word [15.32, 15.88] +/- 0.15s
+    s_raw, e_raw = 15.32, 15.88
+    s_pad, e_pad = 15.17, 16.03
+    ax_r.axvspan(s_pad, e_pad, color=PALETTE.purple, alpha=0.14)
+    ax_r.axvline(s_pad, color=PALETTE.yellow, linestyle="--", linewidth=1.2)
+    ax_r.axvline(e_pad, color=PALETTE.yellow, linestyle="--", linewidth=1.2)
+    ax_r.text((s_pad + e_pad) / 2, 3.12, f"Khoảng Beep gộp $[{s_pad:.2f},\\ {e_pad:.2f}]\\text{{ s}}$ (từ gốc $[{s_raw:.2f},\\ {e_raw:.2f}]$)", ha="center", va="center", fontsize=7.6, fontweight="bold", color=PALETTE.yellow)
+
+    # Channel A: video.muted step
+    t_line = np.array([14.8, s_pad, s_pad, e_pad, e_pad, 16.4])
+    mute_val = np.array([2.15, 2.15, 2.85, 2.85, 2.15, 2.15])
+    ax_r.plot(t_line, mute_val, color=PALETTE.red, linewidth=2.2)
+    ax_r.text(14.98, 2.28, "muted = false", fontsize=7.2, color=PALETTE.teal, ha="center")
+    ax_r.text((s_pad + e_pad) / 2, 2.66, "video.muted = true (lưu userWasMuted)", fontsize=7.4, fontweight="bold", color=PALETTE.red, ha="center")
+
+    # Channel B: Sine wave with 15 ms fade-in/fade-out
+    t_wave = np.linspace(14.8, 16.4, 900)
+    env = np.zeros_like(t_wave)
+    fade = 0.045  # visually clear fade ramp representing 15 ms envelope
+    inside = (t_wave >= s_pad) & (t_wave <= e_pad)
+    env[inside] = 1.0
+    fade_in = (t_wave >= s_pad) & (t_wave < s_pad + fade)
+    fade_out = (t_wave > e_pad - fade) & (t_wave <= e_pad)
+    env[fade_in] = (t_wave[fade_in] - s_pad) / fade
+    env[fade_out] = (e_pad - t_wave[fade_out]) / fade
+    wave = 1.45 + 0.34 * env * np.sin(2 * np.pi * 24.0 * (t_wave - s_pad))
+    ax_r.plot(t_wave, wave, color=PALETTE.teal, linewidth=1.6)
+    ax_r.annotate("Fade-in 15 ms\n(chống tiếng nổ)", xy=(s_pad + 0.02, 1.62), xytext=(14.86, 1.88), arrowprops={"arrowstyle": "->", "color": PALETTE.teal, "lw": 1.0}, fontsize=6.9, color=PALETTE.teal)
+    ax_r.text(15.60, 1.00, "Fallback: Silent Mute nếu AudioContext suspended", fontsize=7.0, color=PALETTE.orange, ha="center")
+
+    # Channel C: Captions hidden bar
+    ax_r.barh(0.45, s_pad - 14.8, left=14.8, height=0.38, color=PALETTE.blue, alpha=0.7)
+    ax_r.text(14.98, 0.45, "Hiện CC", ha="center", va="center", fontsize=7.1, fontweight="bold", color="#000000")
+    ax_r.barh(0.45, e_pad - s_pad, left=s_pad, height=0.38, color=PALETTE.purple, edgecolor=PALETTE.text, linewidth=0.7, alpha=0.9)
+    ax_r.text((s_pad + e_pad) / 2, 0.45, "Ẩn .ytp-caption-window-container", ha="center", va="center", fontsize=7.1, fontweight="bold", color=PALETTE.text)
+    ax_r.barh(0.45, 16.4 - e_pad, left=e_pad, height=0.38, color=PALETTE.blue, alpha=0.7)
+    ax_r.text(16.21, 0.45, "Hiện CC", ha="center", va="center", fontsize=7.1, fontweight="bold", color="#000000")
+
+    _callout(
+        fig,
+        "Điểm then chốt: Shadow DOM đặt trong #movie_player giữ an toàn cả khi Fullscreen; rAF 16.6 ms + OscillatorNode fade 15 ms + stopImmediate() bảo đảm Beep êm và tắt ngay khi Pause/Seek.",
+        edge=PALETTE.teal,
+        face="#081A16",
+    )
+    return _save_figure(fig, "fig04_extension_ui_shadowdom_and_beep_pipeline.png")
+
+
 def main() -> None:
-    """Render all 3 client-server boundary diagrams."""
+    """Render all 4 client-server boundary and UI/UX diagrams."""
     configure_matplotlib()
     outputs = [
         draw_fig01_client_server_boundary_server_fetch(),
         draw_fig02_extension_url_filter_and_thin_client(),
         draw_fig03_server_media_prefetch_and_lifecycle(),
+        draw_fig04_extension_ui_shadowdom_and_beep_pipeline(),
     ]
     for path in outputs:
         print(f"Saved: {path}")
