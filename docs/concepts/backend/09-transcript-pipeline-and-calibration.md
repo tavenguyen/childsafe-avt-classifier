@@ -82,3 +82,16 @@ Với những câu mang tính đe dọa hoặc miệt thị như *"I hate you, g
    - Quy tắc lọc trên Backend: với chunk $k > 0$, chỉ giữ các từ/segment có điểm giữa nằm trong vùng sở hữu chuẩn `[chunk_start + 1.0, chunk_end - 1.0]`, sau đó `Span Merger` trên Extension gộp nốt các khoảng cách nhau `< 0.25 s`.
 3. **Hiệu chỉnh ngưỡng `τ_toxic` cho báo cáo:**
    - `s-nlp/roberta_toxicity_classifier` được huấn luyện trên bình luận văn bản (Jigsaw), khác với lời thoại chuyển từ giọng nói (không có dấu câu chuẩn). Khi thực nghiệm báo cáo, cần quét `τ_toxic` trên tập mẫu lời thoại video thật (tương tự cách chọn ngưỡng của nhánh AV) để cân bằng tỷ lệ bắt trúng câu độc hại và tránh tắt tiếng nhầm.
+
+---
+
+## 5. Bảng tổng hợp 6 điểm yếu thực tế (`T1–T6`) & hướng gia cố
+
+| Mã | Mức độ | Điểm yếu phát hiện | Hậu quả thực tế | Hướng xử lý chốt |
+|---|---|---|---|---|
+| **T1** | Blocker | **Khớp Lexicon thô trượt từ bị Whisper che sao (`f***`), dấu câu & biến thể hậu tố** | Câu vi phạm bị đẩy nhầm sang `Silent Mute` tắt cả câu `3 s` thay vì Beep gọn `0.4 s` | Chuẩn hóa token (bỏ dấu câu hai đầu, lowercase), bắt mẫu che sao `^[a-z]\*{2,}$` $\rightarrow$ Beep, và hỗ trợ khớp biến thể an toàn (tránh bắt nhầm kiểu *Scunthorpe* như `"class"`, `"assassin"`) |
+| **T2** | Blocker | **Đứt biên ở vùng Overlap `7.0 s` & thiếu trường `mode` trong hợp đồng API** | Câu vắt qua ranh giới `7.0 s` dễ lặp/cụt `Silent Mute`; Extension không phân biệt được `beep` hay `silent_mute` | Chấm RoBERTa trên **cả câu đầy đủ**, sau đó kẹp đầu ra (`beep` theo trung điểm token, `silent_mute` kẹp vào `[own_start, own_end]`); thêm `"mode": "beep" \| "silent_mute"` vào `BeepSpan` ở tài liệu `06` |
+| **T3** | Major | **Silero VAD cắt sát đầu/cuối từ & Whisper bịa chữ khi có nhạc nền (Hallucination)** | Lệch `word_timestamps` (`200–400 ms`) làm rò âm đầu từ tục, hoặc bịa câu *"Thank you for watching"* trên nhạc game | Đặt `speech_pad_ms=200`, `min_silence_duration_ms=300`; bật `condition_on_previous_text=False`, `repetition_penalty=1.1`, lọc `no_speech_prob > 0.6` và `avg_logprob < -1.0`; cho phép cấu hình độ nới `±0.15–0.20 s` |
+| **T4** | Major | **Segment Whisper dài (`6–8 s`) làm `Silent Mute` tắt tiếng quá lâu & 1 ngưỡng chung** | Tắt tiếng liên tục `5–7 s` vì một câu miệt thị nhẹ ở ngưỡng mấp mé | Tách segment dài thành các câu nhỏ khi có khoảng ngưng giữa 2 từ `> 0.5 s`; tách 2 ngưỡng `τ_toxic_beep` (nhạy hơn) và `τ_toxic_mute` (chặt hơn cho tắt cả câu) |
+| **T5** | Major | **Sai số lượng tử hóa `ONNX INT8` trên `RoBERTa-large`** | Trượt phân phối xác suất trên Modal (`ONNX INT8`) so với Colab (`FP16`), làm lệch ngưỡng `τ_toxic` | Kiểm chứng đối chiếu `FP32 vs ONNX INT8` trên `200` câu mẫu khi build artifact (sai lệch trung bình `< 0.02`, giữ nguyên PR-AUC), bake sẵn file `.onnx` vào Image / Drive |
+| **T6** | Major | **Thiếu Shared Cache & Single-Flight cho nhánh Transcript** | 10 người xem cùng video: AV trúng Cache `2 ms`, nhưng Transcript phải chạy lại Whisper/RoBERTa từ đầu cho mọi chunk | Bổ sung khóa Cache lượng tử hóa **`tr_v1:{source}:{video_id}:c8:{chunk_idx}`** (`~100 B` JSON, TTL `1800–21600 s`) + Single-Flight theo `(video_id, chunk_idx)` |

@@ -130,6 +130,7 @@ Ràng buộc kiểm tra biên:
     {
       "start_sec": 15.32,
       "end_sec": 15.88,
+      "mode": "beep",
       "word": "[REDACTED]"
     }
   ],
@@ -194,6 +195,7 @@ Cấu hình Redis bắt buộc: `maxmemory <ngưỡng RAM>`, `maxmemory-policy a
 | `session:{sid}:video:{vid}:hist` | `ZSET` | Member = vector `FP16` (`2304` chiều, `4.6 KB`), Score = `window_idx` | `300 s` (sliding) | Giữ đúng $L$ cửa sổ gần nhất theo đúng thứ tự thời gian, cô lập từng phiên (`#1`) |
 | `session:{sid}:video:{vid}:hyst` | `Hash` | `last_window_idx`, `domain_ema`, `hits_violence`, `hits_disturbing`, `hits_nsfw` | `300 s` (sliding) | Theo dõi Hysteresis 2 ngưỡng và EMA phân miền; xóa nguyên tử cùng `hist` khi Seek (`#7`, `#10`) |
 | `av_v3:{source}:{video_id}:w2:{idx}` | `String` (JSON) | Kết quả `{action, probs, domain, context_len}` (`~100 B`) | `1800–21600 s` | Shared Cache kết quả lượng tử hóa đa nền tảng (`w2` = `2 s`); chỉ ghi khi `context_len >= L_min` và `is_ad == false` (`#3`, `#4`, `#7`) |
+| `tr_v1:{source}:{video_id}:c8:{chunk_idx}` | `String` (JSON) | Kết quả `{action, language, toxic_prob, beep_spans}` (`~100 B`) | `1800–21600 s` | Shared Cache cho nhánh Transcript (`c8` = chunk `8 s` trượt `6 s`), kết hợp Single-Flight theo `(video_id, chunk_idx)` (`T6`) |
 | `media_url:{source}:{video_id}` | `String` (JSON) | URL stream ngắn hạn từ `yt-dlp` + thông tin track âm thanh gốc | Ngắn (nhỏ hơn hạn chữ ký CDN) | Tránh gọi `yt-dlp` lặp lại khi tua hoặc nhiều người cùng xem |
 | `url_check:{hostname}` | `String` (JSON) | `{blocked, category, source}` cho lọc URL lớp 2 | `21600–86400 s` (`6–24 h`) | Cache kết quả Google Safe Browsing / long-tail blocklist theo `hostname` |
 | `feat:av:{ver}:{vid}:w:{idx}` | `String` (Bytes) | Vector đặc trưng `FP16` (`4.6 KB`) | `300–600 s` | Hot Feature Cache giúp nạp lại `[w-L+1..w-1]` trong `< 2 ms` khi chuyển từ Hit sang Miss (`#4`) |

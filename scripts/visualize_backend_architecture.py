@@ -1238,14 +1238,14 @@ def draw_fig08_transcript_pipeline_and_word_beep() -> Path:
     # Stage 1
     _node(
         ax, 0.026, 0.64, 0.182, 0.18,
-        "Silero VAD (< 5 ms)",
-        "Cắt khoảng lặng / nhạc nền\nKhông có lời -> trả ALLOW ngay\nTránh Whisper bịa chữ",
+        "Silero VAD (pad 200 ms)",
+        "Cắt khoảng lặng / nhạc nền\nGiữ phụ âm đầu/cuối (T3)\nCache tr_v1 + Single-Flight",
         PALETTE.teal,
     )
     _node(
         ax, 0.026, 0.36, 0.182, 0.22,
         "faster-whisper small",
-        "Modal: CPU int8 (~0.8–1.6 s)\nColab: CUDA int8_fp16 (~0.35 s)\nword_timestamps = True",
+        "Modal: CPU int8 (~0.8–1.6 s)\nColab: CUDA int8_fp16 (~0.35 s)\nLọc hallucination (no_speech)",
         PALETTE.blue,
     )
     _node(
@@ -1265,7 +1265,7 @@ def draw_fig08_transcript_pipeline_and_word_beep() -> Path:
     _node(
         ax, 0.262, 0.37, 0.196, 0.21,
         "RoBERTa Toxicity",
-        "s-nlp/roberta_toxicity\nModal: ONNX INT8 CPU (~90 ms)\nColab: FP16 GPU (~30 ms)",
+        "Tách câu khi gap > 0.5 s (T4)\nModal: ONNX INT8 (< 0.02 diff)\nColab: FP16 GPU (~30 ms)",
         PALETTE.orange,
     )
     _node(
@@ -1279,7 +1279,7 @@ def draw_fig08_transcript_pipeline_and_word_beep() -> Path:
     _node(
         ax, 0.515, 0.62, 0.226, 0.20,
         "Tra Lexicon (LDNOOBW)",
-        "Bảng set Python (< 0.01 ms)\nTìm chính xác từ chửi thề\ntrong câu vượt tau_toxic",
+        "Chuẩn hóa & bắt f*** (T1)\nBảng set (< 0.01 ms) + biến thể\n2 ngưỡng: tau_beep / tau_mute",
         PALETTE.purple,
     )
     _node(
