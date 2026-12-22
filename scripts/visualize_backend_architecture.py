@@ -1,4 +1,4 @@
-"""Render 7 3Blue1Brown-styled diagrams for ChildSafe Backend API Architecture."""
+"""Render 9 3Blue1Brown-styled diagrams for ChildSafe Backend API Architecture."""
 
 from __future__ import annotations
 
@@ -1344,8 +1344,120 @@ def draw_fig08_transcript_pipeline_and_word_beep() -> Path:
     return _save_figure(fig, "fig08_transcript_pipeline_and_word_beep.png")
 
 
+def draw_fig09_security_threat_model_and_defenses() -> Path:
+    """Visualize the 5 attack surfaces and 5 defense-in-depth layers (SEC-1..SEC-5) aligned to Doc 08."""
+    fig = plt.figure(figsize=(15.8, 8.6), dpi=300)
+    fig.text(
+        0.5,
+        0.968,
+        "An ninh mạng, Chống phá Server & Gia cố Extension (Theo Tài liệu 08)",
+        ha="center",
+        va="top",
+        fontsize=14.6,
+        fontweight="bold",
+        color=PALETTE.text,
+    )
+    fig.text(
+        0.5,
+        0.922,
+        "5 bề mặt tấn công khi công khai GitHub + Modal Starter (1 container T4 / 12 GB / $30) và 5 lớp phòng thủ SEC-1 đến SEC-5",
+        ha="center",
+        va="top",
+        fontsize=9.4,
+        color=PALETTE.blue,
+    )
+
+    ax = fig.add_axes([0.02, 0.10, 0.96, 0.79])
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 1)
+    ax.axis("off")
+
+    _zone(ax, 0.010, 0.02, 0.252, 0.94, "Vùng Không tin cậy (Attacker)", "Extension công khai / Bot / Web xấu", PALETTE.red, "#170A0C")
+    _zone(ax, 0.298, 0.02, 0.394, 0.94, "5 Lớp Phòng thủ (Defense-in-Depth)", "Chốt chặn bắt buộc tại Server & MV3", PALETTE.blue, "#071018")
+    _zone(ax, 0.728, 0.02, 0.262, 0.94, "Tài sản Được bảo vệ", "Sống sót trước phá hoại & DoS", PALETTE.teal, "#071612")
+
+    row_ys = [0.72, 0.55, 0.38, 0.21, 0.04]
+    row_h = 0.145
+
+    attacks = [
+        ("A1. Đốt $30 Credit & Quota", "Flood /prepare, /infer, /url/check\nbằng video_id & domain ngẫu nhiên"),
+        ("A2. Dùng / Giả Extension phá", "Bịa 10k session_id gây OOM 12 GB,\nphá Quorum & ép YouTube ban IP"),
+        ("A3. SSRF & Argument Injection", "video_id đầu '-', redirect nội bộ\n169.254.169.254, concat:/zombie"),
+        ("A4. Body Bomb, Leak & Supply", "Payload > 16 KB, dò IP LAN,\nlộ Secret log, pickle checkpoint"),
+        ("A5. Phá rào Chrome MV3", "DevTools xóa overlay, XSS blocked,\ndán URL LAN, giả message"),
+    ]
+    defenses = [
+        (
+            "SEC-1 · Tiered Rate Limit & Kill-Switch",
+            "IP Token Bucket (prepare 6/m, av 45/m) · Semaphore(3)\nGSB Cap 500/ngày · DEMO_ONLY_MODE · Trần cứng $30",
+            PALETTE.yellow,
+        ),
+        (
+            "SEC-2 · IP-Bound State & Bounded LRU",
+            "owner_fingerprint · <= 5 phiên/IP · RAM cứng < 280 MB\nQuorum ip_subnet_hash · Negative Cache & Circuit Breaker",
+            PALETTE.orange,
+        ),
+        (
+            "SEC-3 · URL Guard & ffmpeg Sandbox",
+            "Ghép URL chuẩn · .googlevideo.com + DNS is_global\n-protocol_whitelist https,tls,tcp,crypto · killpg()",
+            PALETTE.purple,
+        ),
+        (
+            "SEC-4 · API Cap, Privacy & ML SAST",
+            "Body <= 16 KB · RFC-1035 hostname · SecretStr + Filter\nsafetensors · Pin HF SHA · ruff S / bandit / pip-audit",
+            PALETTE.blue,
+        ),
+        (
+            "SEC-5 · MV3 Hardening & Self-Healing",
+            "Closed Shadow DOM + MutationObserver tự phục hồi\nsender.id check · textContent XSS · Pin manifest key",
+            PALETTE.teal,
+        ),
+    ]
+
+    for y, (at_title, at_body), (df_title, df_body, df_edge) in zip(row_ys, attacks, defenses, strict=True):
+        _node(ax, 0.022, y, 0.228, row_h, at_title, at_body, PALETTE.red, "#1E0E10", title_fs=8.1, body_fs=6.9)
+        _node(ax, 0.312, y, 0.366, row_h, df_title, df_body, df_edge, PALETTE.panel, title_fs=8.2, body_fs=6.9)
+        yc = y + row_h / 2
+        _arrow(ax, (0.250, yc), (0.312, yc), PALETTE.red, lw=1.45)
+
+    # Protected assets (3 clean blocks on the right)
+    _node(
+        ax, 0.742, 0.60, 0.234, 0.265,
+        "Modal T4 (max_containers=1)",
+        "$30 credit không bị đốt sạch\nRAM < 280 MB / 12 GB (0 OOM)\n/demo-cache sống 100% khi bị phá\nTự ngủ sau 180 s rảnh",
+        PALETTE.teal, "#081C17", title_fs=8.4, body_fs=7.1,
+    )
+    _node(
+        ax, 0.742, 0.31, 0.234, 0.255,
+        "Media & ML Pipeline Sạch",
+        "Chặn SSRF vào mạng nội bộ Modal\nKhông tiến trình zombie ffmpeg\nZero-Retention (không lưu đĩa/log)\nTrọng số safetensors & SHA cố định",
+        PALETTE.blue, "#081620", title_fs=8.4, body_fs=7.1,
+    )
+    _node(
+        ax, 0.742, 0.04, 0.234, 0.235,
+        "Trình duyệt & Trẻ em An toàn",
+        "Hard Block tự phục hồi khi xóa DOM\nCORS đúng Extension ID đã ghim\nKhông XSS tại blocked.html\nKhông quét mạng LAN từ Popup",
+        PALETTE.yellow, "#191508", title_fs=8.4, body_fs=7.1,
+    )
+
+    # Clean non-crossing arrows from Center (x=0.678) to Right (x=0.742)
+    _arrow(ax, (0.678, row_ys[0] + row_h / 2), (0.742, 0.79), PALETTE.yellow, lw=1.45)
+    _arrow(ax, (0.678, row_ys[1] + row_h / 2), (0.742, 0.67), PALETTE.orange, lw=1.45)
+    _arrow(ax, (0.678, row_ys[2] + row_h / 2), (0.742, 0.48), PALETTE.purple, lw=1.45)
+    _arrow(ax, (0.678, row_ys[3] + row_h / 2), (0.742, 0.37), PALETTE.blue, lw=1.45)
+    _arrow(ax, (0.678, row_ys[4] + row_h / 2), (0.742, 0.14), PALETTE.teal, lw=1.45)
+
+    _callout(
+        fig,
+        "Nguyên tắc cốt lõi: Client là vùng không tin cậy (CORS chỉ chặn trang web trên trình duyệt, không chặn curl). Mọi giới hạn credit, RAM (< 280 MB), Quorum và SSRF bắt buộc khóa chặt tại Server.",
+        edge=PALETTE.red,
+        face="#190C0E",
+    )
+    return _save_figure(fig, "fig09_security_threat_model_and_defenses.png")
+
+
 def main() -> None:
-    """Render all 8 backend architecture diagrams."""
+    """Render all 9 backend architecture diagrams."""
     configure_matplotlib()
     outputs = [
         draw_fig01_backend_4layer_architecture(),
@@ -1356,6 +1468,7 @@ def main() -> None:
         draw_fig06_stress_test_latency_throughput(),
         draw_fig07_deployment_modal_vs_selfhost(),
         draw_fig08_transcript_pipeline_and_word_beep(),
+        draw_fig09_security_threat_model_and_defenses(),
     ]
     for path in outputs:
         print(f"Saved: {path}")

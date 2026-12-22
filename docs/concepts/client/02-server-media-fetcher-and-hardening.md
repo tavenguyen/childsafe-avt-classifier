@@ -59,9 +59,9 @@ Khi người dùng mở video mới, Extension bắn đón đầu các cửa s�
 
 Các chốt an toàn bắt buộc đặt trực tiếp tại cửa vào của `media_fetcher.py`:
 
-- **Kiểm tra `video_id` và chống SSRF:** chỉ chấp nhận mã khớp biểu thức chính quy **`^[A-Za-z0-9_-]{11}$`**, tuyệt đối không nhận URL do Client gửi lên. Backend tự ghép URL chuẩn `https://www.youtube.com/watch?v={video_id}` (vá **`H4`**).
-- **Giới hạn `1 active prefetch / session`:** mỗi `session_id` chỉ được có tối đa một tác vụ tải đệm đang chạy. Điều này ngăn tấn công khuếch đại băng thông khi một client độc hại gửi hàng trăm `video_id` khác nhau trong thời gian ngắn để ép Server tải cạn băng thông và dính lỗi IP ban `429` từ YouTube (vá **`H4`**).
-- **Hủy tiến trình cũ khi Seek:** khi Extension gửi mốc Seek mới (đã debounce `350 ms`), Backend tự gọi `kill()` lên tiến trình `ffmpeg` cũ của phiên đó trước khi mở tác vụ mới, tránh rò rỉ CPU/RAM vì tiến trình mồ côi (vá **`H5`**).
+- **Kiểm tra `video_id`, chống Argument Injection & SSRF:** chỉ chấp nhận mã khớp biểu thức chính quy **`^[A-Za-z0-9_-]{11}$`**, tuyệt đối không nhận URL do Client gửi lên và luôn ghép thành `https://www.youtube.com/watch?v={video_id}` (chống lỗi ID bắt đầu bằng dấu `-`, `CWE-88`). Mọi URL CDN do `yt-dlp` trả về đều qua kiểm tra `https`, đuôi `.googlevideo.com` và DNS `ipaddress.is_global` trước khi cấp cho `ffmpeg` (`-protocol_whitelist https,tls,tcp,crypto`, `shell=False`, `-t 30`, giới hạn `10 MB` — vá **`H4`** và **`SEC-3`**).
+- **Trần tài nguyên, Negative Cache & `yt-dlp` Circuit Breaker:** mỗi `session_id` tối đa `1` active prefetch, toàn container tối đa `3` prefetch song song (`Semaphore(3)`) và trần RAM đệm `<= 256 MB` (LRU). Lưu Negative Cache (`300 s`) cho ID không tồn tại và kích hoạt Circuit Breaker tạm nghỉ `120 s` nếu gặp `3` lỗi bot/429 liên tiếp trong `60 s` (giữ `/demo-cache` luôn hoạt động — xem [10-security-anti-abuse-and-hardening.md](../backend/10-security-anti-abuse-and-hardening.md)).
+- **Hủy sạch nhóm tiến trình cũ khi Seek:** khi Extension gửi mốc Seek mới (đã debounce `350 ms`), Backend tự gọi `os.killpg()` diệt sạch tiến trình `ffmpeg` cũ của phiên đó trước khi mở tác vụ mới, tránh rò rỉ CPU/RAM vì tiến trình mồ côi (vá **`H5`**).
 
 ### 1.5. Cache Key đa nền tảng gọn nhẹ
 

@@ -92,8 +92,8 @@ Nhánh Audio-Visual chạy trên **PyTorch**, trong khi `Faster-Whisper` ở nh�
 
 Hướng thiết kế tiêu chuẩn:
 
-- **Triển khai chuẩn (Production):** Chạy `Faster-Whisper` (`compute_type="int8"`) cùng `ONNX INT8 RoBERTa` trên **CPU Pool riêng** (vì nhánh Transcript chấp nhận độ trễ `1–2.5 s`) hoặc trên một GPU / MIG slice tách biệt, dành trọn 100% GPU cho nhánh Audio-Visual.
-- **Triển khai tối giản trên 1 GPU duy nhất (máy demo đồ án):** Ép `Faster-Whisper` dùng `compute_type="int8_float16"`, `beam_size = 1` (greedy decoding), giới hạn phần trăm VRAM cho tiến trình PyTorch bằng `torch.cuda.set_per_process_memory_fraction`, và chỉ cho phép Transcript chạy khi hàng đợi lô AV rỗng (concurrency = 1).
+- **Triển khai chính trên Modal Starter (`4 vCPU`, `12 GB RAM`, `T4`):** Chạy `Faster-Whisper small` (`compute_type="int8"`) cùng `ONNX INT8 RoBERTa` trên **CPU Pool riêng** (nhánh Transcript chấp nhận độ trễ `1–2.5 s`), dành trọn 100% GPU T4 cho nhánh Audio-Visual.
+- **Triển khai dự phòng trên Google Colab T4 (`2 vCPU`, `16 GB VRAM` — theo Tài liệu `08`):** Vì Colab Free chỉ cấp `2 vCPU` (không đủ gánh đồng thời `ffmpeg 240p` và Whisper CPU), bật `TRANSCRIPT_DEVICE=cuda` với `faster-whisper` (`compute_type="int8_float16"`, `beam_size = 1`) và `RoBERTa FP16` (chỉ thêm `~1.5 GB` trên `16 GB` VRAM), giữ hàng đợi ưu tiên tuyệt đối cho nhánh AV.
 
 ### 4.2 Tách FastAPI Gateway khỏi GPU Worker — tránh bẫy `uvicorn --workers N` (`#9`)
 
@@ -102,4 +102,4 @@ Khi triển khai web Python thông thường, lập trình viên hay bật `uvic
 1. Bốn tiến trình sẽ nạp **4 bản sao độc lập** của VideoMAE + SigLIP + AST + `causal_fusion_v3` lên cùng một GPU, nhân 4 lần mức tiêu thụ VRAM và gây tràn bộ nhớ ngay lúc khởi động.
 2. Lưu lượng đến bị chia vụn sang 4 hàng đợi gom lô tách biệt: khi có 8 người xem đồng thời, mỗi tiến trình chỉ gom được lô `B = 2` thay vì `B = 8`.
 
-Do đó, kiến trúc đích tách làm hai loại tiến trình: **FastAPI Gateway** (nhẹ, không chứa trọng số mô hình, có thể chạy nhiều bản sao sau Load Balancer) giao tiếp qua hàng đợi nội bộ (ZeroMQ / Redis Streams / IPC) với **GPU Inference Worker** theo tỷ lệ đúng **1 Worker / 1 GPU**. Ở quy mô nhỏ dùng 1 GPU đơn lẻ, chạy 1 tiến trình `uvicorn --workers 1` bất đồng bộ đã đủ phục vụ hàng nghìn kết nối HTTP song song mà không làm phân mảnh lô.
+Do đó, nguyên tắc cứng là **đúng 1 tiến trình giữ mô hình trên mỗi GPU**. Ở phạm vi đồ án triển khai trên 1 GPU T4 theo [08-deployment-modal-and-selfhost.md](./08-deployment-modal-and-selfhost.md), cả Modal Starter (`max_containers=1`, `@modal.concurrent(max_inputs=64)`) lẫn Colab dự phòng (`uvicorn --workers 1`) đều chạy đúng 1 tiến trình bất đồng bộ duy nhất — vừa tránh nhân bản VRAM, vừa gom lô Dynamic Batching tập trung. Khi mở rộng lên cụm nhiều GPU về sau (`08` §7), mới tách **FastAPI Gateway** (nhiều bản sao stateless) khỏi cụm **GPU Inference Worker** (`1 Worker / 1 GPU`).

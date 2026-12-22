@@ -39,7 +39,7 @@ Giao diện của Chrome Extension giữ nguyên tắc tối giản và không t
 
 ### 2.1 In-Page Overlay trên YouTube (Shadow DOM)
 
-Thay vì chèn thẻ `<div>` thông thường vào `document.body`, Extension tạo một phần tử host gắn trực tiếp làm con của `#movie_player` (trên `/watch`) hoặc `#shorts-player` (trên `/shorts`), sau đó mở `attachShadow({ mode: "open" })`:
+Thay vì chèn thẻ `<div>` thông thường vào `document.body`, Extension tạo một phần tử host gắn trực tiếp làm con của `#movie_player` (trên `/watch`) hoặc `#shorts-player` (trên `/shorts`), sau đó mở **`attachShadow({ mode: "closed" })`** (chặn script trang web đọc `host.shadowRoot` để phá màn che — `SEC-5`):
 
 - **Chống thoát Fullscreen (`U1`):** Khi người dùng bấm `F` hoặc nút toàn màn hình, Chrome đưa phần tử `#movie_player` lên tầng trên cùng (Top Layer). Mọi thẻ nằm ngoài `#movie_player` (như con trực tiếp của `document.body`) đều bị che khuất phía dưới. Đặt Shadow DOM bên trong `#movie_player` đảm bảo `Safe Curtain` và `Hard Block` luôn phủ kín khung hình ở cả chế độ thường lẫn toàn màn hình.
 - **Chống xung đột CSS:** Toàn bộ style đặt trong Shadow DOM nên các bản cập nhật giao diện của YouTube không làm lệch bố cục nút bấm hay chữ thông báo.
@@ -62,14 +62,14 @@ Popup ở góc thanh công cụ Chrome giữ gọn bốn nhóm thao tác:
 
 1. Công tắc bật/tắt chế độ bảo vệ.
 2. Đèn trạng thái Backend lấy từ `GET /readyz` (Xanh: sẵn sàng, Vàng: đang khởi động/Warmup `503`, Đỏ: mất kết nối) kèm nút **"Đánh thức server"** gọi `GET /readyz` trước khi mở YouTube (hữu ích khi container Modal vừa ngủ sau `180 s` rảnh).
-3. Ô cấu hình URL Backend (mặc định `https://<ten-app>.modal.run`; hỗ trợ dán nhanh `https://*.trycloudflare.com` khi chuyển sang phương án dự phòng Google Colab T4 + Cloudflare Quick Tunnel, hoặc `http://localhost:8000` khi chạy Mock API test lúc phát triển — nhờ đã khai báo sẵn trong `host_permissions`), kèm công tắc bật/tắt **Demo HUD**.
+3. Ô cấu hình URL Backend (mặc định `https://<ten-app>.modal.run`; có hàm `validateBackendUrl` chỉ cho phép `https://*.modal.run`, `https://*.trycloudflare.com` cho Colab dự phòng, hoặc `http://localhost:<port>` / `http://127.0.0.1:<port>` cho Mock API lúc phát triển — chặn `javascript:`, `file:` và IP LAN như `192.168.x.x`), kèm ô tùy chọn `DEMO_ACCESS_CODE` và công tắc bật/tắt **Demo HUD**.
 4. Tùy chọn kiểu `Soft Intervention` mặc định: **Tiếng Beep êm (`1000 Hz`)** hoặc **Chỉ tắt tiếng (Silent Mute)**, kèm bộ đếm số trang/video đã chặn trong phiên.
 
 ---
 
 ## 3. Cơ chế bảo vệ chống lách phím tắt và vòng đời YouTube SPA
 
-- **Enforcement Guard (`U2`):** Khi Overlay đang ở trạng thái `Safe Curtain` hoặc `Hard Block`, nếu trẻ bấm phím tắt `Space`, `K`, `M` hoặc mũi tên tua, trình phát YouTube có thể tự chạy tiếp hoặc bật tiếng phía sau lớp mờ. Extension gắn listener ở pha capture trên `video` cho hai sự kiện `play` và `volumechange`: hễ trạng thái hiện tại là bị khóa, lập tức cưỡng chế `video.pause()` và `video.muted = true`.
+- **Enforcement Guard (`U2`) & Self-Healing Shadow DOM (`SEC-5`):** Khi Overlay đang ở trạng thái `Safe Curtain` hoặc `Hard Block`, nếu trẻ bấm phím tắt `Space`, `K`, `M` hoặc mũi tên tua, trình phát YouTube có thể tự chạy tiếp hoặc bật tiếng phía sau lớp mờ. Extension gắn listener ở pha capture trên `video` cho hai sự kiện `play` và `volumechange`: hễ trạng thái hiện tại là bị khóa, lập tức cưỡng chế `video.pause()` và `video.muted = true`. Đồng thời, một `MutationObserver` giám sát `#movie_player` và nút host lớp phủ: nếu nút lớp phủ bị xóa hoặc bị ẩn bằng DevTools (`display: none` / `visibility: hidden` / `opacity: 0`), Extension tự gắn lại lớp phủ ngay và cưỡng chế dừng phát. Chi tiết giới hạn cấp trình duyệt xem tại [10-security-anti-abuse-and-hardening.md](../backend/10-security-anti-abuse-and-hardening.md).
 - **Vòng đời YouTube SPA:** YouTube chuyển từ video này sang video khác theo cơ chế Single Page Application mà không tải lại trang web. Extension lắng nghe sự kiện `yt-navigate-finish` (kết hợp `MutationObserver` dự phòng nếu player được dựng lại) để gọi `stopImmediate()` tắt ngay tiếng Beep còn sót, dọn sạch hàng đợi `BeepQueue` cũ và đưa Overlay về trạng thái `SAFE_START` cho `video_id` mới.
 
 ---

@@ -103,7 +103,7 @@ related: "docs/concepts/backend/00-backend-architecture-overview.md, docs/concep
   3. *Quyền riêng tư trẻ em:* Cặp `(session_id, video_id, timestamp)` và các URL duyệt web lớp 2 cần được giữ tối thiểu hóa.
 - **Hướng vá:**
   1. Không nhận URL thô; kiểm tra `video_id` YouTube theo regex chặt **`^[A-Za-z0-9_-]{11}$`**, giới hạn **`1 active prefetch/session`**, Single-Flight theo `(video_id, segment_idx)` và tự `kill()` `ffmpeg` cũ khi Seek.
-  2. Vẫn tách chặn tức thì theo phiên với ghi Global `HARD_BLOCK` Cache (cần Quorum đa phiên cho báo động giả); bắt buộc `X-API-Key` và Rate Limiting theo phiên/IP.
+  2. Vẫn tách chặn tức thì theo phiên với ghi Global `HARD_BLOCK` Cache (Quorum đếm theo `ip_subnet_hash`, không đếm theo `session_id`); áp Tiered IP Rate Limit, trần RAM cứng cho `STORE_BACKEND=memory`, `X-Demo-Code` tùy chọn và nút ngắt `DEMO_ONLY_MODE` (chi tiết xem [10-security-anti-abuse-and-hardening.md](./10-security-anti-abuse-and-hardening.md)).
   3. `/api/v1/url/check` chỉ nhận `hostname` (không gửi path/query). Giữ nguyên tắc **Zero-Retention** (đệm `240p` + PCM `16 kHz` chỉ nằm trên RAM, không lưu đĩa và không ghi log) và dùng `session_id` ngẫu nhiên theo tab (TTL 5 phút).
 
 ### #9. Bẫy triển khai `uvicorn --workers N`, điểm lỗi đơn Redis và sốc khởi động CUDA (`Major`)
@@ -115,7 +115,7 @@ related: "docs/concepts/backend/00-backend-architecture-overview.md, docs/concep
 - **Hướng vá:**
   1. Tách **FastAPI Gateway** (stateless, nhẹ, chỉ xử lý HTTP/validation/Redis) khỏi **GPU Inference Worker** (chính xác 1 tiến trình giữ mô hình trên mỗi GPU, giao tiếp qua IPC / ZeroMQ / Redis Streams). Ở quy mô 1 GPU đơn lẻ, chạy 1 tiến trình `uvicorn` bất đồng bộ là đủ cho hàng nghìn kết nối đồng thời.
   2. Đặt socket/connect timeout cho Redis thật ngắn (`50–100ms`) kèm **Graceful Degradation**: khi Redis mất kết nối, bỏ qua Shared Cache và lùi về bộ nhớ In-Memory cục bộ có giới hạn thay vì làm sập toàn bộ API.
-  3. Giữ endpoint `/readyz` trả `503` cho tới khi toàn bộ trọng số đã nạp xong và hoàn tất tối thiểu 3–5 lượt **CUDA Warmup** trên dữ liệu giả lập.
+  3. Giữ endpoint `/readyz` trả `503` cho tới khi nhánh AV đã nạp xong và hoàn tất tối thiểu 3–5 lượt **CUDA Warmup** (`av_ready: true`), sau đó mở sớm `/readyz = 200` trong lúc nhánh Transcript tiếp tục nạp nền (`08` §3.2).
 
 ### #10. Lệch đồng bộ bộ đếm Hysteresis (`Hysteresis State Drift`) (`Medium`)
 
@@ -135,11 +135,11 @@ related: "docs/concepts/backend/00-backend-architecture-overview.md, docs/concep
    - Lọc URL 2 lớp: (1) blocklist tĩnh chọn lọc `StevenBlack/hosts` (Adult/Gambling/Malware, nén eTLD+1 `<= 30.000` rules cho `declarativeNetRequest`, không nhồi `OISD` full); (2) Background Service Worker gọi `POST /api/v1/url/check` (chỉ gửi `hostname`). Bỏ hẳn lọc từ khóa Metadata.
    - Không dùng `<video>` ẩn, không chụp `<canvas>`, không gửi ảnh/audio. Chỉ gửi tín hiệu nhẹ (`source`, `video_id`, `session_id`, `timestamp_sec`, `playback_rate`, `is_ad`, `audio_lang`).
    - Hỗ trợ cả `/watch?v=` và `/shorts/`, debounce Seek `350 ms`, bắn sớm `POST /api/v1/video/prepare` lúc `onCommitted`.
-   - Áp 2 ngưỡng Safe Curtain (Fail-Closed): **`cold_start_timeout = 8 s`** (giây `0 s` video mới) và **`steady_state_timeout = 3 s`** (steady-state).
-2. **Khi thiết kế Hạ tầng triển khai (Deployment / Infra):**
-   - Tách riêng tiến trình API Gateway và GPU Worker (`1 worker / 1 GPU`, không dùng `uvicorn --workers N` nhúng model) (xử lý `#9`).
-   - Chọn vị trí chạy cho nhánh Transcript (CPU INT8 Pool hay GPU riêng) để không đè lên độ trễ `P95 <= 500ms` của nhánh AV (xử lý `#6`).
-   - Cấu hình Redis giới hạn bộ nhớ cứng (`maxmemory`) với chính sách `allkeys-lru` và cơ chế fallback khi Redis gián đoạn (xử lý `#3`, `#9`).
+   - Áp 3 ngưỡng Safe Curtain (Fail-Closed): **`waking_up_timeout = 35 s`** (đánh thức container Modal), **`cold_start_timeout = 8 s`** (giây `0 s` video mới) và **`steady_state_timeout = 3 s`** (steady-state).
+2. **Khi thiết kế Hạ tầng triển khai (Deployment / Infra — theo [08-deployment-modal-and-selfhost.md](./08-deployment-modal-and-selfhost.md)):**
+   - Phạm vi đồ án chạy **1 container GPU duy nhất** (`max_containers=1` trên Modal Starter hoặc `uvicorn --workers 1` trên Colab dự phòng) với `STORE_BACKEND=memory` có trần RAM cứng (`< 80 MB` state + `<= 256 MB` media); tách Gateway/Worker qua Redis giữ làm hướng mở rộng ngang (`08` §7).
+   - Chạy nhánh Transcript trên CPU Modal (`4 vCPU`, `Faster-Whisper small int8` + `RoBERTa ONNX INT8`) và trên GPU Colab (`2 vCPU`, `int8_float16, beam_size=1`) để không làm nghẽn nhánh AV (`#6`).
+   - Toàn bộ kế hoạch gia cố bảo mật và chống phá Server công khai được đặc tả tại [10-security-anti-abuse-and-hardening.md](./10-security-anti-abuse-and-hardening.md).
 3. **Khi viết Báo cáo đồ án sau này:**
    - Bộ 10 điểm yếu trên là khung chuẩn cho tiểu mục **"Phân tích thách thức triển khai & Gia cố kiến trúc hệ thống"**, gắn trực tiếp số liệu từ `causal_fusion_v3` (`calibration.json`, `ablation_L_report.json`) với các quyết định thiết kế thực tế.
 

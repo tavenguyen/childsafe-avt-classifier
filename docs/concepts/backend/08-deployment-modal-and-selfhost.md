@@ -1,6 +1,6 @@
 ---
 doc_id: CONCEPT-BACK-008
-title: "Kiến trúc Hạ tầng Triển khai GPU: Modal Starter Live MVP và Self-Host"
+title: "Kiến trúc Hạ tầng Triển khai GPU: Modal Starter Live MVP và Dự phòng Colab T4"
 subtitle: "Chạy 100% mô hình trên GPU T4 của Modal cho bản demo GitHub, dự phòng Google Colab + Cloudflare Tunnel và hướng mở rộng tương lai"
 version: "0.1.0"
 status: draft
@@ -10,7 +10,7 @@ scope: "Thiết kế hạ tầng triển khai Backend API (src/childsafe_api/) t
 related: "docs/concepts/backend/00-backend-architecture-overview.md, docs/concepts/backend/06-api-contract-and-code-blueprint.md, docs/concepts/client/01-extension-architecture-and-url-filter.md, docs/concepts/client/03-extension-ui-ux-and-beep-mechanism.md"
 ---
 
-# Kiến trúc Hạ tầng Triển khai GPU: Modal Starter Live MVP và Self-Host
+# Kiến trúc Hạ tầng Triển khai GPU: Modal Starter Live MVP và Dự phòng Colab T4
 
 ## Thông tin tài liệu
 
@@ -86,7 +86,7 @@ class ChildSafeServer:
 Nếu container tải lại `~2.6–3.0 GB` trọng số từ Hugging Face mỗi lần thức dậy, thời gian chờ sẽ lên tới `45–90 s`, vượt quá `cold_start_timeout = 8 s` của Safe Curtain. Thiết kế xử lý bằng 3 lớp:
 
 1. **Bake sẵn toàn bộ weights vào Modal Image** lúc build (hoặc gắn trên Modal Volume), kết hợp Memory Snapshot nếu môi trường hỗ trợ để kéo thời gian khởi động container xuống khoảng `10–20 s`.
-2. **Nạp nhánh Audio-Visual trước, mở `/readyz` sớm:** Container nạp xong mô hình AV lên GPU T4 là chuyển `/readyz` sang sẵn sàng để mở khóa màn hình chờ; `Faster-Whisper` và `RoBERTa` tiếp tục nạp trên CPU ở luồng nền.
+2. **Nạp nhánh Audio-Visual trước, mở `/readyz` sớm:** Container nạp xong mô hình AV lên GPU T4 là chuyển `/readyz` sang `200 OK` (`{"status": "ready", "av_ready": true, "transcript_ready": false}`) để mở khóa màn hình chờ; `Faster-Whisper` và `RoBERTa` tiếp tục nạp trên CPU ở luồng nền (nếu nhận `/infer/transcript` trong lúc đang nạp sẽ trả `503` mã `TRANSCRIPT_WARMING_UP` để Extension retry nền mà không bật Safe Curtain).
 3. **Bổ sung trạng thái `SERVER_WAKING_UP` (`<= 35 s`) và nút đánh thức:** Nếu người test mở thẳng YouTube khi server đang ngủ, Safe Curtain chuyển sang `SERVER_WAKING_UP` (chờ tối đa `35 s`) thay vì báo lỗi sau `8 s`. Trong Popup Extension (`popup.html`) có nút **"Đánh thức server"** gọi `GET /readyz` trước khi mở video. Sau khi container đã thức, mọi video mới vẫn dùng `cold_start_timeout = 8 s` và `steady_state_timeout = 3 s` như bình thường.
 
 ---
@@ -99,14 +99,14 @@ Các dải IP cloud công cộng thường bị YouTube chặn bằng thông bá
 
 1. **Kiểm chứng client `yt-dlp`:** Thử nghiệm sớm trên Modal với client `android_vr` / `tv` và tùy chọn PO Token hoặc cookies test lưu trong Modal Secret.
 2. **Pre-cached Demo Pack trên Modal Volume (`/demo-cache`):** Lưu sẵn **4–6 video mẫu** (ghi rõ danh sách link trong `README.md`) dưới dạng file đã chuẩn bị sẵn trên Modal Volume. Khi người test mở đúng các video mẫu này, server đọc thẳng từ `/demo-cache` mà không phụ thuộc `yt-dlp`, bảo đảm demo chạy thông suốt 100%. Mọi video YouTube khác vẫn đi qua `yt-dlp` bình thường.
-3. **Tách mã lỗi `YOUTUBE_BOT_BLOCKED` khỏi `platform_age_restricted`:** Khi `yt-dlp` bị YouTube chặn bot, Backend trả riêng mã `YOUTUBE_BOT_BLOCKED` để Extension hiển thị thông báo hướng dẫn thử video mẫu hoặc chuyển sang Self-Host, không gán nhầm thành `HARD_BLOCK` (`platform_age_restricted`).
+3. **Tách mã lỗi `YOUTUBE_BOT_BLOCKED` khỏi `platform_age_restricted`:** Khi `yt-dlp` bị YouTube chặn bot, Backend trả riêng mã `YOUTUBE_BOT_BLOCKED` để Extension hiển thị thông báo hướng dẫn thử video mẫu trong Demo Pack hoặc chuyển sang phương án dự phòng Google Colab T4 + Cloudflare Tunnel, không gán nhầm thành `HARD_BLOCK` (`platform_age_restricted`).
 
-### 4.2 Bảo vệ `$30` credit và API Key
+### 4.2 Bảo vệ `$30` credit, chống phá Server và bảo vệ API Key
 
-- **Modal Secrets:** Toàn bộ khóa nhạy cảm (Google Safe Browsing API Key, cookies test nếu có) lưu trong Modal Secrets, tuyệt đối không đưa vào mã nguồn hay `extension/`.
-- **Rate Limit & giới hạn container:** Áp Rate Limit `30–60 req/phút/IP` ngay ở tầng tiếp nhận, kết hợp `max_containers=1` và `scaledown_window=180` để tránh một IP spam làm T4 chạy liên tục.
+- **Modal Secrets:** Toàn bộ khóa nhạy cảm (Google Safe Browsing API Key, `DEMO_ACCESS_CODE` nếu bật) lưu trong Modal Secrets (`SecretStr`), tuyệt đối không đưa vào mã nguồn hay `extension/`.
+- **Tiered Rate Limit & trần RAM cứng:** Áp Rate Limit theo chi phí từng endpoint trên IP thật (`/prepare` `6/phút`, `/infer/av` `45/phút`, `/url/check` `30/phút`), kết hợp `max_containers=1`, `scaledown_window=180` và trần bộ nhớ cứng (`memory_store < 80 MB`, `media_fetcher <= 256 MB`) chống OOM Kill.
 - **Trần chi tiêu cứng `$30`:** Cấu hình Spending Limit cứng ở `$30` trên tài khoản Modal (kèm cảnh báo ở `$15` và `$25`). Với đơn giá khoảng `$0.65–$0.75/giờ` cho cấu hình T4 + 4 vCPU + 12 GB RAM, `$30` tương đương khoảng `40 giờ` GPU chạy liên tục.
-- **Khóa dự phòng `DEMO_ACCESS_CODE`:** Bổ sung biến môi trường tùy chọn `DEMO_ACCESS_CODE`; khi cần hạn chế truy cập công khai, chỉ cần bật biến này trên Modal và nhập mã tương ứng trong Popup Extension.
+- **Khóa dự phòng `DEMO_ACCESS_CODE` & Nút ngắt `DEMO_ONLY_MODE`:** Biến tùy chọn `DEMO_ACCESS_CODE` (header `X-Demo-Code`, mặc định tắt cho public demo) cho phép giới hạn truy cập khi cần; biến khẩn cấp `DEMO_ONLY_MODE=true` khóa Server chỉ phục vụ 4–6 video trong `/demo-cache` (0 lượt gọi `yt-dlp`) nếu bị bot phá diện rộng. Chi tiết đầy đủ 5 lớp phòng thủ `SEC-1..SEC-5` xem tại [10-security-anti-abuse-and-hardening.md](./10-security-anti-abuse-and-hardening.md).
 
 ### 4.3 Chuyển nhanh sang phương án dự phòng
 

@@ -41,7 +41,7 @@ Mỗi HTTP Request gồm bốn phần chính:
 
 - **Method (Phương thức):** Cho biết hành động muốn làm. Trong dự án này, `GET` dùng để tra cứu dữ liệu không thay đổi trạng thái (ví dụ kiểm tra trạng thái video hoặc `/healthz`), còn `POST` dùng để gửi dữ liệu media lên suy luận hoặc gửi lệnh xóa bộ đệm phiên.
 - **URL Path (Đường dẫn):** Địa chỉ định danh chức năng, gắn phiên bản rõ ràng như `/api/v1/infer/av` để sau này nâng cấp lên `/v2` mà không làm hỏng Extension bản cũ.
-- **Headers (Tiêu đề):** Chứa siêu dữ liệu như loại dữ liệu gửi (`Content-Type: application/json` hoặc `multipart/form-data`) và khóa xác thực (`X-API-Key`).
+- **Headers (Tiêu đề):** Chứa siêu dữ liệu như loại dữ liệu gửi (`Content-Type: application/json`) và mã truy cập demo tùy chọn (`X-Demo-Code`, chỉ bật khi cần giới hạn truy cập công khai trên Modal theo Tài liệu `08`).
 - **Body (Thân dữ liệu):** Chứa tín hiệu điều khiển cực nhẹ (`source`, `video_id`, `session_id`, `timestamp_sec`, `playback_rate`, `is_ad`, `audio_lang`), chỉ vài trăm byte mỗi request — không còn đính kèm khung hình hay âm thanh.
 
 Mỗi HTTP Response trả về một **Status Code** (mã trạng thái 3 chữ số) để Extension biết yêu cầu thành công hay gặp lỗi gì:
@@ -77,7 +77,7 @@ Bốn thành phần chuẩn phải có trong dịch vụ FastAPI cho ML Serving:
 3. **Dependency Injection (`Annotated[..., Depends(...)]`):** Tiêm các thành phần phụ thuộc (cấu hình, kết nối Redis, bộ suy luận) vào từng endpoint thay vì dùng biến toàn cục, giúp thay thế bằng đối tượng giả lập khi viết unit test.
 4. **Cặp kiểm tra sức khỏe `/healthz` và `/readyz`:**
    - `/healthz` (Liveness Probe): Chỉ kiểm tra tiến trình HTTP còn sống hay đã treo, luôn trả `200` nhanh mà không chạm vào model hay Redis.
-   - `/readyz` (Readiness Probe): Chỉ trả `200` khi toàn bộ mô hình đã nạp xong vào VRAM và hoàn tất CUDA Warmup. Trong `15–45 s` đầu lúc mới khởi động, `/readyz` trả `503` để hệ thống điều phối chưa đẩy traffic thật vào, tránh gây sốc độ trễ ở những request đầu tiên.
+   - `/readyz` (Readiness Probe): Trả `503` trong lúc container đang nạp trọng số và chạy CUDA Warmup cho nhánh Audio-Visual. Theo tối ưu Cold-Start của [08-deployment-modal-and-selfhost.md](./08-deployment-modal-and-selfhost.md), ngay khi nhánh Audio-Visual sẵn sàng trên GPU T4, `/readyz` mở sớm `200 OK` kèm trạng thái chi tiết `{"status": "ready", "av_ready": true, "transcript_ready": false}` để gỡ màn hình chờ sớm; nhánh Transcript tiếp tục nạp trên nền và nếu được gọi trong lúc đang nạp sẽ trả `503` (`error_code: "TRANSCRIPT_WARMING_UP"`) mà không kích hoạt Safe Curtain.
 
 ---
 
