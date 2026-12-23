@@ -1,0 +1,65 @@
+{
+  "manifest_version": 3,
+  "name": "ChildSafe AVT Guard",
+  "version": "1.0.0",
+  "description": "Child-safe multimodal Audio-Visual-Transcript guard and 2-layer URL filter for YouTube.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAycW2qJXmG9Oaoj81fRP+zDO8G5tzYFocU3QTkk0PaorfO4vLzPje1nWPC+kMGmEmz87negBLy8FvV322biRNtBD7/viNr4UI4iTtkT6zwvZSBZVhO2yShSx6sUSMUkgjqvGu6QD8W65Ch/Hk8EWuMPAwPSqiGQB6+EAGrKDoRuChzDapgNKIpDBoScQ2Rul+oy/3DdjByR5NvdVILVxOg9Lr3+eRZ2n4Itt1TUQhYSUxM91vo45m7bFA1dztm0rRV1cyCpU5xiIx8LkoPoHhDUQgUkx9TXFc/sYDSuGAApkIRyhrIpJeQFlz/1+PTWPBTQba/y8N4gokhRpHHMQ0MwIDAQAB",
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self';"
+  },
+  "permissions": [
+    "declarativeNetRequest",
+    "webNavigation",
+    "storage",
+    "tabs"
+  ],
+  "host_permissions": [
+    "https://www.youtube.com/*",
+    "https://*.modal.run/*",
+    "https://*.trycloudflare.com/*",
+    "http://localhost:8000/*",
+    "http://127.0.0.1:8000/*"
+  ],
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "childsafe_static_blocklist",
+        "enabled": true,
+        "path": "rules/blocklist_static.json"
+      }
+    ]
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.youtube.com/*"
+      ],
+      "js": [
+        "adapters/base_adapter.js",
+        "adapters/youtube_adapter.js",
+        "ui/shadow_overlay.js",
+        "ui/beep_controller.js",
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "blocked.html",
+        "blocked.js"
+      ],
+      "matches": [
+        "<all_urls>"
+      ]
+    }
+  ]
+}

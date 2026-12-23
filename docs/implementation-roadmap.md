@@ -207,13 +207,13 @@ uv run pytest -q tests/security/test_ssrf_and_media_sandbox.py tests/integration
 - `[NEW]` `extension/content.js`: điểm vào gắn adapter + overlay + beep controller.
 
 #### Checklist hoàn thành
-- [ ] Chạy `scripts/build_blocklist.py` tạo `extension/rules/blocklist_static.json` (`<= 30.000` rules) và `src/childsafe_api/assets/blocklist_longtail.txt`.
-- [ ] Sinh cặp khóa công khai chuẩn Chrome và ghim `"key"` vào `extension/manifest.json`; xác nhận Extension ID cố định trên mọi lần `Load unpacked`.
-- [ ] Cài đặt `background.js` với kiểm tra `sender.id === chrome.runtime.id`, URL Lớp 2 (`hostname`-only), và cổng `fetch()` tập trung `[SEC-5]`.
-- [ ] Cài đặt `base_adapter.js` + `youtube_adapter.js` (Look-ahead Scheduler, `in-flight dedup`, dừng ở `video.duration`, `.ad-showing`, Seek `350 ms`, SPA `yt-navigate-finish`).
-- [ ] Cài đặt `shadow_overlay.js` (`Closed Shadow DOM` trong `#movie_player`/`#shorts-player`, `Enforcement Guard`, `MutationObserver` self-healing) và `beep_controller.js` (`rAF 60 Hz`, Web Audio `1000 Hz` fade `15 ms`, ẩn phụ đề, `stopImmediate()`).
-- [ ] Cài đặt `blocked.html` (`textContent`) và `popup.html` (`validateBackendUrl`, `/readyz` + *"Đánh thức server"*).
-- [ ] Kiểm thử toàn diện trên Chrome thật kết nối Mock API `http://localhost:8000`.
+- [x] Chạy `scripts/build_blocklist.py` tạo `extension/rules/blocklist_static.json` (`29.500` rules, `6.89 MiB`, `id 1..29500`) và `src/childsafe_api/assets/blocklist_longtail.txt` (`62.957` domain long-tail, `0.98 MiB`) — tổng `92.457` eTLD+1 từ `StevenBlack/hosts`. *(Ghi chú: do riêng `malware` có `41.911` domain nên toàn bộ `29.500` slot tĩnh là `malware`, phần dư + `porn` + `gambling` nằm ở Lớp 2 `blocklist_longtail.txt`.)*
+- [x] Sinh cặp khóa công khai chuẩn Chrome (hủy private key ngay) và ghim `"key"` vào `extension/manifest.json` — Extension ID cố định: **`doobekkkkfpppkegogiihocbcpihbdbe`** (`ADR-008`).
+- [x] Cài đặt `background.js` với kiểm tra `sender.id === chrome.runtime.id`, URL Lớp 2 (`hostname`-only), và cổng `fetch()` tập trung `[SEC-5]`.
+- [x] Cài đặt `base_adapter.js` + `youtube_adapter.js` (Look-ahead Scheduler, `in-flight dedup`, dừng ở `video.duration`, `.ad-showing`, Seek `350 ms`, SPA `yt-navigate-finish`).
+- [x] Cài đặt `shadow_overlay.js` (`Closed Shadow DOM` trong `#movie_player`/`#shorts-player`, `Enforcement Guard`, `MutationObserver` self-healing) và `beep_controller.js` (`rAF 60 Hz`, Web Audio `1000 Hz` fade `15 ms`, ẩn phụ đề, `stopImmediate()`).
+- [x] Cài đặt `blocked.html` (`textContent`) và `popup.html` (`validateBackendUrl`, `/readyz` + *"Đánh thức server"*).
+- [ ] Kiểm thử toàn diện trên Chrome thật kết nối Mock API `http://localhost:8000` *(đã pass kiểm tra tĩnh: `manifest.json` hợp lệ, `rules=29500`, `node --check` 8/8 file JS, `0` sink `innerHTML`/`eval`/`new Function`/`document.write`)*.
 
 #### Verification Gates (Cổng Kiểm chứng)
 - **Kiểm tra tĩnh:** `extension/rules/blocklist_static.json` hợp lệ JSON và có số lượng phần tử `<= 30000`; `Load unpacked` trên `chrome://extensions` báo `0` errors / `0` manifest warnings.

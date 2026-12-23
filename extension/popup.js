@@ -1,0 +1,278 @@
+/**
+ * ChildSafe AVT - Popup Controller (Phase 3)
+ *
+ * Implements:
+ * - SEC-5: validateBackendUrl(raw) allowing only https://*.modal.run,
+ *          https://*.trycloudflare.com, http://localhost:<port>, http://127.0.0.1:<port>.
+ * - chrome.storage.local persistence.
+ * - GET_READY wake-up trigger via background.js.
+ * - Zero innerHTML with dynamic data (textContent only).
+ */
+(() => {
+  "use strict";
+
+  const STORAGE_KEYS = {
+    backendUrl: "backendUrl",
+    demoAccessCode: "demoAccessCode",
+    demoHudEnabled: "demoHudEnabled",
+    beepMode: "beepMode"
+  };
+
+  /**
+   * Validates the configured backend URL per SEC-5.
+   * Returns { valid: boolean, normalized?: string, error?: string }.
+   */
+  function validateBackendUrl(raw) {
+    if (typeof raw !== "string") {
+      return { valid: false, error: "URL không hợp lệ." };
+    }
+
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      return { valid: false, error: "Vui lòng nhập URL Backend." };
+    }
+
+    if (trimmed.includes("\\") || /%2e/i.test(trimmed) || trimmed.includes("..")) {
+      return { valid: false, error: "URL không được chứa ký tự điều hướng đường dẫn." };
+    }
+
+    let parsed;
+    try {
+      parsed = new URL(trimmed);
+    } catch (_) {
+      return { valid: false, error: "Định dạng URL không hợp lệ." };
+    }
+
+    if (parsed.username || parsed.password) {
+      return { valid: false, error: "URL không được chứa thông tin đăng nhập." };
+    }
+
+    if (parsed.pathname && parsed.pathname !== "/" && parsed.pathname.includes("..")) {
+      return { valid: false, error: "Đường dẫn URL không hợp lệ." };
+    }
+
+    const protocol = parsed.protocol;
+    const hostname = parsed.hostname.toLowerCase();
+
+    const isModal = protocol === "https:" && /^[a-z0-9-]+(\.[a-z0-9-]+)*\.modal\.run$/.test(hostname);
+    const isCloudflare =
+      protocol === "https:" && /^[a-z0-9-]+(\.[a-z0-9-]+)*\.trycloudflare\.com$/.test(hostname);
+    const isLocalhost =
+      protocol === "http:" &&
+      (hostname === "localhost" || hostname === "127.0.0.1") &&
+      parsed.port !== "";
+
+    if (!isModal && !isCloudflare && !isLocalhost) {
+      return {
+        valid: false,
+        error:
+          "Chỉ cho phép https://*.modal.run, https://*.trycloudflare.com, http://localhost:<port>, hoặc http://127.0.0.1:<port>."
+      };
+    }
+
+    return { valid: true, normalized: parsed.origin };
+  }
+
+  globalThis.validateBackendUrl = validateBackendUrl;
+
+  function setStatusIndicator(dotEl, state) {
+    if (!dotEl) return;
+    dotEl.classList.remove("ready", "warming", "error");
+    if (state === "ready" || state === "warming" || state === "error") {
+      dotEl.classList.add(state);
+    }
+  }
+
+  function formatReadyStatus(response) {
+    if (!response) {
+      return { dot: "error", text: "Trạng thái: Không nhận được phản hồi từ background." };
+    }
+
+    const data = response.data || response;
+    const status = response.status || (response.ok ? 200 : 0);
+
+    if (response.error) {
+      return { dot: "error", text: `Lỗi kết nối: ${String(response.error)}` };
+    }
+
+    const avState =
+      data.av_ready !== undefined
+        ? data.av_ready
+          ? "sẵn sàng"
+          : "chưa sẵn sàng"
+        : data.av && typeof data.av === "object"
+          ? data.av.ready
+            ? "sẵn sàng"
+            : "chưa sẵn sàng"
+          : "—";
+
+    const txState =
+      data.transcript_ready !== undefined
+        ? data.transcript_ready
+          ? "sẵn sàng"
+          : "chưa sẵn sàng"
+        : data.transcript && typeof data.transcript === "object"
+          ? data.transcript.ready
+            ? "sẵn sàng"
+            : "chưa sẵn sàng"
+          : "—";
+
+    if (status === 503 || data.status === "warming_up") {
+      return {
+        dot: "warming",
+        text: `Đang khởi động (503) | AV: ${avState} | Transcript: ${txState}`
+      };
+    }
+
+    if (response.ok || status === 200 || data.ready === true || data.status === "ok") {
+      return {
+        dot: "ready",
+        text: `Sẵn sàng | AV: ${avState} | Transcript: ${txState}`
+      };
+    }
+
+    return {
+      dot: "error",
+      text: `Chưa sẵn sàng (${status || "lỗi"}) | AV: ${avState} | Transcript: ${txState}`
+    };
+  }
+
+  function sendReadyRequest(backendUrl) {
+    return new Promise((resolve) => {
+      if (!globalThis.chrome || !chrome.runtime || !chrome.runtime.sendMessage) {
+        resolve({ ok: false, error: "Chrome runtime không khả dụng." });
+        return;
+      }
+
+      try {
+        chrome.runtime.sendMessage(
+          { type: "GET_READY", backendUrl },
+          (resp) => {
+            if (chrome.runtime.lastError) {
+              resolve({ ok: false, error: chrome.runtime.lastError.message });
+              return;
+            }
+            resolve(resp);
+          }
+        );
+      } catch (err) {
+        resolve({ ok: false, error: err && err.message ? err.message : String(err) });
+      }
+    });
+  }
+
+  function loadSettings() {
+    return new Promise((resolve) => {
+      if (!globalThis.chrome || !chrome.storage || !chrome.storage.local) {
+        resolve({});
+        return;
+      }
+      chrome.storage.local.get(Object.values(STORAGE_KEYS), (result) => {
+        resolve(result || {});
+      });
+    });
+  }
+
+  function saveSettings(values) {
+    return new Promise((resolve) => {
+      if (!globalThis.chrome || !chrome.storage || !chrome.storage.local) {
+        resolve();
+        return;
+      }
+      chrome.storage.local.set(values, () => resolve());
+    });
+  }
+
+  async function init() {
+    const urlInput = document.getElementById("backend-url");
+    const urlError = document.getElementById("url-error");
+    const accessCodeInput = document.getElementById("access-code");
+    const saveBtn = document.getElementById("btn-save");
+    const wakeBtn = document.getElementById("btn-wake");
+    const feedback = document.getElementById("save-feedback");
+    const statusDot = document.getElementById("status-dot");
+    const statusLine = document.getElementById("server-status");
+    const demoHudToggle = document.getElementById("toggle-demo-hud");
+    const beepModeSelect = document.getElementById("beep-mode");
+
+    const stored = await loadSettings();
+    if (urlInput && typeof stored.backendUrl === "string") {
+      urlInput.value = stored.backendUrl;
+    }
+    if (accessCodeInput && typeof stored.demoAccessCode === "string") {
+      accessCodeInput.value = stored.demoAccessCode;
+    }
+    if (demoHudToggle) {
+      demoHudToggle.checked = Boolean(stored.demoHudEnabled);
+    }
+    if (beepModeSelect) {
+      beepModeSelect.value = stored.beepMode === "silent_mute" ? "silent_mute" : "beep";
+    }
+
+    if (saveBtn) {
+      saveBtn.addEventListener("click", async () => {
+        if (feedback) feedback.textContent = "";
+        if (urlError) urlError.textContent = "";
+
+        const check = validateBackendUrl(urlInput ? urlInput.value : "");
+        if (!check.valid) {
+          if (urlError) urlError.textContent = check.error;
+          return;
+        }
+
+        if (urlInput) urlInput.value = check.normalized;
+        await saveSettings({
+          [STORAGE_KEYS.backendUrl]: check.normalized,
+          [STORAGE_KEYS.demoAccessCode]: accessCodeInput ? accessCodeInput.value.trim() : "",
+          [STORAGE_KEYS.demoHudEnabled]: demoHudToggle ? Boolean(demoHudToggle.checked) : false,
+          [STORAGE_KEYS.beepMode]:
+            beepModeSelect && beepModeSelect.value === "silent_mute" ? "silent_mute" : "beep"
+        });
+
+        if (feedback) feedback.textContent = "Đã lưu cài đặt.";
+      });
+    }
+
+    if (wakeBtn) {
+      wakeBtn.addEventListener("click", async () => {
+        if (urlError) urlError.textContent = "";
+        if (statusLine) statusLine.textContent = "Đang đánh thức server...";
+        setStatusIndicator(statusDot, "warming");
+
+        const check = validateBackendUrl(urlInput ? urlInput.value : "");
+        if (!check.valid) {
+          if (urlError) urlError.textContent = check.error;
+          if (statusLine) statusLine.textContent = "Trạng thái: URL Backend không hợp lệ.";
+          setStatusIndicator(statusDot, "error");
+          return;
+        }
+
+        const resp = await sendReadyRequest(check.normalized);
+        const formatted = formatReadyStatus(resp);
+        setStatusIndicator(statusDot, formatted.dot);
+        if (statusLine) statusLine.textContent = formatted.text;
+      });
+    }
+
+    if (demoHudToggle) {
+      demoHudToggle.addEventListener("change", async () => {
+        await saveSettings({ [STORAGE_KEYS.demoHudEnabled]: Boolean(demoHudToggle.checked) });
+      });
+    }
+
+    if (beepModeSelect) {
+      beepModeSelect.addEventListener("change", async () => {
+        const mode = beepModeSelect.value === "silent_mute" ? "silent_mute" : "beep";
+        await saveSettings({ [STORAGE_KEYS.beepMode]: mode });
+      });
+    }
+  }
+
+  if (typeof document !== "undefined") {
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", init);
+    } else {
+      init();
+    }
+  }
+})();

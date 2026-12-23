@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ChildSafe AVT</title>
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      width: 340px;
+      padding: 16px;
+      background: #0f172a;
+      color: #f8fafc;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      font-size: 13px;
+    }
+
+    h1 {
+      margin: 0 0 12px;
+      font-size: 16px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: #64748b;
+      flex-shrink: 0;
+    }
+
+    .dot.ready { background: #22c55e; }
+    .dot.warming { background: #f59e0b; }
+    .dot.error { background: #ef4444; }
+
+    .section {
+      margin-bottom: 12px;
+      padding: 10px 12px;
+      background: #1e293b;
+      border: 1px solid rgba(148, 163, 184, 0.2);
+      border-radius: 10px;
+    }
+
+    label {
+      display: block;
+      margin-bottom: 5px;
+      font-size: 12px;
+      font-weight: 600;
+      color: #cbd5e1;
+    }
+
+    input[type="text"],
+    input[type="url"],
+    input[type="password"],
+    select {
+      width: 100%;
+      padding: 7px 10px;
+      border-radius: 7px;
+      border: 1px solid rgba(148, 163, 184, 0.35);
+      background: #0f172a;
+      color: #f8fafc;
+      font-size: 12px;
+    }
+
+    input:focus, select:focus {
+      outline: none;
+      border-color: #38bdf8;
+    }
+
+    .error {
+      margin-top: 5px;
+      font-size: 11px;
+      color: #fca5a5;
+      min-height: 14px;
+    }
+
+    .status-line {
+      margin-top: 6px;
+      font-size: 11px;
+      color: #cbd5e1;
+      line-height: 1.4;
+    }
+
+    .btn-row {
+      display: flex;
+      gap: 8px;
+      margin-top: 8px;
+    }
+
+    button {
+      appearance: none;
+      border: none;
+      border-radius: 7px;
+      padding: 8px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      flex: 1;
+    }
+
+    .btn-primary {
+      background: #2563eb;
+      color: #ffffff;
+    }
+
+    .btn-primary:hover {
+      background: #1d4ed8;
+    }
+
+    .btn-secondary {
+      background: #334155;
+      color: #f1f5f9;
+      border: 1px solid rgba(148, 163, 184, 0.3);
+    }
+
+    .btn-secondary:hover {
+      background: #475569;
+    }
+
+    .toggle-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 5px 0;
+    }
+
+    .toggle-row + .toggle-row {
+      border-top: 1px solid rgba(148, 163, 184, 0.16);
+      margin-top: 6px;
+      padding-top: 8px;
+    }
+
+    .toggle-label {
+      margin: 0;
+      font-size: 12px;
+      color: #e2e8f0;
+      font-weight: 500;
+    }
+
+    .switch {
+      width: 16px;
+      height: 16px;
+      cursor: pointer;
+    }
+
+    .feedback {
+      font-size: 11px;
+      color: #86efac;
+      min-height: 14px;
+      margin-top: 6px;
+    }
+  </style>
+</head>
+<body>
+  <h1>
+    <span id="status-dot" class="dot" aria-hidden="true"></span>
+    <span>ChildSafe AVT</span>
+  </h1>
+
+  <section class="section">
+    <label for="backend-url">URL Backend</label>
+    <input
+      id="backend-url"
+      type="url"
+      placeholder="https://<ten-app>.modal.run"
+      autocomplete="off"
+      spellcheck="false"
+    >
+    <div id="url-error" class="error" role="alert"></div>
+
+    <label for="access-code" style="margin-top: 8px;">Mã truy cập Demo (tùy chọn)</label>
+    <input
+      id="access-code"
+      type="password"
+      placeholder="DEMO_ACCESS_CODE"
+      autocomplete="off"
+    >
+
+    <div class="btn-row">
+      <button id="btn-save" type="button" class="btn-primary">Lưu</button>
+      <button id="btn-wake" type="button" class="btn-secondary">Đánh thức server</button>
+    </div>
+
+    <div id="save-feedback" class="feedback"></div>
+    <div id="server-status" class="status-line">Trạng thái: Chưa kiểm tra</div>
+  </section>
+
+  <section class="section">
+    <div class="toggle-row">
+      <label for="toggle-demo-hud" class="toggle-label">Demo HUD</label>
+      <input id="toggle-demo-hud" type="checkbox" class="switch">
+    </div>
+
+    <div class="toggle-row">
+      <label for="beep-mode" class="toggle-label">Chế độ Beep</label>
+      <select id="beep-mode" style="width: auto; min-width: 150px;">
+        <option value="beep">Tiếng Beep (1000 Hz)</option>
+        <option value="silent_mute">Chỉ tắt tiếng (Silent Mute)</option>
+      </select>
+    </div>
+  </section>
+
+  <script src="popup.js"></script>
+</body>
+</html>
