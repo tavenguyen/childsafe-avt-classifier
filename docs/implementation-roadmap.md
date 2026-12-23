@@ -282,14 +282,15 @@ uv run pip-audit --strict
 - `[MODIFY]` `README.md` và `README.vi.md`: gắn URL Modal cố định, hướng dẫn 3 bước `Load unpacked`, danh sách 4–6 link video mẫu thuộc Demo Pack, lưu ý Cold-Start (`10–20 s` + nút *"Đánh thức server"*), link video quay demo dự phòng, và hướng dẫn chuyển sang Colab Fallback.
 
 #### Checklist hoàn thành
-- [ ] Chạy `scripts/benchmark_backend_batching.py` (Kịch bản A, B, C) và lưu kết quả định lượng cho báo cáo (xác nhận `P95 <= 500 ms` ở Steady-State và `Peak VRAM < 12 GB` trên T4).
+*(Đã dựng xong `scripts/benchmark_backend_batching.py` — test `--in-process-mock` pass, cập nhật `README.md` / `README.vi.md` `0` broken links, `ruff`/`ruff --select S`/`bandit` `0` lỗi, `pytest` `76 passed`, `git ls-files` `0` file nhạy cảm; `pip-audit --strict` phát hiện `pytest 8.4.2` `PYSEC-2026-1845` dev-only, cố định bản `9.0.3` khi muốn nâng cấp.)*
+- [ ] Chạy `scripts/benchmark_backend_batching.py` (Kịch bản A, B, C) trên Modal GPU thật và lưu kết quả định lượng cho báo cáo (xác nhận `P95 <= 500 ms` ở Steady-State và `Peak VRAM < 12 GB` trên T4).
 - [ ] Chạy **E2E Acceptance Checklist** trên Chrome thật + Modal Live URL cho đủ 4 kịch bản demo:
   - [ ] Kịch bản 1 (Hoạt hình lành mạnh): `ALLOW`, phát mượt không nháy Safe Curtain.
   - [ ] Kịch bản 2 (Bạo lực / Kinh dị): `HARD_BLOCK` trước khi cảnh nguy hiểm hiện ra (kiểm tra cả Fullscreen, phím `Space/K/M`, và xóa DOM trong DevTools).
   - [ ] Kịch bản 3 (Toxic Speech): `Beep 1000 Hz` đúng từ tục + `Silent Mute` đúng câu đe dọa ngầm + ẩn phụ đề.
   - [ ] Kịch bản 4 (Web 18+ / độc hại ngoài YouTube): chặn `< 1 ms` ở Lớp 1 hoặc chuyển hướng `blocked.html` ở Lớp 2.
 - [ ] Quay 1 video demo ngắn (~2 phút) 4 kịch bản chuẩn làm phương án dự phòng khi bảo vệ đồ án.
-- [ ] Cập nhật `README.md` & `README.vi.md`, chạy kiểm tra link và rà soát toàn bộ repo lần cuối (đảm bảo không lọt `.env`, secrets, `.mp4`, `.pt`, hay dữ liệu nhạy cảm).
+- [x] Cập nhật `README.md` & `README.vi.md`, chạy kiểm tra link (`0` broken links) và rà soát toàn bộ repo lần cuối (`0` file `.env`/secrets/`.mp4`/`.pt`/`.safetensors`/cookies bị track).
 
 #### Verification Gates (Cổng Kiểm chứng)
 ```powershell

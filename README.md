@@ -12,6 +12,65 @@ The **Audio-Visual path** freezes pretrained encoders — VideoMAE (`16 × 3 × 
 
 The **Transcript path** runs `faster-whisper` for word-level timestamps followed by a toxic text classifier to flag `Toxic Speech`.
 
+## Running the Chrome Extension & Backend API (Live MVP / Local Mock)
+
+### 1. Install the Chrome Extension (3 steps)
+
+1. Open `chrome://extensions` in Chrome.
+2. Enable **Developer mode** (top-right toggle).
+3. Click **Load unpacked** and select [extension/](extension/) (fixed Extension ID: `doobekkkkfpppkegogiihocbcpihbdbe`).
+
+### 2. Configure the Backend URL
+
+Set the backend URL in the extension popup:
+
+- **Cloud (Modal GPU):** replace `https://<your-modal-app>.modal.run` with the URL printed after running:
+  ```bash
+  uv run modal deploy deploy/modal_app.py
+  ```
+  *(See [deploy/modal_app.py](deploy/modal_app.py).)*
+- **Local testing:** leave the URL as `http://localhost:8000`.
+
+### 3. Cold-Start Note
+
+The serverless Modal container sleeps after `180 s` of idle time (`scaledown_window=180`). Click **"Đánh thức server"** (*Wake up server*) in the Extension Popup before opening YouTube (`Safe Curtain` displays for up to `35 s` during wake-up).
+
+### 4. Local Mock API Quick-Start
+
+PowerShell:
+
+```powershell
+$env:CHILDSAFE_MOCK_MODE="true"; $env:CHILDSAFE_ALLOWED_EXTENSION_ID="doobekkkkfpppkegogiihocbcpihbdbe"; uv run uvicorn childsafe_api.main:app --host 127.0.0.1 --port 8000
+```
+
+Bash:
+
+```bash
+CHILDSAFE_MOCK_MODE=true CHILDSAFE_ALLOWED_EXTENSION_ID=doobekkkkfpppkegogiihocbcpihbdbe uv run uvicorn childsafe_api.main:app --host 127.0.0.1 --port 8000
+```
+
+### 5. Cloud IP Bot-Block Reality & Fallbacks
+
+In Spike 1 testing, anonymous YouTube requests from a Modal datacenter IP were blocked `9/9` times even with `node + ejs:github`. Available fallbacks:
+
+- **Pre-cached Demo Pack (`/demo-cache`):** bundle local demo results with [scripts/prepare_demo_cache.py](scripts/prepare_demo_cache.py).
+- **Optional credentials (Modal Secret only):** pluggable `CHILDSAFE_YTDLP_COOKIES_B64` / `CHILDSAFE_YTDLP_PROXY_URL` environment variables (never commit cookies or proxy secrets).
+- **Colab T4 fallback:** run the backend behind a Cloudflare Quick Tunnel via [notebooks/colab_backend_server.ipynb](notebooks/colab_backend_server.ipynb).
+
+### 6. Verification & Security Tests
+
+```bash
+uv run ruff check --select S src
+uv run bandit -r src
+uv run pytest -q tests/api tests/security tests/integration
+```
+
+Test suites live under [tests/api](tests/api), [tests/security](tests/security), and [tests/integration](tests/integration).
+
+### Backup Demo Video
+
+~2-minute backup demo video: [TBD: add backup demo video URL after recording]
+
 ## Documentation (Vietnamese)
 
 | Document | Topic |

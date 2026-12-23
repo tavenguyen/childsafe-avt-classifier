@@ -12,6 +12,65 @@ Nhánh **Audio-Visual** giữ nguyên (đóng băng) các encoder tiền huấn 
 
 Nhánh **Transcript** chạy `faster-whisper` lấy mốc thời gian cấp từ, sau đó đưa qua bộ phân loại văn bản độc hại để bắt nhãn `Toxic Speech`.
 
+## Chạy Chrome Extension & Backend API (Live MVP / Local Mock)
+
+### 1. Cài đặt Chrome Extension (3 bước)
+
+1. Mở `chrome://extensions` trên Chrome.
+2. Bật chế độ **Developer mode** (công tắc góc trên bên phải).
+3. Chọn **Load unpacked** rồi trỏ vào thư mục [extension/](extension/) (Extension ID cố định: `doobekkkkfpppkegogiihocbcpihbdbe`).
+
+### 2. Cấu hình Backend URL
+
+Cập nhật backend URL trong popup của extension:
+
+- **Cloud (Modal GPU):** thay `https://<your-modal-app>.modal.run` bằng URL thực tế sau khi chạy lệnh deploy:
+  ```bash
+  uv run modal deploy deploy/modal_app.py
+  ```
+  *(Xem [deploy/modal_app.py](deploy/modal_app.py).)*
+- **Chạy thử cục bộ:** giữ nguyên `http://localhost:8000`.
+
+### 3. Lưu ý Cold-Start
+
+Container serverless trên Modal sẽ ngủ sau `180 s` không hoạt động (`scaledown_window=180`). Hãy nhấn **"Đánh thức server"** (*Wake up server*) trong Extension Popup trước khi mở YouTube (`Safe Curtain` hiển thị tối đa `35 s` trong lúc đánh thức server).
+
+### 4. Chạy nhanh Local Mock API
+
+PowerShell:
+
+```powershell
+$env:CHILDSAFE_MOCK_MODE="true"; $env:CHILDSAFE_ALLOWED_EXTENSION_ID="doobekkkkfpppkegogiihocbcpihbdbe"; uv run uvicorn childsafe_api.main:app --host 127.0.0.1 --port 8000
+```
+
+Bash:
+
+```bash
+CHILDSAFE_MOCK_MODE=true CHILDSAFE_ALLOWED_EXTENSION_ID=doobekkkkfpppkegogiihocbcpihbdbe uv run uvicorn childsafe_api.main:app --host 127.0.0.1 --port 8000
+```
+
+### 5. Thực tế chặn bot trên Cloud IP & phương án dự phòng
+
+Trong Spike 1, các truy vấn YouTube ẩn danh từ datacenter IP của Modal bị chặn `9/9` dù đã bật `node + ejs:github`. Ba hướng dự phòng hiện có:
+
+- **Pre-cached Demo Pack (`/demo-cache`):** đóng gói sẵn dữ liệu demo bằng [scripts/prepare_demo_cache.py](scripts/prepare_demo_cache.py).
+- **Biến môi trường tùy chọn (chỉ lưu trong Modal Secret):** `CHILDSAFE_YTDLP_COOKIES_B64` / `CHILDSAFE_YTDLP_PROXY_URL` (không bao giờ commit cookies hay thông tin proxy).
+- **Dự phòng Colab T4:** chạy backend qua Cloudflare Quick Tunnel bằng [notebooks/colab_backend_server.ipynb](notebooks/colab_backend_server.ipynb).
+
+### 6. Lệnh kiểm thử & quét bảo mật
+
+```bash
+uv run ruff check --select S src
+uv run bandit -r src
+uv run pytest -q tests/api tests/security tests/integration
+```
+
+Các bộ test nằm tại [tests/api](tests/api), [tests/security](tests/security) và [tests/integration](tests/integration).
+
+### Video demo dự phòng
+
+Video demo dự phòng (~2 phút): [TBD: add backup demo video URL after recording]
+
 ## Tài liệu kỹ thuật
 
 | Tài liệu | Nội dung |
