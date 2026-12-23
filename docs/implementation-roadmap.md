@@ -133,13 +133,13 @@ uv run python scripts/spike_verify_online_parity.py
 - `[NEW]` `tests/api/` và `tests/security/` (`test_rate_limit_and_killswitch.py`, `test_anti_extension_abuse.py`, `test_api_and_privacy_hardening.py`).
 
 #### Checklist hoàn thành
-- [ ] Dựng tầng `core/` và `domain/` thuần Python (không phụ thuộc FastAPI/torch).
-- [ ] Dựng trọn bộ Pydantic v2 schemas (`ConfigDict(frozen=True, extra="forbid")`, `max_length`) khớp 100% Tài liệu `06`.
-- [ ] Cài đặt `memory_store.py` với `asyncio.Lock` nguyên tử (`hist` + `hyst`), cờ `audio_valid`, Bounded LRU caps (`MAX_SESSIONS=200`, `MAX_AV_CACHE=10_000`, `MAX_TR_CACHE=5_000`, `MAX_FEAT_CACHE=1_000`, `MAX_URL_CACHE=5_000`), và Quorum đếm theo `ip_subnet_hash` `[SEC-2]`.
-- [ ] Cài đặt `single_flight.py`, `dynamic_batcher.py`, `av_orchestrator.py`, `transcript_orchestrator.py` (bao gồm trả `TRANSCRIPT_WARMING_UP` khi `transcript_ready == false`).
-- [ ] Cài đặt `rate_limit.py` (Tiered Token Bucket theo IP), nút ngắt `DEMO_ONLY_MODE`, giới hạn body `<= 16 KB`, Security Headers và `logging_hygiene.py` `[SEC-1]` `[SEC-4]`.
-- [ ] Cài đặt `mock_engines.py` giả lập đủ 4 kịch bản demo (Safe, Hard Block, Beep + Silent Mute, Bot Blocked / Age Restricted).
-- [ ] Viết và chạy xanh toàn bộ `tests/api/` và `tests/security/` (nhóm `SEC-1`, `SEC-2`, `SEC-4`).
+- [x] Dựng tầng `core/` và `domain/` thuần Python (không phụ thuộc FastAPI/torch).
+- [x] Dựng trọn bộ Pydantic v2 schemas (`ConfigDict(frozen=True, extra="forbid")`, `max_length`) khớp 100% Tài liệu `06`.
+- [x] Cài đặt `memory_store.py` với `asyncio.Lock` nguyên tử (`hist` + `hyst`), cờ `audio_valid`, Bounded LRU caps (`MAX_SESSIONS=200`, `MAX_AV_CACHE=10_000`, `MAX_TR_CACHE=5_000`, `MAX_FEAT_CACHE=1_000`, `MAX_URL_CACHE=5_000`), và Quorum đếm theo `ip_subnet_hash` `[SEC-2]`.
+- [x] Cài đặt `single_flight.py`, `dynamic_batcher.py`, `av_orchestrator.py`, `transcript_orchestrator.py` (bao gồm trả `TRANSCRIPT_WARMING_UP` khi `transcript_ready == false`).
+- [x] Cài đặt `rate_limit.py` (Tiered Token Bucket theo IP), nút ngắt `DEMO_ONLY_MODE`, giới hạn body `<= 16 KB`, Security Headers và `logging_hygiene.py` `[SEC-1]` `[SEC-4]`.
+- [x] Cài đặt `mock_engines.py` giả lập đủ 4 kịch bản demo (Safe, Hard Block, Beep + Silent Mute, Bot Blocked / Age Restricted).
+- [x] Viết và chạy xanh toàn bộ `tests/api/` và `tests/security/` (nhóm `SEC-1`, `SEC-2`, `SEC-4`) — `39 passed` (gồm cả `tests/test_manifest_and_tunnel.py`); `ruff` + `ruff --select S` + `bandit` đều `0` lỗi (`3117 LOC`). *(Ghi chú: file test cũ `tests/test_causal_fusion_model.py` chưa thu thập được do `.venv` chưa cài `sklearn`; 2 cảnh báo `I001` có sẵn trong 2 file test cũ không thuộc scope Phase 1.)*
 
 #### Verification Gates (Cổng Kiểm chứng)
 ```powershell
