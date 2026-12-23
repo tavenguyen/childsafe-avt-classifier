@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections import OrderedDict
 from typing import Any
 
 from childsafe_api.core.config import Settings
@@ -47,6 +48,7 @@ from childsafe_api.services.single_flight import SingleFlight
 
 _MAX_DURATION_CEIL_SEC = 43200.0
 _DURATION_SLACK_SEC = 5.0
+_MAX_KNOWN_DURATIONS = 10_000
 _AV_VERSION = "av_v3"
 _DEFAULT_MODEL_VERSION = "causal_fusion_v3"
 
@@ -90,12 +92,16 @@ class AVOrchestrator:
         self._settings = settings
         self._single_flight = single_flight if single_flight is not None else SingleFlight()
         self._media_fetcher = media_fetcher
-        self._known_durations: dict[str, float] = {}
+        self._known_durations: OrderedDict[str, float] = OrderedDict()
 
     def register_duration(self, source: str, video_id: str, duration_sec: float) -> None:
-        """Record a video's known duration for timestamp bounds validation."""
+        """Record a video's known duration in a bounded LRU map for bounds validation."""
         if duration_sec >= 0.0:
-            self._known_durations[f"{source}:{video_id}"] = float(duration_sec)
+            key = f"{source}:{video_id}"
+            self._known_durations.pop(key, None)
+            while len(self._known_durations) >= _MAX_KNOWN_DURATIONS:
+                self._known_durations.popitem(last=False)
+            self._known_durations[key] = float(duration_sec)
 
     async def prepare_video(
         self,
@@ -146,14 +152,6 @@ class AVOrchestrator:
                 start_sec=req.start_sec,
                 audio_lang=req.audio_lang,
             )
-        except YoutubeBotBlockedError:
-            await self._state_store.set_negative_cache(
-                req.source,
-                req.video_id,
-                "youtube_bot_blocked",
-                self._settings.negative_cache_ttl_sec,
-            )
-            raise
         except UnsupportedLivestreamError:
             await self._state_store.set_negative_cache(
                 req.source,
@@ -201,8 +199,10 @@ class AVOrchestrator:
         if self._settings.demo_only_mode and not self._demo_cache.has_video(req.video_id):
             raise DemoOnlyRestrictedError()
 
-        known_duration = self._known_durations.get(f"{req.source}:{req.video_id}")
+        duration_key = f"{req.source}:{req.video_id}"
+        known_duration = self._known_durations.get(duration_key)
         if known_duration is not None:
+            self._known_durations.move_to_end(duration_key)
             max_allowed = min(known_duration + _DURATION_SLACK_SEC, _MAX_DURATION_CEIL_SEC)
             if req.timestamp_sec > max_allowed:
                 raise InvalidVideoError(

@@ -11,6 +11,9 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"AIza[0-9A-Za-z_-]{20,}"),
     re.compile(r"(?i)Bearer\s+\S+"),
     re.compile(r"(?i)cookies?=\S+"),
+    re.compile(r"(?<=://)[^/\s:@]+:[^/\s@]+(?=@)"),
+    re.compile(r"(?i)cookie:\s*[^\r\n]+"),
+    re.compile(r"(?i)\b(?:sig|lsig|pot|ip)=[^&\s]+"),
 )
 
 
@@ -47,11 +50,22 @@ class SecretRedactionFilter(logging.Filter):
             record.args = ()
         elif isinstance(record.msg, str):
             record.msg = self.redact(record.msg)
+        if record.exc_info and not record.exc_text:
+            try:
+                record.exc_text = logging.Formatter().formatException(record.exc_info)
+            except Exception:  # noqa: BLE001
+                record.exc_text = None
+            else:
+                record.exc_info = None
+        if record.exc_text:
+            record.exc_text = self.redact(record.exc_text)
+        if record.stack_info:
+            record.stack_info = self.redact(record.stack_info)
         return True
 
 
 def configure_logging(level: str = "INFO", secrets: Iterable[str] = ()) -> None:
-    """Configure root logging with secret redaction filter installed."""
+    """Configure root and uvicorn logging with secret redaction filter installed."""
     numeric_level = getattr(logging, (level or "INFO").upper(), logging.INFO)
     redaction_filter = SecretRedactionFilter(secrets=secrets)
 
@@ -67,8 +81,19 @@ def configure_logging(level: str = "INFO", secrets: Iterable[str] = ()) -> None:
 
     for handler in root_logger.handlers:
         handler.setLevel(numeric_level)
-        # Avoid stacking duplicate filters on repeated configure_logging calls
-        handler.filters = [
-            existing for existing in handler.filters if not isinstance(existing, SecretRedactionFilter)
-        ]
-        handler.addFilter(redaction_filter)
+
+    target_loggers = (
+        root_logger,
+        logging.getLogger("uvicorn"),
+        logging.getLogger("uvicorn.error"),
+        logging.getLogger("uvicorn.access"),
+    )
+    for target_logger in target_loggers:
+        for handler in target_logger.handlers:
+            # Avoid stacking duplicate filters on repeated configure_logging calls
+            handler.filters = [
+                existing
+                for existing in handler.filters
+                if not isinstance(existing, SecretRedactionFilter)
+            ]
+            handler.addFilter(redaction_filter)

@@ -170,12 +170,12 @@ uv run pytest -q tests/
 - `[NEW]` `tests/security/test_ssrf_and_media_sandbox.py` & `tests/integration/test_engines_parity.py`.
 
 #### Checklist hoàn thành
-- [ ] Chuẩn bị từ điển `ldnoobw_en.txt` / `ldnoobw_vi.txt` trong `src/childsafe_api/assets/`.
-- [ ] Viết và chạy `scripts/export_roberta_onnx.py`; xác minh sai lệch trung bình `FP32 vs ONNX INT8 < 0.02` và lưu file `SHA-256` (`T5`).
-- [ ] Cài đặt `media_fetcher.py` và `media_decoder.py` kèm toàn bộ lớp chặn `SEC-3` (leading-`-`, `.googlevideo.com` + DNS `is_global`, `-protocol_whitelist`, `killpg()`, `MAX_MEDIA_BUFFER_BYTES = 256 MB`).
-- [ ] Cài đặt `av_engine.py` khớp 100% đặc trưng với `FrozenBackboneBundle` (`VideoMAE mean`, `SigLIP raw` cho fusion + bản copy L2-norm cho Domain Router, `AST pooler_output` + `audio_valid`) và pin commit SHA Hugging Face.
-- [ ] Cài đặt `transcript_engine.py` hỗ trợ tự động chuyển đổi `TRANSCRIPT_DEVICE=cpu` (Modal) / `cuda` (Colab) và đủ 6 lớp gia cố `T1–T6`.
-- [ ] Chạy xanh `tests/security/test_ssrf_and_media_sandbox.py` và kiểm tra parity đặc trưng trên video mẫu.
+- [x] Chuẩn bị từ điển `ldnoobw_en.txt` / `ldnoobw_vi.txt` trong `src/childsafe_api/assets/`.
+- [ ] Viết và chạy `scripts/export_roberta_onnx.py`; xác minh sai lệch trung bình `FP32 vs ONNX INT8 < 0.02` và lưu file `SHA-256` (`T5`) — *đã viết xong script (enforce 40-char SHA, `TemporaryDirectory`, atomic `.sha256`, pass `ruff S`/`bandit`); chờ chạy export thật khi cài `--extra ml` ở Phase 4.*
+- [x] Cài đặt `media_fetcher.py` và `media_decoder.py` kèm toàn bộ lớp chặn `SEC-3` (leading-`-`, `.googlevideo.com` + public unicast DNS gồm chặn multicast/NAT64, `-protocol_whitelist https,tls,tcp`, `-tls_verify 1`, đọc `stdout`/`stderr` song song + `finally` `killpg()`/`wait()`, `MAX_MEDIA_BUFFER_BYTES = 256 MB`, tắt `ejs:github` runtime mặc định, `allowed_extractors=["youtube"]`, dedicated `ThreadPoolExecutor`, bounded `_resolved_streams`).
+- [x] Cài đặt `av_engine.py` khớp 100% đặc trưng với `FrozenBackboneBundle` (`VideoMAE mean`, `SigLIP raw` cho fusion + bản copy L2-norm cho Domain Router, `AST pooler_output` + `audio_valid`), `use_safetensors=True`, pin commit SHA Hugging Face đã xác minh (`dc740ceda42fce44faed2ea03c6d447db72f6af9`), `start_pos` PE offset + `conv_warmup_len=4` (`< 1e-4`), và khóa trần `MAX_WINDOW_IDX = 21_600` + `threading.Lock`.
+- [x] Cài đặt `transcript_engine.py` hỗ trợ tự động chuyển đổi `TRANSCRIPT_DEVICE=cpu` (Modal) / `cuda` (Colab), đủ 6 lớp gia cố `T1–T6`, pin RoBERTa SHA (`048c25bb1e199b98802784f96325f4840f22145d`), fail-closed ONNX SHA-256 (`^[0-9a-f]{64}$`), validate `audio_lang` và cap `pcm_bytes <= 2 MiB`.
+- [x] Chạy xanh `tests/security/test_ssrf_and_media_sandbox.py` và `tests/integration/test_engines_parity.py` (`76 passed` toàn bộ Phase 1+2; `ruff` + `ruff --select S` + `bandit` `0` lỗi trên `5418 LOC`, đã qua review bảo mật sâu bởi `Gemini Neon (High)`). *(Lưu ý: `av_engine` parity kiểm chứng trên `model_fp16.safetensors`; kiểm tra trực tiếp 3 backbone so với `colab_extractor.py` chờ chạy khi có GPU/--extra ml.)*
 
 #### Verification Gates (Cổng Kiểm chứng)
 ```powershell

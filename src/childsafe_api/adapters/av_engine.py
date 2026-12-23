@@ -1,0 +1,558 @@
+"""Real Causal Audio-Visual inference engine (ADR-004, ADR-005).
+
+Lazy-imports `torch`, `transformers`, and `safetensors.torch` so this module
+imports cleanly in API-only and unit-test environments without the `ml` extra.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from childsafe_api.domain.models import (
+    AVInferenceOutput,
+    DomainType,
+    FeatureEntry,
+    LabelName,
+    SourceMode,
+)
+
+# Pinned Hugging Face model identifiers and commit SHA constants.
+# Update these SHA constants together whenever upgrading backbone checkpoints.
+DEFAULT_VIDEOMAE_MODEL_ID = "MCG-NJU/videomae-base"
+DEFAULT_VIDEOMAE_REVISION = "dc740ceda42fce44faed2ea03c6d447db72f6af9"
+
+DEFAULT_SIGLIP_MODEL_ID = "google/siglip-base-patch16-224"
+DEFAULT_SIGLIP_REVISION = "7fd15f0689c79d79e38b1c2e2e2370a7bf2761ed"
+
+DEFAULT_AST_MODEL_ID = "MIT/ast-finetuned-audioset-10-10-0.4593"
+DEFAULT_AST_REVISION = "f826b80d28226b62986cc218e5cec390b1096902"
+
+NUM_VIDEOMAE_FRAMES = 16
+FRAME_HEIGHT = 224
+FRAME_WIDTH = 224
+FRAME_CHANNELS = 3
+AUDIO_SAMPLE_RATE = 16_000
+BACKBONE_DIM = 768
+EXPECTED_RGB_BYTES = NUM_VIDEOMAE_FRAMES * FRAME_HEIGHT * FRAME_WIDTH * FRAME_CHANNELS
+EXPECTED_FEATURE_BYTES = BACKBONE_DIM * 3 * 2  # 3 * 768 float16 = 4608 bytes
+MAX_WINDOW_IDX = 21_600  # 12h video at 2s/window
+SIGLIP_N_CLIP_4_INDICES: tuple[int, ...] = (2, 6, 10, 14)
+DEFAULT_MAX_HISTORY = 8
+_POS_ENC_LOCK = threading.Lock()
+DEFAULT_LABEL_ORDER: tuple[str, ...] = (
+    LabelName.VIOLENCE.value,
+    LabelName.DISTURBING.value,
+    LabelName.NSFW.value,
+)
+
+
+@dataclass(frozen=True)
+class CalibrationParams:
+    """Loaded temperature scaling parameters from calibration.json."""
+
+    temperatures: dict[str, float]
+
+    @classmethod
+    def from_json(cls, path: Path) -> CalibrationParams:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        temps = payload.get("temperature", {})
+        return cls(
+            temperatures={
+                label: max(1e-4, float(temps.get(label, 1.0))) for label in DEFAULT_LABEL_ORDER
+            }
+        )
+
+
+def _apply_positional_encoding_with_offset(
+    pos_enc: Any,
+    x: Any,
+    start_pos: int,
+) -> Any:
+    """Add sinusoidal positional encoding starting at `start_pos` instead of 0 (ADR-004)."""
+    if start_pos < 0:
+        raise ValueError(f"start_pos must be >= 0, got {start_pos}")
+    if start_pos > MAX_WINDOW_IDX:
+        raise ValueError(f"start_pos exceeds MAX_WINDOW_IDX ({MAX_WINDOW_IDX}), got {start_pos}")
+    seq_len = int(x.shape[1])
+    needed = start_pos + seq_len
+    if needed > MAX_WINDOW_IDX:
+        raise ValueError(
+            f"start_pos + seq_len ({needed}) exceeds MAX_WINDOW_IDX ({MAX_WINDOW_IDX})"
+        )
+    if needed > int(pos_enc.pe.shape[1]):
+        with _POS_ENC_LOCK:
+            if needed > int(pos_enc.pe.shape[1]):
+                new_len = min(MAX_WINDOW_IDX, max(needed, int(pos_enc.pe.shape[1]) * 2))
+                pos_enc.pe = pos_enc._build_pe(new_len, pos_enc.d_model, device=x.device)
+    pe_slice = pos_enc.pe[:, start_pos:needed, :].to(dtype=x.dtype, device=x.device)
+    return x + pe_slice
+
+
+def _right_pad_tensor(tensor: Any, target_len: int, value: float | bool = 0) -> Any:
+    """Right-pad a (B, T, ...) tensor along dim=1 up to `target_len`."""
+    import torch.nn.functional as F
+
+    seq_len = int(tensor.shape[1])
+    if seq_len >= target_len:
+        return tensor
+    pad_len = target_len - seq_len
+    # F.pad expects pairs from the last dimension backwards.
+    pad_spec = [0] * ((tensor.ndim - 2) * 2) + [0, pad_len]
+    return F.pad(tensor, tuple(pad_spec), value=value)
+
+
+def forward_causal_with_start_pos(
+    model: Any,
+    v_dyn: Any,
+    v_stat: Any,
+    audio: Any,
+    seq_mask: Any,
+    audio_valid: Any,
+    start_pos: int = 0,
+    max_history: int = DEFAULT_MAX_HISTORY,
+    *,
+    min_context_len: int = DEFAULT_MAX_HISTORY,
+    conv_warmup_len: int = 0,
+    return_features: bool = False,
+) -> Any:
+    """Run causal fusion forward with absolute `start_pos` PE offset and right-padding (ADR-004).
+
+    Offsets `SinusoidalPositionalEncoding` by `start_pos` (fixing the Phase 0 Spike 2
+    drift where max logit error dropped from 4.49 to 0.50) and right-pads sequences
+    shorter than `min_context_len` with `seq_mask = False` for exact parity.
+
+    If `conv_warmup_len > 0` and the caller passed extra leading history beyond
+    `max_history`, those extra tokens warm up the causal convolutions and remain
+    naturally masked out of the local attention band by `max_history`.
+    """
+    import torch
+
+    if max_history < 1:
+        raise ValueError(f"max_history must be >= 1, got {max_history}")
+    if conv_warmup_len < 0:
+        raise ValueError(f"conv_warmup_len must be >= 0, got {conv_warmup_len}")
+    if start_pos < 0 or start_pos > MAX_WINDOW_IDX:
+        raise ValueError(f"start_pos must be in [0, {MAX_WINDOW_IDX}], got {start_pos}")
+
+    orig_len = int(v_dyn.shape[1])
+    if orig_len == 0:
+        raise ValueError("Input sequence length must be >= 1")
+
+    pad_target = max(orig_len, min_context_len)
+    if orig_len < pad_target:
+        v_dyn_p = _right_pad_tensor(v_dyn, pad_target, value=0.0)
+        v_stat_p = _right_pad_tensor(v_stat, pad_target, value=0.0)
+        audio_p = _right_pad_tensor(audio, pad_target, value=0.0)
+        seq_mask_p = _right_pad_tensor(seq_mask.to(dtype=torch.bool), pad_target, value=False)
+        audio_valid_p = _right_pad_tensor(audio_valid.to(dtype=torch.bool), pad_target, value=False)
+    else:
+        v_dyn_p = v_dyn
+        v_stat_p = v_stat
+        audio_p = audio
+        seq_mask_p = seq_mask.to(dtype=torch.bool)
+        audio_valid_p = audio_valid.to(dtype=torch.bool)
+
+    seq_v = seq_mask_p.to(dtype=torch.bool)
+    aud_v = audio_valid_p.to(dtype=torch.bool) & seq_v
+
+    vd_n = model._regularize_features(model.norm_vdyn(v_dyn_p))
+    vs_n = model._regularize_features(model.norm_vstat(v_stat_p))
+    v_cat = torch.cat([vd_n, vs_n], dim=-1) * seq_v.unsqueeze(-1).to(dtype=vd_n.dtype)
+
+    a_norm = model._regularize_features(model.norm_audio(audio_p))
+    aud_f = aud_v.unsqueeze(-1).to(dtype=a_norm.dtype)
+    missing_tok = model.missing_audio_emb.to(dtype=a_norm.dtype)
+    a_clean = (a_norm * aud_f + missing_tok * (1.0 - aud_f)) * seq_v.unsqueeze(-1).to(
+        dtype=a_norm.dtype
+    )
+
+    h_v = model.proj_drop(model.proj_act(model.visual_proj(v_cat)))
+    h_a = model.proj_drop(model.proj_act(model.audio_proj(a_clean)))
+
+    h_v = _apply_positional_encoding_with_offset(model.pos_enc, h_v, start_pos=start_pos)
+    h_a = _apply_positional_encoding_with_offset(model.pos_enc, h_a, start_pos=start_pos)
+    h_v = h_v * seq_v.unsqueeze(-1).to(dtype=h_v.dtype)
+    h_a = h_a * seq_v.unsqueeze(-1).to(dtype=h_a.dtype)
+
+    out_v = model.cross_a_to_v(h_v, h_a, query_valid=seq_v, kv_valid=aud_v, max_history=max_history)
+    out_a = model.cross_v_to_a(h_a, h_v, query_valid=seq_v, kv_valid=seq_v, max_history=max_history)
+
+    fused = torch.cat([out_v, out_a], dim=-1)
+    temporal = model.temporal_drop(
+        model.temporal_act(model.temporal_conv(model.temporal_norm(fused)))
+    )
+    fused = (fused + temporal) * seq_v.unsqueeze(-1).to(dtype=fused.dtype)
+    logits = model.classifier(fused)
+
+    if orig_len < pad_target:
+        logits = logits[:, :orig_len, :]
+        fused = fused[:, :orig_len, :]
+
+    if return_features:
+        return logits, fused
+    return logits
+
+
+def _sigmoid(x: float) -> float:
+    clamped = max(-60.0, min(60.0, x))
+    return 1.0 / (1.0 + math.exp(-clamped))
+
+
+def _l2_normalize_np(vec: np.ndarray) -> np.ndarray:
+    norm = float(np.linalg.norm(vec))
+    if norm <= 1e-12:
+        return np.zeros_like(vec, dtype=np.float32)
+    return (vec / norm).astype(np.float32)
+
+
+def _unpack_feature_entry_np(entry: FeatureEntry) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Unpack 4608B FP16 FeatureEntry vector into (v_dyn, v_stat, audio) float32 slices."""
+    if len(entry.vector_fp16) != EXPECTED_FEATURE_BYTES:
+        raise ValueError(
+            f"FeatureEntry.vector_fp16 must be {EXPECTED_FEATURE_BYTES} bytes, "
+            f"got {len(entry.vector_fp16)}"
+        )
+    arr = np.frombuffer(entry.vector_fp16, dtype=np.float16).astype(np.float32)
+    v_dyn = arr[:BACKBONE_DIM]
+    v_stat = arr[BACKBONE_DIM : BACKBONE_DIM * 2]
+    audio = arr[BACKBONE_DIM * 2 : BACKBONE_DIM * 3]
+    return v_dyn, v_stat, audio
+
+
+def _pack_feature_entry(
+    v_dyn: np.ndarray,
+    v_stat: np.ndarray,
+    audio: np.ndarray,
+    audio_valid: bool,
+    window_idx: int,
+) -> FeatureEntry:
+    """Pack (v_dyn, v_stat, audio) into exact 4608B FP16 vector + audio_valid byte."""
+    concat = np.concatenate([v_dyn, v_stat, audio], axis=0).astype(np.float16)
+    return FeatureEntry(
+        vector_fp16=concat.tobytes(),
+        audio_valid=audio_valid,
+        window_idx=window_idx,
+    )
+
+
+class CausalFusionAVEngine:
+    """Production AVInferenceEngine combining VideoMAE, SigLIP, AST, and Causal Fusion."""
+
+    def __init__(
+        self,
+        weights_path: Path,
+        model_config_path: Path,
+        calibration_path: Path,
+        *,
+        device: str = "cuda",
+        max_history: int = DEFAULT_MAX_HISTORY,
+        conv_warmup_len: int = 0,
+        videomae_model_id: str = DEFAULT_VIDEOMAE_MODEL_ID,
+        videomae_revision: str = DEFAULT_VIDEOMAE_REVISION,
+        siglip_model_id: str = DEFAULT_SIGLIP_MODEL_ID,
+        siglip_revision: str = DEFAULT_SIGLIP_REVISION,
+        ast_model_id: str = DEFAULT_AST_MODEL_ID,
+        ast_revision: str = DEFAULT_AST_REVISION,
+        model_version: str = "causal_fusion_v3",
+    ) -> None:
+        self._weights_path = Path(weights_path)
+        self._model_config_path = Path(model_config_path)
+        self._calibration_path = Path(calibration_path)
+        self._requested_device = device
+        self._max_history = max_history
+        self._conv_warmup_len = conv_warmup_len
+
+        self._videomae_model_id = videomae_model_id
+        self._videomae_revision = videomae_revision
+        self._siglip_model_id = siglip_model_id
+        self._siglip_revision = siglip_revision
+        self._ast_model_id = ast_model_id
+        self._ast_revision = ast_revision
+        self._model_version = model_version
+
+        self._is_ready = False
+        self._device: Any = None
+        self._dtype: Any = None
+        self._calibration: CalibrationParams | None = None
+        self._fusion_model: Any = None
+        self._vmae_proc: Any = None
+        self._vmae: Any = None
+        self._stat_proc: Any = None
+        self._stat_model: Any = None
+        self._ast_proc: Any = None
+        self._ast: Any = None
+
+    @property
+    def is_ready(self) -> bool:
+        return self._is_ready
+
+    def load(self) -> None:
+        """Load pinned HF backbones and SafeTensors fusion weights (never pickle/torch.load)."""
+        import torch
+        from safetensors.torch import load_file as safetensors_load_file
+        from scripts.training.causal_fusion_model import (
+            CausalMultimodalClassifier,
+            ModelConfig,
+        )
+        from transformers import (
+            ASTFeatureExtractor,
+            ASTModel,
+            AutoImageProcessor,
+            AutoModel,
+            VideoMAEImageProcessor,
+            VideoMAEModel,
+        )
+
+        use_cuda = self._requested_device.startswith("cuda") and torch.cuda.is_available()
+        self._device = torch.device(self._requested_device if use_cuda else "cpu")
+        self._dtype = torch.float16 if self._device.type == "cuda" else torch.float32
+
+        self._calibration = CalibrationParams.from_json(self._calibration_path)
+        cfg_dict = json.loads(self._model_config_path.read_text(encoding="utf-8"))
+        model_cfg = ModelConfig(**cfg_dict)
+        fusion = CausalMultimodalClassifier(model_cfg)
+
+        state_dict = safetensors_load_file(str(self._weights_path), device="cpu")
+        fusion.load_state_dict(state_dict, strict=True)
+        self._fusion_model = fusion.to(self._device, dtype=self._dtype).eval()
+
+        self._vmae_proc = VideoMAEImageProcessor.from_pretrained(
+            self._videomae_model_id,
+            revision=self._videomae_revision,
+            trust_remote_code=False,
+        )
+        self._vmae = (
+            VideoMAEModel.from_pretrained(
+                self._videomae_model_id,
+                revision=self._videomae_revision,
+                trust_remote_code=False,
+                use_safetensors=True,
+            )
+            .to(self._device, dtype=self._dtype)
+            .eval()
+        )
+
+        self._stat_proc = AutoImageProcessor.from_pretrained(
+            self._siglip_model_id,
+            revision=self._siglip_revision,
+            trust_remote_code=False,
+        )
+        self._stat_model = (
+            AutoModel.from_pretrained(
+                self._siglip_model_id,
+                revision=self._siglip_revision,
+                trust_remote_code=False,
+                use_safetensors=True,
+            )
+            .to(self._device, dtype=self._dtype)
+            .eval()
+        )
+
+        self._ast_proc = ASTFeatureExtractor.from_pretrained(
+            self._ast_model_id,
+            revision=self._ast_revision,
+            trust_remote_code=False,
+        )
+        self._ast = (
+            ASTModel.from_pretrained(
+                self._ast_model_id,
+                revision=self._ast_revision,
+                trust_remote_code=False,
+                use_safetensors=True,
+            )
+            .to(self._device, dtype=self._dtype)
+            .eval()
+        )
+
+    def warmup(self, iterations: int = 5) -> None:
+        """Run dummy forward passes to warm up CUDA kernels before marking ready."""
+        import torch
+
+        if self._fusion_model is None or self._device is None or self._dtype is None:
+            self.load()
+
+        dummy_dyn = torch.zeros((1, self._max_history, BACKBONE_DIM), device=self._device, dtype=self._dtype)
+        dummy_stat = torch.zeros((1, self._max_history, BACKBONE_DIM), device=self._device, dtype=self._dtype)
+        dummy_aud = torch.zeros((1, self._max_history, BACKBONE_DIM), device=self._device, dtype=self._dtype)
+        dummy_seq = torch.ones((1, self._max_history), device=self._device, dtype=torch.bool)
+        dummy_aud_v = torch.ones((1, self._max_history), device=self._device, dtype=torch.bool)
+
+        with torch.inference_mode():
+            for _ in range(max(1, iterations)):
+                forward_causal_with_start_pos(
+                    self._fusion_model,
+                    dummy_dyn,
+                    dummy_stat,
+                    dummy_aud,
+                    dummy_seq,
+                    dummy_aud_v,
+                    start_pos=0,
+                    max_history=self._max_history,
+                )
+            if self._device.type == "cuda":
+                torch.cuda.synchronize(self._device)
+
+        self._is_ready = True
+
+    def _encode_videomae(self, frames_uint8: np.ndarray) -> np.ndarray:
+        """Encode (16, 224, 224, 3) uint8 clip -> raw (768,) float32."""
+        import torch
+
+        with torch.inference_mode():
+            inputs = self._vmae_proc([list(frames_uint8)], return_tensors="pt")
+            pixel_values = inputs["pixel_values"].to(self._device, dtype=self._dtype, non_blocking=True)
+            out = self._vmae(pixel_values=pixel_values)
+            feat = out.last_hidden_state.mean(dim=1)[0]
+            return feat.to(dtype=torch.float32).cpu().numpy()
+
+    def _encode_siglip(self, frames_uint8: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Encode N_CLIP=4 frames (2, 6, 10, 14) -> (raw (768,), l2_norm (768,)) float32."""
+        import torch
+
+        selected = frames_uint8[list(SIGLIP_N_CLIP_4_INDICES), :, :, :]
+        flat_imgs = list(selected)
+        with torch.inference_mode():
+            inputs = self._stat_proc(images=flat_imgs, return_tensors="pt")
+            pixel_values = inputs["pixel_values"].to(self._device, dtype=self._dtype, non_blocking=True)
+            emb_out = self._stat_model.get_image_features(pixel_values=pixel_values)
+            if isinstance(emb_out, torch.Tensor):
+                emb = emb_out
+            elif getattr(emb_out, "pooler_output", None) is not None:
+                emb = emb_out.pooler_output
+            else:
+                emb = emb_out.last_hidden_state.mean(dim=1)
+            raw = emb.mean(dim=0).to(dtype=torch.float32).cpu().numpy()
+        return raw, _l2_normalize_np(raw)
+
+    def _encode_ast(self, pcm_f32: np.ndarray, audio_valid: bool) -> tuple[np.ndarray, bool]:
+        """Encode 16 kHz mono f32le waveform -> (raw (768,), effective_audio_valid)."""
+        import torch
+
+        if not audio_valid or pcm_f32.size == 0 or float(np.max(np.abs(pcm_f32))) < 1e-6:
+            return np.zeros((BACKBONE_DIM,), dtype=np.float32), False
+
+        with torch.inference_mode():
+            inputs = self._ast_proc([pcm_f32], sampling_rate=AUDIO_SAMPLE_RATE, return_tensors="pt")
+            input_values = inputs["input_values"].to(self._device, dtype=self._dtype, non_blocking=True)
+            ast_out = self._ast(input_values=input_values)
+            pooled = (
+                ast_out.pooler_output[0]
+                if getattr(ast_out, "pooler_output", None) is not None
+                else ast_out.last_hidden_state[0, 0, :]
+            )
+            return pooled.to(dtype=torch.float32).cpu().numpy(), True
+
+    def _extract_window_features(
+        self,
+        item: dict[str, Any],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool, int]:
+        """Extract or reuse per-window (v_dyn, v_stat_raw, v_stat_l2, audio, audio_valid, window_idx)."""
+        window_idx = int(item.get("window_idx", 0))
+        cached_entry: FeatureEntry | None = item.get("feature_entry")
+        if cached_entry is not None:
+            v_dyn, v_stat_raw, audio = _unpack_feature_entry_np(cached_entry)
+            return v_dyn, v_stat_raw, _l2_normalize_np(v_stat_raw), audio, cached_entry.audio_valid, window_idx
+
+        rgb_bytes: bytes = item["rgb_bytes"]
+        if len(rgb_bytes) != EXPECTED_RGB_BYTES:
+            raise ValueError(
+                f"rgb_bytes must be {EXPECTED_RGB_BYTES} bytes, got {len(rgb_bytes)}"
+            )
+        frames = np.frombuffer(rgb_bytes, dtype=np.uint8).reshape(
+            NUM_VIDEOMAE_FRAMES, FRAME_HEIGHT, FRAME_WIDTH, FRAME_CHANNELS
+        )
+        pcm_bytes: bytes = item.get("pcm_bytes", b"")
+        audio_valid_in = bool(item.get("audio_valid", bool(pcm_bytes)))
+        pcm = np.frombuffer(pcm_bytes, dtype=np.float32) if pcm_bytes else np.empty((0,), dtype=np.float32)
+
+        v_dyn = self._encode_videomae(frames)
+        v_stat_raw, v_stat_l2 = self._encode_siglip(frames)
+        audio, effective_audio_valid = self._encode_ast(pcm, audio_valid_in)
+        return v_dyn, v_stat_raw, v_stat_l2, audio, effective_audio_valid, window_idx
+
+    def _infer_single_sync(self, item: dict[str, Any]) -> AVInferenceOutput:
+        import torch
+
+        if self._fusion_model is None or self._calibration is None:
+            raise RuntimeError("CausalFusionAVEngine is not loaded. Call load()/warmup() first.")
+
+        v_dyn, v_stat_raw, _v_stat_l2, audio, audio_valid, window_idx = self._extract_window_features(item)
+        history: list[FeatureEntry] = list(item.get("history", ()))
+
+        total_keep = self._max_history + self._conv_warmup_len
+        if len(history) >= total_keep:
+            history = history[-(total_keep - 1) :]
+
+        seq_dyn: list[np.ndarray] = []
+        seq_stat: list[np.ndarray] = []
+        seq_aud: list[np.ndarray] = []
+        seq_aud_valid: list[bool] = []
+        for entry in history:
+            h_dyn, h_stat, h_aud = _unpack_feature_entry_np(entry)
+            seq_dyn.append(h_dyn)
+            seq_stat.append(h_stat)
+            seq_aud.append(h_aud)
+            seq_aud_valid.append(entry.audio_valid)
+
+        seq_dyn.append(v_dyn)
+        seq_stat.append(v_stat_raw)
+        seq_aud.append(audio)
+        seq_aud_valid.append(audio_valid)
+
+        context_len = len(seq_dyn)
+        start_pos = max(0, window_idx - (context_len - 1))
+
+        t_dyn = torch.tensor(np.stack(seq_dyn, axis=0), device=self._device, dtype=self._dtype).unsqueeze(0)
+        t_stat = torch.tensor(np.stack(seq_stat, axis=0), device=self._device, dtype=self._dtype).unsqueeze(0)
+        t_aud = torch.tensor(np.stack(seq_aud, axis=0), device=self._device, dtype=self._dtype).unsqueeze(0)
+        t_seq_mask = torch.ones((1, context_len), device=self._device, dtype=torch.bool)
+        t_aud_valid = torch.tensor([seq_aud_valid], device=self._device, dtype=torch.bool)
+
+        with torch.inference_mode():
+            logits_seq = forward_causal_with_start_pos(
+                self._fusion_model,
+                t_dyn,
+                t_stat,
+                t_aud,
+                t_seq_mask,
+                t_aud_valid,
+                start_pos=start_pos,
+                max_history=self._max_history,
+                min_context_len=self._max_history,
+                conv_warmup_len=self._conv_warmup_len,
+            )
+            last_logits = logits_seq[0, -1, :].to(dtype=torch.float32).cpu().tolist()
+
+        logits_map = {
+            label: float(last_logits[idx]) for idx, label in enumerate(DEFAULT_LABEL_ORDER)
+        }
+        probs_map = {
+            label: _sigmoid(logits_map[label] / self._calibration.temperatures[label])
+            for label in DEFAULT_LABEL_ORDER
+        }
+        entry_out = _pack_feature_entry(v_dyn, v_stat_raw, audio, audio_valid, window_idx)
+        domain = item.get("domain", DomainType.LIVE_ACTION)
+        if not isinstance(domain, DomainType):
+            domain = DomainType(str(domain))
+
+        return AVInferenceOutput(
+            logits=logits_map,
+            probs=probs_map,
+            domain=domain,
+            context_len=context_len,
+            feature_entry=entry_out,
+            source_mode=SourceMode.LIVE,
+            model_version=self._model_version,
+        )
+
+    async def infer_batch(self, items: list[dict[str, Any]]) -> list[AVInferenceOutput]:
+        """Run inference for a batch of windows off the asyncio event loop."""
+        return await asyncio.to_thread(lambda: [self._infer_single_sync(item) for item in items])

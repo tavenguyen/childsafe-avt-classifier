@@ -1,0 +1,55 @@
+# Source: LDNOOBW Vietnamese curated subset
+# ChildSafe AVT Vietnamese profanity filter lexicon (lowercase, one term per line).
+# Common profanity terms used for child-safe audio beep filtering.
+
+ba may
+bo may
+buoi
+cac
+chich
+cho chet
+chui the
+con cho
+con di
+con me may
+cuc cut
+cut
+dan don
+de tien
+di me
+di me may
+dit
+dit con me
+dit me
+dit me may
+dkm
+dm
+dmm
+du
+du ma
+du me
+giao cau
+ham loz
+khon nan
+l0n
+lon
+loz
+mat day
+me kiep
+me may
+ngu si
+oc cho
+phe vat
+ranh con
+suc vat
+thang cho
+thang dien
+thang ngu
+tinh trung
+vai
+vai cac
+vai lon
+vcl
+vl
+vlon
+xao lon
