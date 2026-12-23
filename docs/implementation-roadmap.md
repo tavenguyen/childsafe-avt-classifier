@@ -246,6 +246,7 @@ uv run pytest -q tests/security/test_ssrf_and_media_sandbox.py tests/integration
 - `[MODIFY]` `extension/`: gắn URL Modal cố định làm `DEFAULT_BACKEND_URL`.
 
 #### Checklist hoàn thành
+*(Đã dựng xong mã nguồn Phase 4: `deploy/modal_app.py`, `scripts/prepare_demo_cache.py`, `notebooks/colab_backend_server.ipynb` — pass `ruff`, `ruff --select S`, `bandit` và JSON/AST; các mục dưới đây chờ thao tác tài khoản cloud thật của bạn trước khi tick `[x]`.)*
 - [ ] Tạo Modal Secret `childsafe-secrets` (`CHILDSAFE_SAFE_BROWSING_API_KEY`, `CHILDSAFE_SERVER_SALT`, `CHILDSAFE_ALLOWED_EXTENSION_ID`, `CHILDSAFE_DEMO_ONLY_MODE=false`, `CHILDSAFE_DEMO_ACCESS_CODE=""`).
 - [ ] Đặt **Hard Spending Limit `$30`** và cảnh báo tại `$15`, `$25` trên Modal Dashboard `[SEC-1]`.
 - [ ] Upload Pre-cached Demo Pack (4–6 video mẫu) lên Modal Volume `/demo-cache` và Google Drive.

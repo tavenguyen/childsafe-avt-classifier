@@ -1,0 +1,345 @@
+"""Modal T4 deployment entrypoint for the ChildSafe AVT Classifier backend (Phase 4).
+
+Provisions a single-container (`max_containers=1`) NVIDIA T4 GPU service hosting:
+- `CausalFusionAVEngine` (VideoMAE + SigLIP + AST + Causal Fusion FP16) warmed up
+  synchronously during `@modal.enter()` so `/readyz` opens (`200 OK`) early.
+- `HybridTranscriptEngine` (`faster-whisper` small + RoBERTa ONNX INT8 on CPU)
+  loaded on a background daemon thread with strict SHA-256 verification.
+- `YtDlpMediaFetcher`, `FfmpegMediaDecoder`, `LocalDemoCache`, `MemoryStateStore`,
+  and `HybridUrlChecker` wired into `childsafe_api.main.create_app(...)`.
+
+Provisioning commands (replace placeholder values; never commit real secrets):
+
+    modal secret create childsafe-secrets \\
+      CHILDSAFE_ENV=production \\
+      CHILDSAFE_SERVER_SALT=<32-byte-random-hex> \\
+      CHILDSAFE_ALLOWED_EXTENSION_ID=<chrome-extension-id> \\
+      CHILDSAFE_DEMO_ACCESS_CODE=<optional-demo-code> \\
+      CHILDSAFE_SAFE_BROWSING_API_KEY=<optional-gsb-api-key> \\
+      CHILDSAFE_YTDLP_COOKIES_B64=<optional-base64-cookies-txt> \\
+      CHILDSAFE_YTDLP_PROXY_URL=<optional-https-or-socks5-proxy-url> \\
+      CHILDSAFE_ROBERTA_ONNX_PATH=/demo-cache/models/roberta_toxicity_int8.onnx \\
+      CHILDSAFE_ROBERTA_ONNX_SHA256=<64-char-lowercase-sha256-hex>
+
+    modal deploy deploy/modal_app.py
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import threading
+from pathlib import Path
+from typing import Any
+
+import modal
+
+logger = logging.getLogger(__name__)
+
+_APP_ROOT = Path("/app")
+_MODEL_DIR = _APP_ROOT / "runs" / "causal_fusion_v3"
+_MODEL_WEIGHTS_PATH = _MODEL_DIR / "model_fp16.safetensors"
+_MODEL_CONFIG_PATH = _MODEL_DIR / "model_config.json"
+_CALIBRATION_PATH = _MODEL_DIR / "calibration.json"
+_BLOCKLIST_PATH = _APP_ROOT / "src" / "childsafe_api" / "assets" / "blocklist_longtail.txt"
+_DEMO_CACHE_MOUNT = Path("/demo-cache")
+
+# Pinned 40-char Hugging Face commit SHAs matching:
+# - src/childsafe_api/adapters/av_engine.py
+# - src/childsafe_api/adapters/transcript_engine.py
+# Update these together with the adapter constants when upgrading checkpoints.
+_PINNED_VIDEOMAE_MODEL_ID = "MCG-NJU/videomae-base"
+_PINNED_VIDEOMAE_REVISION = "dc740ceda42fce44faed2ea03c6d447db72f6af9"
+
+_PINNED_SIGLIP_MODEL_ID = "google/siglip-base-patch16-224"
+_PINNED_SIGLIP_REVISION = "7fd15f0689c79d79e38b1c2e2e2370a7bf2761ed"
+
+_PINNED_AST_MODEL_ID = "MIT/ast-finetuned-audioset-10-10-0.4593"
+_PINNED_AST_REVISION = "f826b80d28226b62986cc218e5cec390b1096902"
+
+_PINNED_ROBERTA_MODEL_ID = "s-nlp/roberta_toxicity_classifier"
+_PINNED_ROBERTA_REVISION = "048c25bb1e199b98802784f96325f4840f22145d"
+
+_LOCAL_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _bake_hf_weights() -> None:
+    """Download pinned Hugging Face backbones into the container image layer."""
+    from transformers import (
+        ASTFeatureExtractor,
+        ASTModel,
+        AutoImageProcessor,
+        AutoModel,
+        AutoTokenizer,
+        VideoMAEImageProcessor,
+        VideoMAEModel,
+    )
+
+    VideoMAEImageProcessor.from_pretrained(
+        _PINNED_VIDEOMAE_MODEL_ID,
+        revision=_PINNED_VIDEOMAE_REVISION,
+        trust_remote_code=False,
+    )
+    VideoMAEModel.from_pretrained(
+        _PINNED_VIDEOMAE_MODEL_ID,
+        revision=_PINNED_VIDEOMAE_REVISION,
+        trust_remote_code=False,
+        use_safetensors=True,
+    )
+
+    AutoImageProcessor.from_pretrained(
+        _PINNED_SIGLIP_MODEL_ID,
+        revision=_PINNED_SIGLIP_REVISION,
+        trust_remote_code=False,
+    )
+    AutoModel.from_pretrained(
+        _PINNED_SIGLIP_MODEL_ID,
+        revision=_PINNED_SIGLIP_REVISION,
+        trust_remote_code=False,
+        use_safetensors=True,
+    )
+
+    ASTFeatureExtractor.from_pretrained(
+        _PINNED_AST_MODEL_ID,
+        revision=_PINNED_AST_REVISION,
+        trust_remote_code=False,
+    )
+    ASTModel.from_pretrained(
+        _PINNED_AST_MODEL_ID,
+        revision=_PINNED_AST_REVISION,
+        trust_remote_code=False,
+        use_safetensors=True,
+    )
+
+    # Bake the pinned RoBERTa tokenizer used with the SHA-256 verified ONNX INT8 export.
+    AutoTokenizer.from_pretrained(
+        _PINNED_ROBERTA_MODEL_ID,
+        revision=_PINNED_ROBERTA_REVISION,
+        trust_remote_code=False,
+    )
+
+
+app = modal.App("childsafe-avt-backend")
+demo_volume = modal.Volume.from_name("childsafe-demo-cache", create_if_missing=True)
+
+childsafe_image = (
+    modal.Image.debian_slim(python_version="3.11")
+    .apt_install("ffmpeg", "nodejs")
+    .pip_install(
+        "fastapi>=0.115,<1.0",
+        "uvicorn[standard]>=0.32,<1.0",
+        "pydantic>=2.9,<3.0",
+        "pydantic-settings>=2.6,<3.0",
+        "httpx>=0.27,<1.0",
+        "numpy>=1.26,<3.0",
+        "torch>=2.4,<3.0",
+        "safetensors>=0.4.5,<1.0",
+        "transformers>=4.46,<5.0",
+        "yt-dlp>=2024.10.22",
+        "faster-whisper>=1.0.3,<2.0",
+        "onnxruntime>=1.19,<2.0",
+        "optimum>=1.23,<2.0",
+        "Pillow>=10.4,<12.0",
+        "huggingface_hub>=0.26,<1.0",
+    )
+    .env(
+        {
+            "PYTHONPATH": "/app/src:/app",
+            "HF_HOME": "/opt/hf_cache",
+            "HF_HUB_DISABLE_TELEMETRY": "1",
+        }
+    )
+    .run_function(_bake_hf_weights)
+    .add_local_dir(
+        _LOCAL_REPO_ROOT / "src" / "childsafe_api",
+        remote_path="/app/src/childsafe_api",
+    )
+    .add_local_dir(
+        _LOCAL_REPO_ROOT / "scripts" / "training",
+        remote_path="/app/scripts/training",
+    )
+    .add_local_file(
+        _LOCAL_REPO_ROOT / "runs" / "causal_fusion_v3" / "model_fp16.safetensors",
+        remote_path=str(_MODEL_WEIGHTS_PATH),
+    )
+    .add_local_file(
+        _LOCAL_REPO_ROOT / "runs" / "causal_fusion_v3" / "model_config.json",
+        remote_path=str(_MODEL_CONFIG_PATH),
+    )
+    .add_local_file(
+        _LOCAL_REPO_ROOT / "runs" / "causal_fusion_v3" / "calibration.json",
+        remote_path=str(_CALIBRATION_PATH),
+    )
+)
+
+
+@app.cls(
+    image=childsafe_image,
+    gpu="T4",
+    cpu=4.0,
+    memory=12288,
+    max_containers=1,
+    scaledown_window=180,
+    secrets=[modal.Secret.from_name("childsafe-secrets")],
+    volumes={str(_DEMO_CACHE_MOUNT): demo_volume},
+)
+@modal.concurrent(max_inputs=64)
+class ChildSafeBackend:
+    """Single-container Modal T4 service exposing the ChildSafe FastAPI app."""
+
+    _app: Any
+    _av_engine: Any
+    _transcript_engine: Any
+    _transcript_loader_thread: threading.Thread | None
+
+    def _load_transcript_background(self, onnx_path: str, onnx_sha256: str) -> None:
+        """Load faster-whisper small + SHA-256 verified RoBERTa ONNX INT8 off the startup path."""
+        if not onnx_path.strip() or not onnx_sha256.strip():
+            logger.warning(
+                "Transcript engine not loaded: CHILDSAFE_ROBERTA_ONNX_PATH and "
+                "CHILDSAFE_ROBERTA_ONNX_SHA256 must both be set (refusing to bypass SHA-256)."
+            )
+            return
+        try:
+            self._transcript_engine.load()
+            logger.info("Transcript engine ready on CPU (faster-whisper + RoBERTa ONNX INT8)")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Transcript engine failed to load cleanly (%s); AV service remains ready.",
+                type(exc).__name__,
+            )
+
+    @modal.enter()
+    def startup(self) -> None:
+        """Initialize engines, warm up CUDA fusion kernels, and wire FastAPI app."""
+        from childsafe_api.adapters.av_engine import CausalFusionAVEngine
+        from childsafe_api.adapters.demo_cache import LocalDemoCache
+        from childsafe_api.adapters.media_decoder import FfmpegMediaDecoder
+        from childsafe_api.adapters.media_fetcher import YtDlpMediaFetcher
+        from childsafe_api.adapters.memory_store import MemoryStateStore
+        from childsafe_api.adapters.transcript_engine import HybridTranscriptEngine
+        from childsafe_api.adapters.url_checker import HybridUrlChecker
+        from childsafe_api.core.config import Settings
+        from childsafe_api.main import create_app
+
+        os.environ.setdefault("HF_HOME", "/opt/hf_cache")
+
+        cfg = Settings(
+            mock_mode=False,
+            demo_cache_dir=_DEMO_CACHE_MOUNT,
+            transcript_device="cpu",
+            model_dir=_MODEL_DIR,
+            model_weights=_MODEL_WEIGHTS_PATH,
+            model_config_path=_MODEL_CONFIG_PATH,
+            calibration_path=_CALIBRATION_PATH,
+            blocklist_longtail_path=_BLOCKLIST_PATH,
+        )
+
+        # 1. Load and warm up CausalFusionAVEngine on CUDA T4 so /readyz=200 opens early.
+        av_engine = CausalFusionAVEngine(
+            weights_path=cfg.model_weights,
+            model_config_path=cfg.model_config_path,
+            calibration_path=cfg.calibration_path,
+            device="cuda",
+            videomae_model_id=_PINNED_VIDEOMAE_MODEL_ID,
+            videomae_revision=_PINNED_VIDEOMAE_REVISION,
+            siglip_model_id=_PINNED_SIGLIP_MODEL_ID,
+            siglip_revision=_PINNED_SIGLIP_REVISION,
+            ast_model_id=_PINNED_AST_MODEL_ID,
+            ast_revision=_PINNED_AST_REVISION,
+        )
+        av_engine.load()
+        av_engine.warmup(iterations=5)
+        self._av_engine = av_engine
+
+        # 2. Construct HybridTranscriptEngine (CPU) and start background daemon loader.
+        transcript_engine = HybridTranscriptEngine(
+            device="cpu",
+            whisper_model=cfg.whisper_model,
+            roberta_onnx_path=cfg.roberta_onnx_path,
+            roberta_onnx_sha256=cfg.roberta_onnx_sha256,
+            allow_unverified_onnx=False,
+            roberta_model_id=_PINNED_ROBERTA_MODEL_ID,
+            roberta_revision=_PINNED_ROBERTA_REVISION,
+            toxic_beep_threshold=cfg.toxic_beep_threshold,
+            toxic_mute_threshold=cfg.toxic_mute_threshold,
+        )
+        self._transcript_engine = transcript_engine
+        self._transcript_loader_thread = threading.Thread(
+            target=self._load_transcript_background,
+            args=(cfg.roberta_onnx_path, cfg.roberta_onnx_sha256),
+            name="transcript_model_loader",
+            daemon=True,
+        )
+        self._transcript_loader_thread.start()
+
+        # 3. Wire state store, demo cache, URL checker, yt-dlp fetcher, and FFmpeg decoder.
+        state_store = MemoryStateStore(
+            max_sessions=cfg.max_sessions,
+            max_active_sessions_per_ip=cfg.max_active_sessions_per_ip,
+            session_ttl_sec=cfg.session_ttl_sec,
+            max_av_cache=cfg.max_av_cache,
+            max_tr_cache=cfg.max_tr_cache,
+            max_feat_cache=cfg.max_feat_cache,
+            max_url_cache=cfg.max_url_cache,
+            max_negative_cache=cfg.max_negative_cache,
+            verdict_ttl_sec=cfg.verdict_cache_ttl_sec,
+        )
+        demo_cache = LocalDemoCache(cfg.demo_cache_dir)
+        url_checker = HybridUrlChecker(
+            state_store=state_store,
+            blocklist_path=cfg.blocklist_longtail_path,
+            safe_browsing_api_key=cfg.safe_browsing_api_key.get_secret_value(),
+            max_daily_gsb_calls=cfg.max_daily_gsb_calls,
+            cache_ttl_sec=cfg.url_cache_ttl_sec,
+        )
+        media_fetcher = YtDlpMediaFetcher(
+            demo_cache=demo_cache,
+            state_store=state_store,
+            demo_only_mode=cfg.demo_only_mode,
+            video_resolution=cfg.video_resolution,
+            max_concurrent_prefetch=cfg.max_concurrent_prefetch,
+            max_media_buffer_bytes=cfg.max_media_buffer_bytes,
+            media_timeout_sec=cfg.media_timeout_sec,
+            negative_cache_ttl_sec=cfg.negative_cache_ttl_sec,
+            cookies_b64=cfg.ytdlp_cookies_b64.get_secret_value(),
+            proxy_url=cfg.ytdlp_proxy_url.get_secret_value(),
+        )
+
+        def _resolve_media_source(
+            session_id: str,
+            _source: str,
+            video_id: str,
+        ) -> tuple[str | None, str | None, bool]:
+            if demo_cache.has_video(video_id):
+                local_media = cfg.demo_cache_dir / video_id / "media.mp4"
+                if local_media.is_file():
+                    path_str = str(local_media)
+                    return path_str, path_str, True
+                return None, None, True
+            video_url, audio_url = media_fetcher.get_stream_urls(session_id, video_id)
+            return video_url, audio_url, False
+
+        media_decoder = FfmpegMediaDecoder(
+            demo_cache_dir=cfg.demo_cache_dir,
+            max_prefetch_bytes=cfg.max_prefetch_bytes,
+            timeout_sec=cfg.media_timeout_sec,
+            source_resolver=_resolve_media_source,
+        )
+
+        fastapi_app = create_app(
+            cfg,
+            av_engine=av_engine,
+            transcript_engine=transcript_engine,
+            media_fetcher=media_fetcher,
+            state_store=state_store,
+            url_checker=url_checker,
+            demo_cache=demo_cache,
+        )
+        fastapi_app.state.media_decoder = media_decoder
+        self._app = fastapi_app
+
+    @modal.asgi_app()
+    def web(self) -> Any:
+        """Serve the wired FastAPI application over Modal ASGI."""
+        return self._app
