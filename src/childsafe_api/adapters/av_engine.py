@@ -529,13 +529,13 @@ class CausalFusionAVEngine:
                 min_context_len=self._max_history,
                 conv_warmup_len=self._conv_warmup_len,
             )
-            last_logits = logits_seq[0, -1, :].to(dtype=torch.float32).cpu().tolist()
+            last_logits = logits_seq[0, context_len - 1, :].to(dtype=torch.float32).cpu().tolist()
 
         logits_map = {
             label: float(last_logits[idx]) for idx, label in enumerate(DEFAULT_LABEL_ORDER)
         }
         probs_map = {
-            label: _sigmoid(logits_map[label] / self._calibration.temperatures[label])
+            label: _sigmoid(logits_map[label] / self._calibration.temperature[label])
             for label in DEFAULT_LABEL_ORDER
         }
         entry_out = _pack_feature_entry(v_dyn, v_stat_raw, audio, audio_valid, window_idx)
