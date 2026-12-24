@@ -213,7 +213,7 @@ uv run pytest -q tests/security/test_ssrf_and_media_sandbox.py tests/integration
 - [x] Cài đặt `base_adapter.js` + `youtube_adapter.js` (Look-ahead Scheduler, `in-flight dedup`, dừng ở `video.duration`, `.ad-showing`, Seek `350 ms`, SPA `yt-navigate-finish`).
 - [x] Cài đặt `shadow_overlay.js` (`Closed Shadow DOM` trong `#movie_player`/`#shorts-player`, `Enforcement Guard`, `MutationObserver` self-healing) và `beep_controller.js` (`rAF 60 Hz`, Web Audio `1000 Hz` fade `15 ms`, ẩn phụ đề, `stopImmediate()`).
 - [x] Cài đặt `blocked.html` (`textContent`) và `popup.html` (`validateBackendUrl`, `/readyz` + *"Đánh thức server"*).
-- [ ] Kiểm thử toàn diện trên Chrome thật kết nối Mock API `http://localhost:8000` *(đã pass kiểm tra tĩnh: `manifest.json` hợp lệ, `rules=29500`, `node --check` 8/8 file JS, `0` sink `innerHTML`/`eval`/`new Function`/`document.write`)*.
+- [ ] Kiểm thử toàn diện trên Chrome thật kết nối Mock API `http://127.0.0.1:8000` *(đã pass kiểm tra tĩnh + trên Chrome thật: `Load unpacked` `0` lỗi với ID `doobekkkkfpppkegogiihocbcpihbdbe`, Popup `/readyz` báo `Sẵn sàng | AV: sẵn sàng | Transcript: sẵn sàng`, mục 4 XSS `blocked.html` chỉ hiện chữ thuần `[SEC-5]`, mục 5 `http://192.168.1.1` bị từ chối `[SEC-5]`; còn chờ test trực tiếp trên player YouTube các mục 1, 2, 3, 6)*.
 
 #### Verification Gates (Cổng Kiểm chứng)
 - **Kiểm tra tĩnh:** `extension/rules/blocklist_static.json` hợp lệ JSON và có số lượng phần tử `<= 30000`; `Load unpacked` trên `chrome://extensions` báo `0` errors / `0` manifest warnings.
