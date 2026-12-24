@@ -27,12 +27,12 @@
   const overlay =
     typeof globalThis.ChildSafeShadowOverlay === "function"
       ? new globalThis.ChildSafeShadowOverlay()
-      : null;
+      : globalThis.ChildSafeShadowOverlay || null;
 
   const beepController =
     typeof globalThis.ChildSafeBeepController === "function"
       ? new globalThis.ChildSafeBeepController()
-      : null;
+      : globalThis.ChildSafeBeepController || null;
 
   let protectionEnabled = true;
 
