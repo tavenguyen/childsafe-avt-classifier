@@ -47,3 +47,13 @@ __pycache__/
 .ipynb_checkpoints/
 .pytest_cache/
 .ruff_cache/
+
+# Local Chrome extension generated metadata
+extension/_metadata/
+
+# Exported ONNX artifacts, cookies, and Modal CLI config
+*.onnx
+*.onnx.data
+cookies*.txt
+.modal.toml
+*.modal.toml
