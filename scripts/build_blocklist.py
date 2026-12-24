@@ -52,6 +52,8 @@ ESSENTIAL_ALLOWLIST: frozenset[str] = frozenset(
         "google.com",
         "gstatic.com",
         "googleapis.com",
+        "modal.run",
+        "trycloudflare.com",
     }
 )
 
@@ -214,6 +216,10 @@ def parse_hosts_text(text: str) -> list[str]:
         if not root_domain or not is_valid_hostname(root_domain):
             continue
         if is_essential_domain(root_domain):
+            continue
+        # Do NOT collapse arbitrary tracker/ad subdomains (e.g. pixel.facebook.com)
+        # up to eTLD+1, or the entire legitimate parent site gets blocked.
+        if candidate != root_domain and candidate != f"www.{root_domain}":
             continue
         if root_domain in seen:
             continue
