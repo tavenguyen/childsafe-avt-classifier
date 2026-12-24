@@ -119,10 +119,9 @@ WARNING: n challenge solving failed: Some (or all) formats may be missing.
 1. **Phụ thuộc uy tín IP khi tải video YouTube mới trên cloud (`D1`):** bản live Modal `$0` chạy hoàn chỉnh trên **Pre-cached Demo Pack (`/demo-cache`)**, chưa đảm bảo kéo live ổn định mọi video YouTube mới từ IP datacenter nếu không có ISP Proxy hoặc PO Token.
 2. **Độ trễ `infer/av` cửa sổ đơn chưa có benchmark tải đồng thời:** số đo live hiện tại là `555.6–607.9 ms` cho 1 cửa sổ lạnh có kèm `ffmpeg` decode từ Volume; cần chạy `scripts/benchmark_backend_batching.py` để thu thập đầy đủ `P50/P95/P99`, `Throughput` và `Peak VRAM` ở steady-state.
 3. **Trang web 18+ mới mở ngoài `StevenBlack/hosts`:** Google Safe Browsing API chuyên bắt phishing/malware, không chuyên phân loại nội dung NSFW mới mở.
-4. **Cân bằng Static Blocklist MV3 (`29.500` rules):** hiện thứ tự ưu tiên cắt ruleset tĩnh đang là `malware -> porn -> gambling`, nên toàn bộ `29.500` slot Lớp 1 thuộc `malware`, còn `porn` và `gambling` nằm ở Lớp 2 (`blocklist_longtail.txt`).
+4. **Cân bằng Static Blocklist MV3 (`29.500` rules):** đã chuyển thứ tự ưu tiên cắt ruleset tĩnh sang **`porn -> gambling -> malware`** để chặn web 18+ ngay ở Lớp 1 (`< 1 ms`); phần dư `porn`, `gambling` và `malware` (`52.960` domain) được kiểm tra ở Lớp 2 (`blocklist_longtail.txt`).
 
 ### Hướng mở rộng khi lên sản phẩm thật
 1. **Gắn ISP Proxy (Static Residential):** cấu hình qua biến `CHILDSAFE_YTDLP_PROXY_URL` (tham khảo thị trường `~$6/tháng` cho gói 20 IP, ví dụ Webshare) để chạy mọi video YouTube mới 24/7 trên cloud mà không cần sửa code hay bảo trì cookies.
 2. **Chạy trên mạng dân cư (Local / On-Premise):** khi người dùng tự chạy Backend ở máy nhà hoặc server IP hộ gia đình, `yt-dlp` không gặp rào cản IP datacenter/PO Token như cloud.
-3. **Đổi ưu tiên Blocklist tĩnh:** chuyển sang `porn -> gambling -> malware` nếu muốn ưu tiên chặn web 18+ ngay ở Lớp 1 (`< 1 ms`).
-4. **Hoàn thiện Demo Pack & Kiểm thử báo cáo:** bổ sung 2 video mẫu `toxic_speech` (kiểm chứng `Beep 1000 Hz` + `Silent Mute`) và `youtube_shorts`, sau đó chạy `scripts/benchmark_backend_batching.py` trên GPU T4 thật.
+3. **Hoàn thiện Demo Pack & Kiểm thử báo cáo:** bổ sung 2 video mẫu `toxic_speech` (kiểm chứng `Beep 1000 Hz` + `Silent Mute`) và `youtube_shorts`, sau đó chạy `scripts/benchmark_backend_batching.py` trên GPU T4 thật.

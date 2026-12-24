@@ -61,13 +61,12 @@ Các truy vấn YouTube ẩn danh từ IP datacenter của Modal bị chặn tr�
   4. Dòng chữ trạng thái trong Popup đặt lại thành *"Chưa kiểm tra"* mỗi lần đóng/mở dù container Modal vẫn đang thức.
   5. Độ trễ steady-state đơn người dùng đã đo thực tế; cần chạy [scripts/benchmark_backend_batching.py](scripts/benchmark_backend_batching.py) để đo `P50/P95/P99` và `Peak VRAM` khi nhiều người dùng đồng thời.
   6. Google Safe Browsing chuyên phát hiện phishing/malware, chưa chuyên phân loại trang web 18+ mới mở ngoài `StevenBlack/hosts`.
-  7. Do giới hạn `29,500` static rules MV3 (ưu tiên cắt `malware -> porn -> gambling`), toàn bộ slot Lớp 1 hiện là `malware`; `porn` và `gambling` được kiểm tra ở Lớp 2 (`blocklist_longtail.txt`).
+  7. Do giới hạn `29,500` static rules MV3 (ưu tiên cắt `porn -> gambling -> malware`), toàn bộ slot Lớp 1 (`< 1 ms`) hiện ưu tiên cho web 18+ (`porn`); phần dư `porn`, `gambling` và `malware` được kiểm tra ở Lớp 2 (`blocklist_longtail.txt`, `52,960` domain).
 
 ### 6. Hướng mở rộng sản phẩm
 
 - **Hỗ trợ mọi video YouTube mới 24/7 trên cloud:** cắm **ISP Proxy** (Static Residential, tham khảo Webshare `~$6/tháng` cho 20 IP) vào biến `CHILDSAFE_YTDLP_PROXY_URL` trong `childsafe-secrets` — không cần sửa code.
 - **Chạy `$0` trên IP dân cư:** tự chạy Backend trên máy nhà/mạng hộ gia đình để tránh chặn IP datacenter/PO Token, hoặc dùng dự phòng [notebooks/colab_backend_server.ipynb](notebooks/colab_backend_server.ipynb).
-- **Ưu tiên chặn web 18+ ngay ở Lớp 1:** đổi thứ tự ưu tiên cắt ruleset tĩnh sang `porn -> gambling -> malware` để chặn `< 1 ms`.
 - **Hoàn thiện Demo Pack & Benchmark:** bổ sung 2 video `toxic_speech` (Beep `1000 Hz` + Silent Mute) và `youtube_shorts`, sau đó đo benchmark steady-state trên T4.
 
 Báo cáo thực nghiệm chi tiết và toàn bộ lỗi đã vá: [11-live-deployment-findings-and-limitations.md](docs/concepts/backend/11-live-deployment-findings-and-limitations.md).

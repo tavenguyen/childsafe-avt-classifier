@@ -1,6 +1,6 @@
 """Build Chrome MV3 declarativeNetRequest static blocklist and long-tail asset.
 
-Fetches StevenBlack/hosts category lists in priority order (malware -> porn -> gambling),
+Fetches StevenBlack/hosts category lists in priority order (porn -> gambling -> malware),
 normalizes and validates RFC-1035 hostnames, collapses subdomains to eTLD+1, strips
 essential Google/YouTube domains, caps the static MV3 ruleset at MAX_STATIC_RULES, and
 writes overflow domains to the backend long-tail asset file.
@@ -26,9 +26,8 @@ DEFAULT_LONGTAIL_OUTPUT = REPO_ROOT / "src" / "childsafe_api" / "assets" / "bloc
 MAX_STATIC_RULES = 29_500
 FETCH_TIMEOUT_SECONDS = 30.0
 
-# Priority order matters when trimming above MAX_STATIC_RULES: malware -> porn -> gambling.
+# Priority order matters when trimming above MAX_STATIC_RULES: porn -> gambling -> malware.
 STEVENBLACK_SOURCES: tuple[tuple[str, str], ...] = (
-    ("malware", "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"),
     (
         "porn",
         "https://raw.githubusercontent.com/StevenBlack/hosts/master/alternates/porn-only/hosts",
@@ -37,6 +36,7 @@ STEVENBLACK_SOURCES: tuple[tuple[str, str], ...] = (
         "gambling",
         "https://raw.githubusercontent.com/StevenBlack/hosts/master/alternates/gambling-only/hosts",
     ),
+    ("malware", "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"),
 )
 
 ALLOWED_HOSTS_IPS: frozenset[str] = frozenset(

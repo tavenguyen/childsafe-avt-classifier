@@ -61,13 +61,12 @@ Anonymous YouTube extraction from Modal datacenter IPs was blocked across all te
   4. Popup status text resets to *"Chưa kiểm tra"* on close/reopen even while the Modal container remains warm.
   5. Single-user steady-state latency is verified; multi-user `P50/P95/P99` and `Peak VRAM` require running [scripts/benchmark_backend_batching.py](scripts/benchmark_backend_batching.py).
   6. Google Safe Browsing focuses on phishing/malware rather than newly created NSFW domains outside `StevenBlack/hosts`.
-  7. In the `29,500`-rule MV3 static cap (`malware -> porn -> gambling` priority), all Layer-1 slots are currently `malware`; `porn` and `gambling` are checked at Layer 2 (`blocklist_longtail.txt`).
+  7. In the `29,500`-rule MV3 static cap (`porn -> gambling -> malware` priority), all Layer-1 slots (`< 1 ms`) are currently filled by `porn`; remaining `porn`, `gambling`, and `malware` domains are checked at Layer 2 (`blocklist_longtail.txt`, `52,960` domains).
 
 ### 6. Future Work & Scaling Path
 
 - **Support arbitrary new YouTube videos 24/7 on cloud:** plug a Static Residential / **ISP Proxy** (e.g., Webshare `~$6/mo` for 20 IPs) into `CHILDSAFE_YTDLP_PROXY_URL` inside `childsafe-secrets` — no code changes required.
 - **Zero-cost residential hosting:** run the backend locally or on a home IP where `yt-dlp` does not hit datacenter `429`/PO-Token blocks, or use [notebooks/colab_backend_server.ipynb](notebooks/colab_backend_server.ipynb).
-- **Prioritize adult sites in Layer 1:** switch blocklist trim order to `porn -> gambling -> malware` so NSFW domains block in `< 1 ms`.
 - **Complete demo & benchmark pack:** add `toxic_speech` (Beep `1000 Hz` + Silent Mute) and `youtube_shorts` clips to `/demo-cache` and record T4 steady-state benchmarks.
 
 Full empirical logs and production fixes: [11-live-deployment-findings-and-limitations.md](docs/concepts/backend/11-live-deployment-findings-and-limitations.md).
