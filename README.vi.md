@@ -49,19 +49,32 @@ Bash:
 CHILDSAFE_MOCK_MODE=true CHILDSAFE_ALLOWED_EXTENSION_ID=doobekkkkfpppkegogiihocbcpihbdbe uv run uvicorn --app-dir src childsafe_api.main:app --host 127.0.0.1 --port 8000
 ```
 
-### 5. Thực tế chặn bot trên Cloud IP & phương án dự phòng
+### 5. Thực tế chặn bot trên Cloud IP & Hạn chế hệ thống
 
-Trong Spike 1, các truy vấn YouTube ẩn danh từ datacenter IP của Modal bị chặn `9/9` dù đã bật `node + ejs:github`. Ba hướng dự phòng hiện có:
+Các truy vấn YouTube ẩn danh từ IP datacenter của Modal bị chặn trên mọi client thử nghiệm (`9/9` với `node + ejs:github`, `5/5` với `yt-dlp-ejs`). Ngay cả khi nạp cookies tài khoản phụ, Modal vẫn gặp `HTTP 429` và thiếu `GVS PO Token / Data Sync ID` (`Requested format is not available`).
 
-- **Pre-cached Demo Pack (`/demo-cache`):** đóng gói sẵn dữ liệu demo bằng [scripts/prepare_demo_cache.py](scripts/prepare_demo_cache.py).
-- **Biến môi trường tùy chọn (chỉ lưu trong Modal Secret):** `CHILDSAFE_YTDLP_COOKIES_B64` / `CHILDSAFE_YTDLP_PROXY_URL` (không bao giờ commit cookies hay thông tin proxy).
-- **Dự phòng Colab T4:** chạy backend qua Cloudflare Quick Tunnel bằng [notebooks/colab_backend_server.ipynb](notebooks/colab_backend_server.ipynb).
+- **Những gì đang chạy thật 100% trên Modal (`$0`):** cả 2 nhánh `Audio-Visual` (GPU T4, `555.6–607.9 ms` cửa sổ đầu lạnh) và `Transcript` (CPU `faster-whisper small` + `RoBERTa ONNX INT8`, `mean_abs_diff = 0.004689`, `2341.6 ms`) chạy end-to-end trên **4 video mẫu trong `/demo-cache`** (`-CZ0r6ZnyNc`, `1HsnvozTrhI`, `198ZAbIoi-k`, `2UXz_cw9HAw`).
+- **Hạn chế hiện tại:**
+  1. Video YouTube mới bất kỳ trên Modal `$0` bị từ chối an toàn (fail-closed `YOUTUBE_BOT_BLOCKED` / `INVALID_VIDEO`) nếu chưa có ISP Proxy hoặc IP dân cư.
+  2. Độ trễ `infer/av` ở trên là số đo cửa sổ đơn có kèm `ffmpeg` decode lạnh; cần chạy [scripts/benchmark_backend_batching.py](scripts/benchmark_backend_batching.py) để đo `P50/P95/P99` và `Peak VRAM` ở steady-state nhiều người dùng.
+  3. Google Safe Browsing chuyên phát hiện phishing/malware, chưa chuyên phân loại trang web 18+ mới mở ngoài `StevenBlack/hosts`.
+  4. Do giới hạn `29,500` static rules MV3 (ưu tiên cắt `malware -> porn -> gambling`), toàn bộ slot Lớp 1 hiện là `malware`; `porn` và `gambling` được kiểm tra ở Lớp 2 (`blocklist_longtail.txt`).
 
-### 6. Lệnh kiểm thử & quét bảo mật
+### 6. Hướng mở rộng sản phẩm
+
+- **Hỗ trợ mọi video YouTube mới 24/7 trên cloud:** cắm **ISP Proxy** (Static Residential, tham khảo Webshare `~$6/tháng` cho 20 IP) vào biến `CHILDSAFE_YTDLP_PROXY_URL` trong `childsafe-secrets` — không cần sửa code.
+- **Chạy `$0` trên IP dân cư:** tự chạy Backend trên máy nhà/mạng hộ gia đình để tránh chặn IP datacenter/PO Token, hoặc dùng dự phòng [notebooks/colab_backend_server.ipynb](notebooks/colab_backend_server.ipynb).
+- **Ưu tiên chặn web 18+ ngay ở Lớp 1:** đổi thứ tự ưu tiên cắt ruleset tĩnh sang `porn -> gambling -> malware` để chặn `< 1 ms`.
+- **Hoàn thiện Demo Pack & Benchmark:** bổ sung 2 video `toxic_speech` (Beep `1000 Hz` + Silent Mute) và `youtube_shorts`, sau đó đo benchmark steady-state trên T4.
+
+Báo cáo thực nghiệm chi tiết và toàn bộ lỗi đã vá: [11-live-deployment-findings-and-limitations.md](docs/concepts/backend/11-live-deployment-findings-and-limitations.md).
+
+### 7. Lệnh kiểm thử & quét bảo mật
 
 ```bash
 uv run ruff check --select S src
 uv run bandit -r src
+uv run pip-audit --strict
 uv run pytest -q tests/api tests/security tests/integration
 ```
 

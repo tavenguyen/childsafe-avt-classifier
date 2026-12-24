@@ -49,19 +49,32 @@ Bash:
 CHILDSAFE_MOCK_MODE=true CHILDSAFE_ALLOWED_EXTENSION_ID=doobekkkkfpppkegogiihocbcpihbdbe uv run uvicorn --app-dir src childsafe_api.main:app --host 127.0.0.1 --port 8000
 ```
 
-### 5. Cloud IP Bot-Block Reality & Fallbacks
+### 5. Cloud IP Bot-Block Reality & Limitations
 
-In Spike 1 testing, anonymous YouTube requests from a Modal datacenter IP were blocked `9/9` times even with `node + ejs:github`. Available fallbacks:
+Anonymous YouTube extraction from Modal datacenter IPs was blocked across all tested clients (`9/9` with `node + ejs:github`, `5/5` with `yt-dlp-ejs`). Even with secondary-account cookies, Modal still received `HTTP 429` and missing `GVS PO Token / Data Sync ID` (`Requested format is not available`).
 
-- **Pre-cached Demo Pack (`/demo-cache`):** bundle local demo results with [scripts/prepare_demo_cache.py](scripts/prepare_demo_cache.py).
-- **Optional credentials (Modal Secret only):** pluggable `CHILDSAFE_YTDLP_COOKIES_B64` / `CHILDSAFE_YTDLP_PROXY_URL` environment variables (never commit cookies or proxy secrets).
-- **Colab T4 fallback:** run the backend behind a Cloudflare Quick Tunnel via [notebooks/colab_backend_server.ipynb](notebooks/colab_backend_server.ipynb).
+- **What runs live 100% on Modal (`$0`):** both `Audio-Visual` (GPU T4, `555.6–607.9 ms` cold single window) and `Transcript` (CPU `faster-whisper small` + `RoBERTa ONNX INT8`, `mean_abs_diff = 0.004689`, `2341.6 ms`) run end-to-end on the **4 pre-cached demo videos** in `/demo-cache` (`-CZ0r6ZnyNc`, `1HsnvozTrhI`, `198ZAbIoi-k`, `2UXz_cw9HAw`).
+- **Known limitations:**
+  1. New arbitrary YouTube links on the `$0` Modal cloud backend fail closed (`YOUTUBE_BOT_BLOCKED` / `INVALID_VIDEO`) without an ISP Proxy or residential IP.
+  2. Single-window AV latency above includes cold `ffmpeg` decode; multi-user steady-state `P50/P95/P99` and `Peak VRAM` require running [scripts/benchmark_backend_batching.py](scripts/benchmark_backend_batching.py).
+  3. Google Safe Browsing focuses on phishing/malware rather than newly created NSFW domains outside `StevenBlack/hosts`.
+  4. In the `29,500`-rule MV3 static cap (`malware -> porn -> gambling` priority), all Layer-1 slots are currently `malware`; `porn` and `gambling` are checked at Layer 2 (`blocklist_longtail.txt`).
 
-### 6. Verification & Security Tests
+### 6. Future Work & Scaling Path
+
+- **Support arbitrary new YouTube videos 24/7 on cloud:** plug a Static Residential / **ISP Proxy** (e.g., Webshare `~$6/mo` for 20 IPs) into `CHILDSAFE_YTDLP_PROXY_URL` inside `childsafe-secrets` — no code changes required.
+- **Zero-cost residential hosting:** run the backend locally or on a home IP where `yt-dlp` does not hit datacenter `429`/PO-Token blocks, or use [notebooks/colab_backend_server.ipynb](notebooks/colab_backend_server.ipynb).
+- **Prioritize adult sites in Layer 1:** switch blocklist trim order to `porn -> gambling -> malware` so NSFW domains block in `< 1 ms`.
+- **Complete demo & benchmark pack:** add `toxic_speech` (Beep `1000 Hz` + Silent Mute) and `youtube_shorts` clips to `/demo-cache` and record T4 steady-state benchmarks.
+
+Full empirical logs and production fixes: [11-live-deployment-findings-and-limitations.md](docs/concepts/backend/11-live-deployment-findings-and-limitations.md).
+
+### 7. Verification & Security Tests
 
 ```bash
 uv run ruff check --select S src
 uv run bandit -r src
+uv run pip-audit --strict
 uv run pytest -q tests/api tests/security tests/integration
 ```
 
