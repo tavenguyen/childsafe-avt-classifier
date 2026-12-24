@@ -573,6 +573,13 @@ class YtDlpMediaFetcher:
                         )
                         raise InvalidVideoError(f"Video unavailable: {category}") from exc
                     # Do not cache transient or unknown yt-dlp errors globally.
+                    err_line = str(exc).splitlines()[0][:200] if str(exc) else type(exc).__name__
+                    logger.warning(
+                        "yt-dlp unclassified error for video_id=%s: %s (%s)",
+                        video_id,
+                        type(exc).__name__,
+                        err_line,
+                    )
                     raise InvalidVideoError("Video unavailable") from exc
 
             if bool(info.get("is_live")):
