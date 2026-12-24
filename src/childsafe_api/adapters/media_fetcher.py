@@ -412,7 +412,12 @@ class YtDlpMediaFetcher:
     # ------------------------------------------------------------------
     # yt-dlp metadata extraction
     # ------------------------------------------------------------------
-    def _build_ydl_opts(self, fmt: str, cookiefile: str | None) -> dict[str, Any]:
+    def _build_ydl_opts(
+        self,
+        fmt: str | None,
+        cookiefile: str | None,
+        player_clients: list[str] | None = None,
+    ) -> dict[str, Any]:
         opts: dict[str, Any] = {
             "quiet": True,
             "no_warnings": True,
@@ -420,10 +425,13 @@ class YtDlpMediaFetcher:
             "ignoreerrors": False,
             "noplaylist": True,
             "allowed_extractors": ["youtube"],
-            "format": fmt,
             "socket_timeout": self._media_timeout_sec,
             **_build_node_opts(allow_remote_ejs=self._allow_remote_ejs),
         }
+        if fmt is not None:
+            opts["format"] = fmt
+        if player_clients:
+            opts["extractor_args"] = {"youtube": {"player_client": player_clients}}
         if cookiefile is not None:
             opts["cookiefile"] = cookiefile
         if self._proxy_url:
@@ -435,19 +443,31 @@ class YtDlpMediaFetcher:
         watch_url: str,
         audio_lang: str | None,
     ) -> dict[str, Any]:
+        _ = audio_lang
         yt_dlp = _import_yt_dlp()
-        candidates = build_format_candidates(self._video_resolution, audio_lang=audio_lang)
+        # Omit strict `format` filter so yt-dlp returns all available formats in one round-trip;
+        # `_extract_stream_urls` selects <=240p video and original audio downstream.
+        attempts: tuple[tuple[str | None, list[str] | None], ...] = (
+            (None, None),
+            (None, ["tv", "web_safari"]),
+            (None, ["mweb"]),
+        )
         cookiefile: str | None = None
         last_exc: Exception | None = None
         try:
             if self._cookies_b64.strip():
                 cookiefile = _write_temp_cookies_file(self._cookies_b64)
-            for fmt in candidates:
-                opts = self._build_ydl_opts(fmt, cookiefile)
+            for fmt, player_clients in attempts:
+                opts = self._build_ydl_opts(fmt, cookiefile, player_clients=player_clients)
                 try:
                     with yt_dlp.YoutubeDL(opts) as ydl:
                         info = ydl.extract_info(watch_url, download=False)
-                    if isinstance(info, dict):
+                    if isinstance(info, dict) and info.get("formats"):
+                        logger.info(
+                            "yt-dlp resolved %d formats (clients=%s)",
+                            len(info["formats"]),
+                            player_clients or "default",
+                        )
                         return info
                 except Exception as exc:  # noqa: BLE001
                     last_exc = exc
