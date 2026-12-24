@@ -160,15 +160,15 @@ childsafe_image = (
     )
     .add_local_file(
         _LOCAL_REPO_ROOT / "runs" / "causal_fusion_v3" / "model_fp16.safetensors",
-        remote_path=str(_MODEL_WEIGHTS_PATH),
+        remote_path=_MODEL_WEIGHTS_PATH.as_posix(),
     )
     .add_local_file(
         _LOCAL_REPO_ROOT / "runs" / "causal_fusion_v3" / "model_config.json",
-        remote_path=str(_MODEL_CONFIG_PATH),
+        remote_path=_MODEL_CONFIG_PATH.as_posix(),
     )
     .add_local_file(
         _LOCAL_REPO_ROOT / "runs" / "causal_fusion_v3" / "calibration.json",
-        remote_path=str(_CALIBRATION_PATH),
+        remote_path=_CALIBRATION_PATH.as_posix(),
     )
 )
 
@@ -181,7 +181,7 @@ childsafe_image = (
     max_containers=1,
     scaledown_window=180,
     secrets=[modal.Secret.from_name("childsafe-secrets")],
-    volumes={str(_DEMO_CACHE_MOUNT): demo_volume},
+    volumes={_DEMO_CACHE_MOUNT.as_posix(): demo_volume},
 )
 @modal.concurrent(max_inputs=64)
 class ChildSafeBackend:
