@@ -4,6 +4,49 @@
 
 Research notes and system design for filtering unsafe video content on web browsers in real time. Instead of scanning an entire video upfront, the browser extension sends short look-ahead buffer windows to a backend GPU service and blocks harmful segments before playback reaches them.
 
+## Project Showcase
+
+### Key Metrics Snapshot
+
+| Offline Model (`causal_fusion_v3`) | Live AV (Modal T4 GPU) | Live Transcript (4 vCPU) | Security & Static Audit |
+|---|---|---|---|
+| `Macro PR-AUC = 0.9891` · `Macro F2 = 0.9530` | `449–479 ms` steady-state · `0.111 ms` cache hit · `~24.1 s` cold-start | `RoBERTa ONNX INT8` `mean_abs_diff = 0.004689` · `2341.6 ms` / `8 s` chunk | `SEC-1..SEC-5` · `29,500` `porn`-first MV3 rules · `0` `pip-audit` CVEs |
+
+### Live Product Screenshots
+
+| Hard Block + Demo HUD on YouTube (`1HsnvozTrhI`, `disturbing: 0.972`) | Safe Curtain (Closed Shadow DOM + Blur) |
+|---|---|
+| ![Hard Block with Demo HUD](docs/assets/showcase/hard_block_demo_hud.png) | ![Safe Curtain loading overlay](docs/assets/showcase/safe_curtain_loading.png) |
+
+| Anti-XSS `blocked.html` + Popup Ready State (`SEC-5`) | Popup Backend URL Allowlist Guard (`SEC-5`) |
+|---|---|
+| ![Blocked page XSS test and Popup ready](docs/assets/showcase/blocked_page_xss_and_popup.png) | ![Popup rejecting LAN IP](docs/assets/showcase/popup_url_allowlist_guard.png) |
+
+### Architecture Visuals
+
+![Complete ChildSafe AVT System Architecture](docs/concepts/architecture/assets/fig23_complete_system_architecture.png)
+
+<details>
+<summary>Expand subsystem diagrams (Backend, Transcript, UI/Beep, Security)</summary>
+
+**Backend 4-Layer Architecture**
+
+![Backend 4-layer architecture](docs/concepts/backend/assets/fig01_backend_4layer_architecture.png)
+
+**Transcript Pipeline & Word-Level Beep**
+
+![Transcript pipeline and word-level beep](docs/concepts/backend/assets/fig08_transcript_pipeline_and_word_beep.png)
+
+**Extension Shadow DOM UI & Web Audio Beep Pipeline**
+
+![Extension Shadow DOM UI and beep pipeline](docs/concepts/client/assets/fig04_extension_ui_shadowdom_and_beep_pipeline.png)
+
+**Security Threat Model & Defenses (`SEC-1..SEC-5`)**
+
+![Security threat model and defenses](docs/concepts/backend/assets/fig09_security_threat_model_and_defenses.png)
+
+</details>
+
 ## How the pipeline works
 
 The model runs two parallel paths on each sliding window:

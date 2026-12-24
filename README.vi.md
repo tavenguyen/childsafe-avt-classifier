@@ -4,6 +4,49 @@
 
 Tài liệu nghiên cứu và thiết kế hệ thống lọc video không an toàn cho trẻ em ngay trên trình duyệt. Thay vì tải cả video về mới quét, extension cắt các cửa sổ đệm nằm trước con trỏ phát gửi lên backend để chấm điểm và chặn kịp trước khi khung hình nguy hiểm hiện ra.
 
+## Project Showcase
+
+### Các chỉ số nổi bật
+
+| Mô hình Offline (`causal_fusion_v3`) | Live AV (Modal T4 GPU) | Live Transcript (4 vCPU) | Bảo mật & Kiểm toán |
+|---|---|---|---|
+| `Macro PR-AUC = 0.9891` · `Macro F2 = 0.9530` | `449–479 ms` steady-state · `0.111 ms` cache hit · `~24.1 s` cold-start | `RoBERTa ONNX INT8` `mean_abs_diff = 0.004689` · `2341.6 ms` / chunk `8 s` | `SEC-1..SEC-5` · `29,500` rule MV3 ưu tiên `porn` · `0` CVE `pip-audit` |
+
+### Ảnh chụp sản phẩm chạy thật
+
+| Màn khóa Hard Block + Demo HUD trên YouTube (`1HsnvozTrhI`, `disturbing: 0.972`) | Màn che Safe Curtain (Closed Shadow DOM + Blur) |
+|---|---|
+| ![Hard Block kèm Demo HUD](docs/assets/showcase/hard_block_demo_hud.png) | ![Màn che Safe Curtain](docs/assets/showcase/safe_curtain_loading.png) |
+
+| Trang `blocked.html` chống XSS + Popup Sẵn sàng (`SEC-5`) | Popup chặn URL nội bộ không hợp lệ (`SEC-5`) |
+|---|---|
+| ![Trang blocked chống XSS và Popup](docs/assets/showcase/blocked_page_xss_and_popup.png) | ![Popup từ chối IP nội bộ](docs/assets/showcase/popup_url_allowlist_guard.png) |
+
+### Sơ đồ kiến trúc minh họa
+
+![Kiến trúc tổng thể hệ thống ChildSafe AVT](docs/concepts/architecture/assets/fig23_complete_system_architecture.png)
+
+<details>
+<summary>Mở rộng các sơ đồ phân hệ (Backend, Transcript, UI/Beep, Bảo mật)</summary>
+
+**Kiến trúc Backend 4 tầng**
+
+![Kiến trúc Backend 4 tầng](docs/concepts/backend/assets/fig01_backend_4layer_architecture.png)
+
+**Nhánh Transcript & Word-Level Beep**
+
+![Nhánh Transcript và Word-Level Beep](docs/concepts/backend/assets/fig08_transcript_pipeline_and_word_beep.png)
+
+**Giao diện Shadow DOM & Cơ chế Beep Web Audio**
+
+![Giao diện Shadow DOM và Beep Web Audio](docs/concepts/client/assets/fig04_extension_ui_shadowdom_and_beep_pipeline.png)
+
+**Mô hình đe dọa & 5 lớp phòng thủ bảo mật (`SEC-1..SEC-5`)**
+
+![Mô hình đe dọa và 5 lớp phòng thủ bảo mật](docs/concepts/backend/assets/fig09_security_threat_model_and_defenses.png)
+
+</details>
+
 ## Cách hệ thống xử lý
 
 Mỗi cửa sổ trượt đi qua hai nhánh song song:
