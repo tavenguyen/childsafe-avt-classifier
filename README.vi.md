@@ -40,13 +40,13 @@ Container serverless trên Modal sẽ ngủ sau `180 s` không hoạt động (`
 PowerShell:
 
 ```powershell
-$env:CHILDSAFE_MOCK_MODE="true"; $env:CHILDSAFE_ALLOWED_EXTENSION_ID="doobekkkkfpppkegogiihocbcpihbdbe"; uv run uvicorn childsafe_api.main:app --host 127.0.0.1 --port 8000
+$env:CHILDSAFE_MOCK_MODE="true"; $env:CHILDSAFE_ALLOWED_EXTENSION_ID="doobekkkkfpppkegogiihocbcpihbdbe"; uv run uvicorn --app-dir src childsafe_api.main:app --host 127.0.0.1 --port 8000
 ```
 
 Bash:
 
 ```bash
-CHILDSAFE_MOCK_MODE=true CHILDSAFE_ALLOWED_EXTENSION_ID=doobekkkkfpppkegogiihocbcpihbdbe uv run uvicorn childsafe_api.main:app --host 127.0.0.1 --port 8000
+CHILDSAFE_MOCK_MODE=true CHILDSAFE_ALLOWED_EXTENSION_ID=doobekkkkfpppkegogiihocbcpihbdbe uv run uvicorn --app-dir src childsafe_api.main:app --host 127.0.0.1 --port 8000
 ```
 
 ### 5. Thực tế chặn bot trên Cloud IP & phương án dự phòng

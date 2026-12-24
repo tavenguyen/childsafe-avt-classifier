@@ -40,13 +40,13 @@ The serverless Modal container sleeps after `180 s` of idle time (`scaledown_win
 PowerShell:
 
 ```powershell
-$env:CHILDSAFE_MOCK_MODE="true"; $env:CHILDSAFE_ALLOWED_EXTENSION_ID="doobekkkkfpppkegogiihocbcpihbdbe"; uv run uvicorn childsafe_api.main:app --host 127.0.0.1 --port 8000
+$env:CHILDSAFE_MOCK_MODE="true"; $env:CHILDSAFE_ALLOWED_EXTENSION_ID="doobekkkkfpppkegogiihocbcpihbdbe"; uv run uvicorn --app-dir src childsafe_api.main:app --host 127.0.0.1 --port 8000
 ```
 
 Bash:
 
 ```bash
-CHILDSAFE_MOCK_MODE=true CHILDSAFE_ALLOWED_EXTENSION_ID=doobekkkkfpppkegogiihocbcpihbdbe uv run uvicorn childsafe_api.main:app --host 127.0.0.1 --port 8000
+CHILDSAFE_MOCK_MODE=true CHILDSAFE_ALLOWED_EXTENSION_ID=doobekkkkfpppkegogiihocbcpihbdbe uv run uvicorn --app-dir src childsafe_api.main:app --host 127.0.0.1 --port 8000
 ```
 
 ### 5. Cloud IP Bot-Block Reality & Fallbacks
