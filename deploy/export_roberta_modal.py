@@ -29,8 +29,8 @@ export_image = (
     .pip_install(
         "torch>=2.4,<3.0",
         "transformers>=4.46,<5.0",
+        "onnx>=1.16,<2.0",
         "onnxruntime>=1.19,<2.0",
-        "optimum[onnxruntime]>=1.23,<2.0",
     )
     .add_local_file(
         _LOCAL_REPO_ROOT / "scripts" / "export_roberta_onnx.py",

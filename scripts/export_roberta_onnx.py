@@ -151,9 +151,12 @@ def export_and_quantize(
         )
 
     # Lazy imports so linting and non-ML unit tests succeed without the `ml` extra.
+    import inspect
+
+    import numpy as np
+    import onnxruntime as ort
     import torch
-    from optimum.onnxruntime import ORTModelForSequenceClassification, ORTQuantizer
-    from optimum.onnxruntime.configuration import AutoQuantizationConfig
+    from onnxruntime.quantization import QuantType, quantize_dynamic
     from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -166,38 +169,51 @@ def export_and_quantize(
     )
     fp32_model.eval()
 
-    ort_fp32 = ORTModelForSequenceClassification.from_pretrained(
-        model_id,
-        export=True,
-        revision=rev,
-        trust_remote_code=False,
-    )
+    quantized_onnx = output_dir / _EXPECTED_QUANTIZED_FILENAMES[0]
     with tempfile.TemporaryDirectory(prefix="roberta_fp32_") as tmp_dir:
-        fp32_dir = Path(tmp_dir)
-        ort_fp32.save_pretrained(fp32_dir)
+        fp32_onnx = Path(tmp_dir) / "model.onnx"
+        dummy = tokenizer(
+            "Sample sentence for ONNX tracing.",
+            truncation=True,
+            max_length=max_length,
+            return_tensors="pt",
+        )
+        export_kwargs: dict[str, object] = {
+            "f": str(fp32_onnx),
+            "input_names": ["input_ids", "attention_mask"],
+            "output_names": ["logits"],
+            "dynamic_axes": {
+                "input_ids": {0: "batch", 1: "seq"},
+                "attention_mask": {0: "batch", 1: "seq"},
+                "logits": {0: "batch"},
+            },
+            "opset_version": 17,
+            "do_constant_folding": True,
+        }
+        if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+            export_kwargs["dynamo"] = False
+
+        with torch.inference_mode():
+            torch.onnx.export(
+                fp32_model,
+                (dummy["input_ids"], dummy["attention_mask"]),
+                **export_kwargs,
+            )
+
         tokenizer.save_pretrained(output_dir)
+        quantize_dynamic(
+            model_input=str(fp32_onnx),
+            model_output=str(quantized_onnx),
+            weight_type=QuantType.QInt8,
+        )
 
-        quantizer = ORTQuantizer.from_pretrained(fp32_dir, file_name="model.onnx")
-        qconfig = AutoQuantizationConfig.avx512_vnni(is_static=False, per_channel=False)
-        quantizer.quantize(save_dir=output_dir, quantization_config=qconfig)
-
-    quantized_onnx: Path | None = None
-    for filename in _EXPECTED_QUANTIZED_FILENAMES:
-        candidate = output_dir / filename
-        if candidate.is_file():
-            quantized_onnx = candidate
-            break
-    if quantized_onnx is None:
+    if not quantized_onnx.is_file():
         raise FileNotFoundError(
-            f"Expected quantized ONNX file(s) {_EXPECTED_QUANTIZED_FILENAMES} not found in {output_dir}"
+            f"Expected quantized ONNX file {_EXPECTED_QUANTIZED_FILENAMES[0]} not found in {output_dir}"
         )
 
     sentences = build_test_sentences(num_test_sentences)
-    ort_int8 = ORTModelForSequenceClassification.from_pretrained(
-        output_dir,
-        file_name=quantized_onnx.name,
-        trust_remote_code=False,
-    )
+    session = ort.InferenceSession(str(quantized_onnx), providers=["CPUExecutionProvider"])
 
     fp32_probs: list[float] = []
     int8_probs: list[float] = []
@@ -211,7 +227,11 @@ def export_and_quantize(
                 return_tensors="pt",
             )
             fp32_logits = fp32_model(**encoded).logits[0].tolist()
-            int8_logits = ort_int8(**encoded).logits[0].tolist()
+            ort_inputs = {
+                "input_ids": encoded["input_ids"].numpy().astype(np.int64, copy=False),
+                "attention_mask": encoded["attention_mask"].numpy().astype(np.int64, copy=False),
+            }
+            int8_logits = session.run(["logits"], ort_inputs)[0][0].tolist()
             fp32_probs.append(_softmax_prob_toxic(fp32_logits))
             int8_probs.append(_softmax_prob_toxic(int8_logits))
 
