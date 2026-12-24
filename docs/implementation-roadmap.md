@@ -171,7 +171,7 @@ uv run pytest -q tests/
 
 #### Checklist hoàn thành
 - [x] Chuẩn bị từ điển `ldnoobw_en.txt` / `ldnoobw_vi.txt` trong `src/childsafe_api/assets/`.
-- [ ] Viết và chạy `scripts/export_roberta_onnx.py`; xác minh sai lệch trung bình `FP32 vs ONNX INT8 < 0.02` và lưu file `SHA-256` (`T5`) — *đã viết xong script (enforce 40-char SHA, `TemporaryDirectory`, atomic `.sha256`, pass `ruff S`/`bandit`); chờ chạy export thật khi cài `--extra ml` ở Phase 4.*
+- [x] Viết và chạy `scripts/export_roberta_onnx.py`; xác minh sai lệch trung bình `FP32 vs ONNX INT8 < 0.02` và lưu file `SHA-256` (`T5`) — *đã chạy thật trên Modal CPU qua `deploy/export_roberta_modal.py`: `mean_abs_diff = 0.004689` (`200` câu), SHA-256 `526266cb5b39bd57f72a64292093218f9bf8e034e11dc23f7366fb7fee48821b`, lưu tại `/demo-cache/models/roberta_toxic/model_quantized.onnx`.*
 - [x] Cài đặt `media_fetcher.py` và `media_decoder.py` kèm toàn bộ lớp chặn `SEC-3` (leading-`-`, `.googlevideo.com` + public unicast DNS gồm chặn multicast/NAT64, `-protocol_whitelist https,tls,tcp`, `-tls_verify 1`, đọc `stdout`/`stderr` song song + `finally` `killpg()`/`wait()`, `MAX_MEDIA_BUFFER_BYTES = 256 MB`, tắt `ejs:github` runtime mặc định, `allowed_extractors=["youtube"]`, dedicated `ThreadPoolExecutor`, bounded `_resolved_streams`).
 - [x] Cài đặt `av_engine.py` khớp 100% đặc trưng với `FrozenBackboneBundle` (`VideoMAE mean`, `SigLIP raw` cho fusion + bản copy L2-norm cho Domain Router, `AST pooler_output` + `audio_valid`), `use_safetensors=True`, pin commit SHA Hugging Face đã xác minh (`dc740ceda42fce44faed2ea03c6d447db72f6af9`), `start_pos` PE offset + `conv_warmup_len=4` (`< 1e-4`), và khóa trần `MAX_WINDOW_IDX = 21_600` + `threading.Lock`.
 - [x] Cài đặt `transcript_engine.py` hỗ trợ tự động chuyển đổi `TRANSCRIPT_DEVICE=cpu` (Modal) / `cuda` (Colab), đủ 6 lớp gia cố `T1–T6`, pin RoBERTa SHA (`048c25bb1e199b98802784f96325f4840f22145d`), fail-closed ONNX SHA-256 (`^[0-9a-f]{64}$`), validate `audio_lang` và cap `pcm_bytes <= 2 MiB`.
@@ -251,7 +251,7 @@ uv run pytest -q tests/security/test_ssrf_and_media_sandbox.py tests/integration
 - [ ] Đặt **Hard Spending Limit `$30`** và cảnh báo tại `$15`, `$25` trên Modal Dashboard `[SEC-1]`.
 - [ ] Upload Pre-cached Demo Pack (4–6 video mẫu) lên Modal Volume `/demo-cache` và Google Drive.
 - [x] Build và `modal deploy deploy/modal_app.py`; đo thời gian Cold-Start từ trạng thái ngủ (`24.08 s <= 25 s`, trong hạn `SERVER_WAKING_UP = 35 s`) tại `https://tavenguyen--childsafe-avt-backend-childsafebackend-web.us-east.modal.run`.
-- [x] Xác minh `GET /readyz` mở sớm ngay khi `av_ready: true` (`HTTP 200`, `0.89 s`, `{"status":"ready","av_ready":true,"transcript_ready":false}` — `transcript_ready` chờ mount `roberta_toxic_int8.onnx` kèm SHA-256).
+- [x] Xác minh `GET /readyz` mở sớm ngay khi `av_ready: true`, và `transcript_ready` chuyển `true` sau vài giây trên nền *(poll 1: `{"status":"ready","av_ready":true,"transcript_ready":false}` → poll 2 sau ~5 s: `{"status":"ready","av_ready":true,"transcript_ready":true}`)*.
 - [ ] Kiểm thử chạy thử toàn bộ 4 cell của `notebooks/colab_backend_server.ipynb` và dán URL `*.trycloudflare.com` vào Popup Extension.
 - [ ] Chạy kiểm tra thực tế nút ngắt khẩn cấp `CHILDSAFE_DEMO_ONLY_MODE=true` rồi tắt lại `false`.
 
