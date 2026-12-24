@@ -46,9 +46,11 @@
     if (target && typeof target[method] === "function") {
       try {
         target[method](...args);
-      } catch {
-        // Keep content script resilient across UI module variants.
+      } catch (err) {
+        console.warn("[ChildSafe] UI call failed:", method, err);
       }
+    } else if (target) {
+      console.warn("[ChildSafe] Missing method:", method);
     }
   }
 
