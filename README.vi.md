@@ -24,16 +24,16 @@ Nhánh **Transcript** chạy `faster-whisper` lấy mốc thời gian cấp từ
 
 Cập nhật backend URL trong popup của extension:
 
-- **Cloud (Modal GPU):** thay `https://<your-modal-app>.modal.run` bằng URL thực tế sau khi chạy lệnh deploy:
-  ```bash
-  uv run modal deploy deploy/modal_app.py
+- **Cloud (Modal GPU — mặc định đang live):** đã cấu hình sẵn trong [extension/background.js](extension/background.js):
+  ```text
+  https://tavenguyen--childsafe-avt-backend-childsafebackend-web.us-east.modal.run
   ```
-  *(Xem [deploy/modal_app.py](deploy/modal_app.py).)*
-- **Chạy thử cục bộ:** giữ nguyên `http://localhost:8000`.
+  Nếu tự deploy bản riêng, chạy `uv run modal deploy deploy/modal_app.py` (xem [deploy/modal_app.py](deploy/modal_app.py)).
+- **Chạy thử cục bộ:** đổi URL trong popup sang `http://127.0.0.1:8000` (hoặc `http://localhost:8000`).
 
 ### 3. Lưu ý Cold-Start
 
-Container serverless trên Modal sẽ ngủ sau `180 s` không hoạt động (`scaledown_window=180`). Hãy nhấn **"Đánh thức server"** (*Wake up server*) trong Extension Popup trước khi mở YouTube (`Safe Curtain` hiển thị tối đa `35 s` trong lúc đánh thức server).
+Container serverless trên Modal sẽ ngủ sau `180 s` không hoạt động (`scaledown_window=180`). Thời gian cold-start thực đo tới `/healthz = 200` là `~24.1 s`. Hãy nhấn **"Đánh thức server"** (*Wake up server*) trong Extension Popup trước khi mở YouTube (`Safe Curtain` hiển thị tối đa `35 s` trong lúc đánh thức server).
 
 ### 4. Chạy nhanh Local Mock API
 

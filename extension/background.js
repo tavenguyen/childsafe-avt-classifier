@@ -6,7 +6,8 @@
  * on webNavigation.onCommitted, and dispatches early /video/prepare requests.
  */
 
-const DEFAULT_BACKEND_URL = "http://localhost:8000";
+const DEFAULT_BACKEND_URL =
+  "https://tavenguyen--childsafe-avt-backend-childsafebackend-web.us-east.modal.run";
 const URL_CACHE_TTL_MS = 10 * 60 * 1000; // 10 min
 const URL_CACHE_PREFIX = "url_check:";
 

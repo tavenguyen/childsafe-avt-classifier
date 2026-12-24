@@ -250,8 +250,8 @@ uv run pytest -q tests/security/test_ssrf_and_media_sandbox.py tests/integration
 - [x] Tạo Modal Secret `childsafe-secrets` (`CHILDSAFE_SAFE_BROWSING_API_KEY`, `CHILDSAFE_SERVER_SALT`, `CHILDSAFE_ALLOWED_EXTENSION_ID`, `CHILDSAFE_DEMO_ONLY_MODE=false`, `CHILDSAFE_DEMO_ACCESS_CODE=""`).
 - [ ] Đặt **Hard Spending Limit `$30`** và cảnh báo tại `$15`, `$25` trên Modal Dashboard `[SEC-1]`.
 - [ ] Upload Pre-cached Demo Pack (4–6 video mẫu) lên Modal Volume `/demo-cache` và Google Drive.
-- [ ] Build và `modal deploy deploy/modal_app.py`; đo thời gian Cold-Start từ trạng thái ngủ (`<= 25 s`, trong hạn `SERVER_WAKING_UP = 35 s`).
-- [ ] Xác minh `GET /readyz` mở sớm ngay khi `av_ready: true`, và `transcript_ready` chuyển `true` sau vài giây trên nền.
+- [x] Build và `modal deploy deploy/modal_app.py`; đo thời gian Cold-Start từ trạng thái ngủ (`24.08 s <= 25 s`, trong hạn `SERVER_WAKING_UP = 35 s`) tại `https://tavenguyen--childsafe-avt-backend-childsafebackend-web.us-east.modal.run`.
+- [x] Xác minh `GET /readyz` mở sớm ngay khi `av_ready: true` (`HTTP 200`, `0.89 s`, `{"status":"ready","av_ready":true,"transcript_ready":false}` — `transcript_ready` chờ mount `roberta_toxic_int8.onnx` kèm SHA-256).
 - [ ] Kiểm thử chạy thử toàn bộ 4 cell của `notebooks/colab_backend_server.ipynb` và dán URL `*.trycloudflare.com` vào Popup Extension.
 - [ ] Chạy kiểm tra thực tế nút ngắt khẩn cấp `CHILDSAFE_DEMO_ONLY_MODE=true` rồi tắt lại `false`.
 

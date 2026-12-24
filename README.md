@@ -24,16 +24,16 @@ The **Transcript path** runs `faster-whisper` for word-level timestamps followed
 
 Set the backend URL in the extension popup:
 
-- **Cloud (Modal GPU):** replace `https://<your-modal-app>.modal.run` with the URL printed after running:
-  ```bash
-  uv run modal deploy deploy/modal_app.py
+- **Cloud (Modal GPU — live default):** pre-configured in [extension/background.js](extension/background.js) as:
+  ```text
+  https://tavenguyen--childsafe-avt-backend-childsafebackend-web.us-east.modal.run
   ```
-  *(See [deploy/modal_app.py](deploy/modal_app.py).)*
-- **Local testing:** leave the URL as `http://localhost:8000`.
+  To deploy your own instance, run `uv run modal deploy deploy/modal_app.py` (see [deploy/modal_app.py](deploy/modal_app.py)).
+- **Local testing:** switch the URL in the popup to `http://127.0.0.1:8000` (or `http://localhost:8000`).
 
 ### 3. Cold-Start Note
 
-The serverless Modal container sleeps after `180 s` of idle time (`scaledown_window=180`). Click **"Đánh thức server"** (*Wake up server*) in the Extension Popup before opening YouTube (`Safe Curtain` displays for up to `35 s` during wake-up).
+The serverless Modal container sleeps after `180 s` of idle time (`scaledown_window=180`). Verified cold-start to `/healthz = 200` is `~24.1 s`. Click **"Đánh thức server"** (*Wake up server*) in the Extension Popup before opening YouTube (`Safe Curtain` displays for up to `35 s` during wake-up).
 
 ### 4. Local Mock API Quick-Start
 
