@@ -9,7 +9,7 @@ from typing import Any
 from childsafe_api.core.config import Settings
 from childsafe_api.core.errors import DemoOnlyRestrictedError, TranscriptWarmingUpError
 from childsafe_api.domain.models import ActionType, BeepMode, BeepSpanDomain
-from childsafe_api.domain.protocols import DemoCache, StateStore, TranscriptEngine
+from childsafe_api.domain.protocols import DemoCache, MediaDecoder, StateStore, TranscriptEngine
 from childsafe_api.domain.quantization import build_tr_cache_key, quantize_chunk_idx
 from childsafe_api.schemas.transcript import (
     BeepSpan,
@@ -51,6 +51,7 @@ class TranscriptOrchestrator:
         demo_cache: DemoCache,
         settings: Settings,
         single_flight: SingleFlight | None = None,
+        media_decoder: MediaDecoder | None = None,
         concurrency_limit: int = 2,
     ) -> None:
         self._state_store = state_store
@@ -58,6 +59,7 @@ class TranscriptOrchestrator:
         self._demo_cache = demo_cache
         self._settings = settings
         self._single_flight = single_flight if single_flight is not None else SingleFlight()
+        self._media_decoder = media_decoder
         self._semaphore = asyncio.Semaphore(max(1, concurrency_limit))
 
     async def infer_transcript(
@@ -117,9 +119,19 @@ class TranscriptOrchestrator:
                         )
                     return normalized
 
+            pcm_bytes = b""
+            if self._media_decoder is not None:
+                pcm_bytes = await self._media_decoder.decode_audio_chunk(
+                    str(req.session_id),
+                    req.source,
+                    req.video_id,
+                    req.chunk_start_sec,
+                    req.chunk_end_sec,
+                )
+
             async with self._semaphore:
                 output = await self._transcript_engine.infer_chunk(
-                    b"",
+                    pcm_bytes,
                     req.chunk_start_sec,
                     req.chunk_end_sec,
                     audio_lang=req.audio_lang,

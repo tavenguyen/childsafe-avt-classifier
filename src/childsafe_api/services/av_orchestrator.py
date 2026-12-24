@@ -34,6 +34,7 @@ from childsafe_api.domain.policy import (
 from childsafe_api.domain.protocols import (
     AVInferenceEngine,
     DemoCache,
+    MediaDecoder,
     MediaFetcher,
     StateStore,
 )
@@ -84,6 +85,7 @@ class AVOrchestrator:
         settings: Settings,
         single_flight: SingleFlight | None = None,
         media_fetcher: MediaFetcher | None = None,
+        media_decoder: MediaDecoder | None = None,
     ) -> None:
         self._state_store = state_store
         self._av_engine = av_engine
@@ -92,6 +94,7 @@ class AVOrchestrator:
         self._settings = settings
         self._single_flight = single_flight if single_flight is not None else SingleFlight()
         self._media_fetcher = media_fetcher
+        self._media_decoder = media_decoder
         self._known_durations: OrderedDict[str, float] = OrderedDict()
 
     def register_duration(self, source: str, video_id: str, duration_sec: float) -> None:
@@ -297,6 +300,17 @@ class AVOrchestrator:
                 "audio_lang": req.audio_lang,
                 "history": history,
             }
+            if self._media_decoder is not None:
+                rgb_bytes, pcm_bytes, audio_valid = await self._media_decoder.decode_av_window(
+                    session_id,
+                    req.source,
+                    req.video_id,
+                    w_start,
+                    req.window_sec,
+                )
+                item["rgb_bytes"] = rgb_bytes
+                item["pcm_bytes"] = pcm_bytes
+                item["audio_valid"] = audio_valid
 
             outputs = await self._av_engine.infer_batch([item])
             output = outputs[0]

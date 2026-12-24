@@ -333,11 +333,11 @@ class ChildSafeBackend:
             av_engine=av_engine,
             transcript_engine=transcript_engine,
             media_fetcher=media_fetcher,
+            media_decoder=media_decoder,
             state_store=state_store,
             url_checker=url_checker,
             demo_cache=demo_cache,
         )
-        fastapi_app.state.media_decoder = media_decoder
         self._app = fastapi_app
 
     @modal.asgi_app()

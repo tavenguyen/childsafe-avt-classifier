@@ -31,6 +31,7 @@ from childsafe_api.domain.policy import CalibrationConfig
 from childsafe_api.domain.protocols import (
     AVInferenceEngine,
     DemoCache,
+    MediaDecoder,
     MediaFetcher,
     StateStore,
     TranscriptEngine,
@@ -189,6 +190,7 @@ def create_app(
     av_engine: AVInferenceEngine | None = None,
     transcript_engine: TranscriptEngine | None = None,
     media_fetcher: MediaFetcher | None = None,
+    media_decoder: MediaDecoder | None = None,
     state_store: StateStore | None = None,
     url_checker: UrlChecker | None = None,
     demo_cache: DemoCache | None = None,
@@ -260,6 +262,7 @@ def create_app(
         app.state.av_engine = resolved_av_engine
         app.state.transcript_engine = resolved_tr_engine
         app.state.media_fetcher = resolved_media_fetcher
+        app.state.media_decoder = media_decoder
         app.state.rate_limiter = TieredRateLimiter()
         app.state.av_orchestrator = AVOrchestrator(
             state_store=resolved_store,
@@ -268,12 +271,14 @@ def create_app(
             calibration=calibration,
             settings=cfg,
             media_fetcher=resolved_media_fetcher,
+            media_decoder=media_decoder,
         )
         app.state.transcript_orchestrator = TranscriptOrchestrator(
             state_store=resolved_store,
             transcript_engine=resolved_tr_engine,
             demo_cache=resolved_demo_cache,
             settings=cfg,
+            media_decoder=media_decoder,
         )
 
         logger.info("ChildSafe API started (env=%s, mock_mode=%s)", cfg.env, cfg.mock_mode)
