@@ -282,7 +282,7 @@ uv run pip-audit --strict
 - `[MODIFY]` `README.md` và `README.vi.md`: gắn URL Modal cố định, hướng dẫn 3 bước `Load unpacked`, danh sách 4–6 link video mẫu thuộc Demo Pack, lưu ý Cold-Start (`10–20 s` + nút *"Đánh thức server"*), link video quay demo dự phòng, và hướng dẫn chuyển sang Colab Fallback.
 
 #### Checklist hoàn thành
-*(Đã dựng xong `scripts/benchmark_backend_batching.py` — test `--in-process-mock` pass, cập nhật `README.md` / `README.vi.md` `0` broken links, `ruff`/`ruff --select S`/`bandit` `0` lỗi, `pytest` `76 passed`, `git ls-files` `0` file nhạy cảm; `pip-audit --strict` phát hiện `pytest 8.4.2` `PYSEC-2026-1845` dev-only, cố định bản `9.0.3` khi muốn nâng cấp.)*
+*(Đã dựng xong `scripts/benchmark_backend_batching.py` — test `--in-process-mock` pass, cập nhật `README.md` / `README.vi.md` `0` broken links, `ruff`/`ruff --select S`/`bandit` `0` lỗi, `pytest` `76 passed`, `pip-audit --strict` `No known vulnerabilities found` sau khi nâng `pytest==9.2.0` + `pytest-asyncio==1.5.0`, `git ls-files` `0` file nhạy cảm. Xem báo cáo thực nghiệm triển khai & hạn chế tại [11-live-deployment-findings-and-limitations.md](./concepts/backend/11-live-deployment-findings-and-limitations.md).)*
 - [ ] Chạy `scripts/benchmark_backend_batching.py` (Kịch bản A, B, C) trên Modal GPU thật và lưu kết quả định lượng cho báo cáo (xác nhận `P95 <= 500 ms` ở Steady-State và `Peak VRAM < 12 GB` trên T4).
 - [ ] Chạy **E2E Acceptance Checklist** trên Chrome thật + Modal Live URL cho đủ 4 kịch bản demo:
   - [ ] Kịch bản 1 (Hoạt hình lành mạnh): `ALLOW`, phát mượt không nháy Safe Curtain.
