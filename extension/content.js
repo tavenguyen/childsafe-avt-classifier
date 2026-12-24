@@ -57,7 +57,7 @@
     safeCall(overlay, "setDemoHudEnabled", Boolean(settings.demoHudEnabled));
     safeCall(
       beepController,
-      "setMode",
+      "setGlobalMode",
       settings.beepMode === "silent_mute" ? "silent_mute" : "beep"
     );
 
@@ -71,12 +71,12 @@
     if (!protectionEnabled) return;
 
     const playerEl = adapter.getPlayerElement();
-    const videoEl = adapter.getVideoElement();
-    if (playerEl) safeCall(overlay, "mount", playerEl, videoEl);
+    if (playerEl) safeCall(overlay, "attach", playerEl);
 
     if (!state || !state.active) {
-      safeCall(overlay, "hideSafeCurtain");
-      safeCall(overlay, "hide");
+      if (!overlay || overlay.getState().mode !== "hard_block") {
+        safeCall(overlay, "hide");
+      }
       return;
     }
 
@@ -87,20 +87,13 @@
         state.message ||
         "Không thể phân tích video này lúc này.";
       safeCall(beepController, "stopImmediate");
-      safeCall(overlay, "showSafeCurtain", {
-        phase: "notice",
-        error_code: code,
-        message,
-      });
+      safeCall(overlay, "showSafeCurtain", code || "Thông báo kiểm duyệt", message);
       return;
     }
 
     // Fail-Closed Safe Curtain (waking_up 35 s, cold_start 8 s, steady_state 3 s).
-    safeCall(overlay, "showSafeCurtain", {
-      phase: state.phase || "steady_state",
-      error_code: state.error_code || null,
-      message: state.message || "Đang kiểm tra độ an toàn video...",
-    });
+    const key = state.phase === "waking_up" ? "waking" : "checking";
+    safeCall(overlay, "showSafeCurtain", key, state.message || undefined);
   }
 
   function handleAction(event) {
@@ -108,17 +101,18 @@
 
     const playerEl = adapter.getPlayerElement();
     const videoEl = adapter.getVideoElement();
-    if (playerEl) safeCall(overlay, "mount", playerEl, videoEl);
+    if (playerEl) safeCall(overlay, "attach", playerEl);
 
     if (event.action === "HARD_BLOCK") {
       safeCall(beepController, "stopImmediate");
       const reasonKey = event.triggered_label || event.reason || "";
-      const message =
+      const subtitle =
         HARD_BLOCK_MESSAGES[reasonKey] ||
         "Video này đã bị khóa do không phù hợp với trẻ em.";
       safeCall(overlay, "showHardBlock", {
+        title: "Video đã bị chặn để bảo vệ trẻ em",
+        subtitle,
         reason: reasonKey || "policy_violation",
-        message,
       });
       if (videoEl) {
         try {
@@ -131,7 +125,9 @@
       return;
     }
 
-    safeCall(overlay, "hideSafeCurtain");
+    if (!overlay || overlay.getState().mode !== "hard_block") {
+      safeCall(overlay, "hide");
+    }
   }
 
   function handleBeepSpans(spans, meta) {
@@ -143,14 +139,16 @@
 
   function handleHudUpdate(hudData) {
     if (!protectionEnabled) return;
-    safeCall(overlay, "updateHud", hudData);
+    const playerEl = adapter.getPlayerElement();
+    if (playerEl) safeCall(overlay, "attach", playerEl);
+    safeCall(overlay, "updateDemoHud", hudData);
   }
 
   function handleReset(reason) {
     safeCall(beepController, "stopImmediate");
     if (reason === "navigation") {
       safeCall(beepController, "clearSpans");
-      safeCall(overlay, "reset");
+      safeCall(overlay, "clear");
     }
   }
 
@@ -182,12 +180,14 @@
     if (areaName !== "local") return;
 
     if (changes.demoHudEnabled) {
+      const playerEl = adapter.getPlayerElement();
+      if (playerEl) safeCall(overlay, "attach", playerEl);
       safeCall(overlay, "setDemoHudEnabled", Boolean(changes.demoHudEnabled.newValue));
     }
 
     if (changes.beepMode) {
       const nextMode = changes.beepMode.newValue === "silent_mute" ? "silent_mute" : "beep";
-      safeCall(beepController, "setMode", nextMode);
+      safeCall(beepController, "setGlobalMode", nextMode);
     }
 
     if (changes.protectionEnabled) {
