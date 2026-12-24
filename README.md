@@ -53,12 +53,15 @@ CHILDSAFE_MOCK_MODE=true CHILDSAFE_ALLOWED_EXTENSION_ID=doobekkkkfpppkegogiihocb
 
 Anonymous YouTube extraction from Modal datacenter IPs was blocked across all tested clients (`9/9` with `node + ejs:github`, `5/5` with `yt-dlp-ejs`). Even with secondary-account cookies, Modal still received `HTTP 429` and missing `GVS PO Token / Data Sync ID` (`Requested format is not available`).
 
-- **What runs live 100% on Modal (`$0`):** both `Audio-Visual` (GPU T4, `555.6–607.9 ms` cold single window) and `Transcript` (CPU `faster-whisper small` + `RoBERTa ONNX INT8`, `mean_abs_diff = 0.004689`, `2341.6 ms`) run end-to-end on the **4 pre-cached demo videos** in `/demo-cache` (`-CZ0r6ZnyNc`, `1HsnvozTrhI`, `198ZAbIoi-k`, `2UXz_cw9HAw`).
+- **What runs live 100% on Modal (`$0`):** both `Audio-Visual` (GPU T4: **`449–479 ms`** steady-state, **`0.111 ms`** cache hit, `HARD_BLOCK` verified live on `1HsnvozTrhI` at `t=12 s` with `disturbing = 0.972`) and `Transcript` (CPU `faster-whisper small` + `RoBERTa ONNX INT8`, `mean_abs_diff = 0.004689`, `2341.6 ms`) run end-to-end on the **4 pre-cached demo videos** in `/demo-cache` (`-CZ0r6ZnyNc`, `1HsnvozTrhI`, `198ZAbIoi-k`, `2UXz_cw9HAw`).
 - **Known limitations:**
   1. New arbitrary YouTube links on the `$0` Modal cloud backend fail closed (`YOUTUBE_BOT_BLOCKED` / `INVALID_VIDEO`) without an ISP Proxy or residential IP.
-  2. Single-window AV latency above includes cold `ffmpeg` decode; multi-user steady-state `P50/P95/P99` and `Peak VRAM` require running [scripts/benchmark_backend_batching.py](scripts/benchmark_backend_batching.py).
-  3. Google Safe Browsing focuses on phishing/malware rather than newly created NSFW domains outside `StevenBlack/hosts`.
-  4. In the `29,500`-rule MV3 static cap (`malware -> porn -> gambling` priority), all Layer-1 slots are currently `malware`; `porn` and `gambling` are checked at Layer 2 (`blocklist_longtail.txt`).
+  2. Cold-start after `180 s` idle takes `~24.1 s` to wake the Modal T4 container; click **"Đánh thức server"** in the popup beforehand.
+  3. On a single IP, pressing `F5` replays cached window results (`~0.1 ms`, `0` GPU) rather than locking globally from `t=0 s` until `quorum_min_voters = 3` distinct `/24` subnets agree (`SEC-2` anti-sabotage).
+  4. Popup status text resets to *"Chưa kiểm tra"* on close/reopen even while the Modal container remains warm.
+  5. Single-user steady-state latency is verified; multi-user `P50/P95/P99` and `Peak VRAM` require running [scripts/benchmark_backend_batching.py](scripts/benchmark_backend_batching.py).
+  6. Google Safe Browsing focuses on phishing/malware rather than newly created NSFW domains outside `StevenBlack/hosts`.
+  7. In the `29,500`-rule MV3 static cap (`malware -> porn -> gambling` priority), all Layer-1 slots are currently `malware`; `porn` and `gambling` are checked at Layer 2 (`blocklist_longtail.txt`).
 
 ### 6. Future Work & Scaling Path
 

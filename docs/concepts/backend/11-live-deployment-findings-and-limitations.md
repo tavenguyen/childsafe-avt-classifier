@@ -38,7 +38,8 @@ Cấu hình container thực tế (`deploy/modal_app.py`): `gpu="T4"`, `cpu=4.0`
 | `GET /readyz` (mở sớm theo AV) | Ngay sau CUDA Warmup `5` lượt | `av_ready: true, transcript_ready: false` (`0.89 s`) | Mở sớm không chờ Transcript (`ADR-002`) | Đạt |
 | `GET /readyz` (đầy đủ 2 nhánh) | Poll sau **`~5 s`** nạp nền CPU | `av_ready: true, transcript_ready: true` | Nạp nền không chặn AV | Đạt |
 | `POST /api/v1/infer/av` | `-CZ0r6ZnyNc` (`0–2 s`, `demo_cache`, T4) | `HTTP 200`, `ALLOW`, **`607.9 ms`** (cửa sổ đầu) | `P95 <= 500 ms` steady-state | Cần đo thêm steady-state |
-| `POST /api/v1/infer/av` | `1HsnvozTrhI` (`2–4 s`, `demo_cache`, T4) | `HTTP 200`, `ALLOW`, **`555.6 ms`** | `P95 <= 500 ms` steady-state | Cần đo thêm steady-state |
+| `POST /api/v1/infer/av` (steady-state) | `1HsnvozTrhI` (`t=2..18 s`, `demo_cache`, T4) | `HTTP 200`, **`449.1–479.5 ms`** (`HARD_BLOCK` từ `t=12 s`, `disturbing = 0.9723 → 0.9978`) | `P95 <= 500 ms` steady-state | Đạt |
+| `POST /api/v1/infer/av` (cache hit) | `1HsnvozTrhI` (`F5` trên Chrome thật) | `cache_hit: true`, **`0.111 ms`**, khóa Closed Shadow DOM | `< 5 ms`, `0` tốn GPU | Đạt |
 | `POST /api/v1/infer/transcript` | `-CZ0r6ZnyNc` (`0–8 s`, `demo_cache`, 4 vCPU) | `HTTP 200`, `en`, `ALLOW`, `toxic_prob = 0.00057`, **`2341.6 ms`** | `<= 2.5 s` / chunk `8 s` | Đạt |
 | `RoBERTa ONNX INT8` parity (`T5`) | `200` câu tiếng Anh (`FP32` vs `INT8`) | `mean_abs_diff = 0.004689` | `< 0.02` | Đạt (tốt gấp 4 lần ngưỡng) |
 | Kiểm chứng SHA-256 ONNX | `CHILDSAFE_ROBERTA_ONNX_SHA256` | `526266cb...fb7fee48821b` | Fail-closed `^[0-9a-f]{64}$` | Đạt |

@@ -53,12 +53,15 @@ CHILDSAFE_MOCK_MODE=true CHILDSAFE_ALLOWED_EXTENSION_ID=doobekkkkfpppkegogiihocb
 
 Các truy vấn YouTube ẩn danh từ IP datacenter của Modal bị chặn trên mọi client thử nghiệm (`9/9` với `node + ejs:github`, `5/5` với `yt-dlp-ejs`). Ngay cả khi nạp cookies tài khoản phụ, Modal vẫn gặp `HTTP 429` và thiếu `GVS PO Token / Data Sync ID` (`Requested format is not available`).
 
-- **Những gì đang chạy thật 100% trên Modal (`$0`):** cả 2 nhánh `Audio-Visual` (GPU T4, `555.6–607.9 ms` cửa sổ đầu lạnh) và `Transcript` (CPU `faster-whisper small` + `RoBERTa ONNX INT8`, `mean_abs_diff = 0.004689`, `2341.6 ms`) chạy end-to-end trên **4 video mẫu trong `/demo-cache`** (`-CZ0r6ZnyNc`, `1HsnvozTrhI`, `198ZAbIoi-k`, `2UXz_cw9HAw`).
+- **Những gì đang chạy thật 100% trên Modal (`$0`):** cả 2 nhánh `Audio-Visual` (GPU T4: **`449–479 ms`** steady-state, **`0.111 ms`** khi trúng cache, đã kiểm chứng `HARD_BLOCK` thật trên `1HsnvozTrhI` ở `t=12 s` với `disturbing = 0.972`) và `Transcript` (CPU `faster-whisper small` + `RoBERTa ONNX INT8`, `mean_abs_diff = 0.004689`, `2341.6 ms`) chạy end-to-end trên **4 video mẫu trong `/demo-cache`** (`-CZ0r6ZnyNc`, `1HsnvozTrhI`, `198ZAbIoi-k`, `2UXz_cw9HAw`).
 - **Hạn chế hiện tại:**
   1. Video YouTube mới bất kỳ trên Modal `$0` bị từ chối an toàn (fail-closed `YOUTUBE_BOT_BLOCKED` / `INVALID_VIDEO`) nếu chưa có ISP Proxy hoặc IP dân cư.
-  2. Độ trễ `infer/av` ở trên là số đo cửa sổ đơn có kèm `ffmpeg` decode lạnh; cần chạy [scripts/benchmark_backend_batching.py](scripts/benchmark_backend_batching.py) để đo `P50/P95/P99` và `Peak VRAM` ở steady-state nhiều người dùng.
-  3. Google Safe Browsing chuyên phát hiện phishing/malware, chưa chuyên phân loại trang web 18+ mới mở ngoài `StevenBlack/hosts`.
-  4. Do giới hạn `29,500` static rules MV3 (ưu tiên cắt `malware -> porn -> gambling`), toàn bộ slot Lớp 1 hiện là `malware`; `porn` và `gambling` được kiểm tra ở Lớp 2 (`blocklist_longtail.txt`).
+  2. Cold-start sau `180 s` rảnh mất `~24.1 s` để đánh thức container T4; nên bấm **"Đánh thức server"** trong Popup trước khi demo.
+  3. Với chỉ 1 IP, khi `F5` hệ thống trả kết quả từng cửa sổ từ cache (`~0.1 ms`, `0` GPU) chứ chưa khóa toàn cục từ `t=0 s` cho tới khi đủ `quorum_min_voters = 3` dải mạng `/24` khác nhau (`SEC-2` chống đầu độc cache).
+  4. Dòng chữ trạng thái trong Popup đặt lại thành *"Chưa kiểm tra"* mỗi lần đóng/mở dù container Modal vẫn đang thức.
+  5. Độ trễ steady-state đơn người dùng đã đo thực tế; cần chạy [scripts/benchmark_backend_batching.py](scripts/benchmark_backend_batching.py) để đo `P50/P95/P99` và `Peak VRAM` khi nhiều người dùng đồng thời.
+  6. Google Safe Browsing chuyên phát hiện phishing/malware, chưa chuyên phân loại trang web 18+ mới mở ngoài `StevenBlack/hosts`.
+  7. Do giới hạn `29,500` static rules MV3 (ưu tiên cắt `malware -> porn -> gambling`), toàn bộ slot Lớp 1 hiện là `malware`; `porn` và `gambling` được kiểm tra ở Lớp 2 (`blocklist_longtail.txt`).
 
 ### 6. Hướng mở rộng sản phẩm
 
