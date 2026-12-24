@@ -535,7 +535,7 @@ class CausalFusionAVEngine:
             label: float(last_logits[idx]) for idx, label in enumerate(DEFAULT_LABEL_ORDER)
         }
         probs_map = {
-            label: _sigmoid(logits_map[label] / self._calibration.temperature[label])
+            label: _sigmoid(logits_map[label] / self._calibration.temperatures[label])
             for label in DEFAULT_LABEL_ORDER
         }
         entry_out = _pack_feature_entry(v_dyn, v_stat_raw, audio, audio_valid, window_idx)

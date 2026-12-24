@@ -327,7 +327,11 @@ def create_app(
 
     @app.exception_handler(Exception)
     async def _handle_unexpected_error(_request: Request, exc: Exception) -> JSONResponse:
-        logger.error("Unhandled exception: %s", type(exc).__name__)
+        tb = exc.__traceback__
+        while tb is not None and tb.tb_next is not None:
+            tb = tb.tb_next
+        loc = f"{tb.tb_frame.f_code.co_filename}:{tb.tb_lineno}" if tb is not None else "unknown"
+        logger.error("Unhandled exception: %s at %s", type(exc).__name__, loc)
         headers = {k.decode("latin-1"): v.decode("latin-1") for k, v in _SECURITY_HEADERS}
         return JSONResponse(
             status_code=500,
