@@ -5,10 +5,12 @@ All tests run with 0 GPU, 0 real network calls, and 0 real ffmpeg/yt-dlp executi
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import socket
 import sys
+import time
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -1198,3 +1200,127 @@ def test_build_av_chunk_ffmpeg_cmd_local_fast_bilinear() -> None:
     assert cmd[cmd.index("-protocol_whitelist") + 1] == "file"
     assert "scale=224:224:flags=bilinear" in cmd
     assert cmd[cmd.index("-threads") + 1] == "2"
+
+
+def test_ffmpeg_cmds_include_sanitized_user_agent_on_remote_only() -> None:
+    av_remote = local_helper.build_av_chunk_ffmpeg_cmd(
+        _FAKE_CDN_URL,
+        start_sec=4.0,
+        out_path="out.mp4",
+        is_local=False,
+        user_agent="Mozilla/5.0\r\nEvil: 1",
+    )
+    av_ua_idx = av_remote.index("-user_agent")
+    assert av_ua_idx < av_remote.index("-i")
+    assert av_remote[av_ua_idx + 1] == "Mozilla/5.0Evil: 1"
+    assert "\r" not in av_remote[av_ua_idx + 1]
+    assert "\n" not in av_remote[av_ua_idx + 1]
+
+    av_local = local_helper.build_av_chunk_ffmpeg_cmd(
+        "local_video.mp4",
+        start_sec=4.0,
+        out_path="out.mp4",
+        is_local=True,
+        user_agent="Mozilla/5.0\r\nEvil: 1",
+    )
+    assert "-user_agent" not in av_local
+
+    tr_remote = local_helper.build_tr_chunk_ffmpeg_cmd(
+        _FAKE_CDN_URL,
+        start_sec=0.0,
+        end_sec=8.0,
+        out_path="out.wav",
+        is_local=False,
+        user_agent="Mozilla/5.0",
+    )
+    tr_ua_idx = tr_remote.index("-user_agent")
+    assert tr_ua_idx < tr_remote.index("-i")
+    assert tr_remote[tr_ua_idx + 1] == "Mozilla/5.0"
+
+    tr_local = local_helper.build_tr_chunk_ffmpeg_cmd(
+        "local_video.mp4",
+        start_sec=0.0,
+        end_sec=8.0,
+        out_path="out.wav",
+        is_local=True,
+        user_agent="Mozilla/5.0",
+    )
+    assert "-user_agent" not in tr_local
+
+
+@pytest.mark.asyncio
+async def test_local_helper_single_flight_deduplicates_concurrent_prepare_and_av(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ytdlp_calls = 0
+    ffmpeg_calls = 0
+
+    def _fake_ytdlp(watch_url: str, timeout_sec: float) -> dict[str, Any]:
+        nonlocal ytdlp_calls
+        _ = (watch_url, timeout_sec)
+        ytdlp_calls += 1
+        time.sleep(0.05)
+        return {"is_live": False, "age_limit": 0, "duration": 120, "url": _FAKE_CDN_URL}
+
+    async def _fake_ffmpeg(
+        cmd: list[str],
+        out_path: Path,
+        *,
+        max_bytes: int,
+        timeout_sec: float,
+    ) -> bytes:
+        nonlocal ffmpeg_calls
+        _ = (cmd, out_path, max_bytes, timeout_sec)
+        ffmpeg_calls += 1
+        await asyncio.sleep(0.05)
+        return _VALID_MP4_BYTES
+
+    async def _noop_prefetch(*_args: Any, **_kwargs: Any) -> Path | None:
+        return None
+
+    def _mock_modal(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/infer/av-chunk":
+            return httpx.Response(200, json={"ok": True, "cache_hit": False})
+        return httpx.Response(404)
+
+    monkeypatch.setattr(local_helper, "_extract_ytdlp_info_sync", _fake_ytdlp)
+    monkeypatch.setattr(local_helper, "_run_ffmpeg_to_bytes", _fake_ffmpeg)
+    monkeypatch.setattr(local_helper, "_download_muxed_stream_async", _noop_prefetch)
+
+    app = local_helper.create_helper_app(
+        "https://demo.modal.run",
+        transport=httpx.MockTransport(_mock_modal),
+        dns_resolver=_fake_public_dns,
+    )
+    video_id = "dQw4w9WgXcQ"
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8000",
+        ) as client,
+    ):
+        prepare_resps = await asyncio.gather(
+            *(
+                client.post(
+                    "/api/v1/video/prepare",
+                    json={"session_id": str(uuid4()), "source": "youtube", "video_id": video_id},
+                )
+                for _ in range(3)
+            )
+        )
+        assert all(r.status_code == 200 for r in prepare_resps)
+        assert ytdlp_calls == 1
+
+        av_resps = await asyncio.gather(
+            *(
+                client.post(
+                    "/api/v1/infer/av",
+                    json=_av_meta(video_id=video_id, timestamp_sec=4.0),
+                )
+                for _ in range(3)
+            )
+        )
+        assert all(r.status_code == 200 for r in av_resps)
+        assert ffmpeg_calls == 1

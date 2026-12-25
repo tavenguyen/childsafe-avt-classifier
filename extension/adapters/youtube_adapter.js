@@ -18,7 +18,8 @@
   const BCP47_HINT_RE = /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})?$/;
 
   const AV_WINDOW_SEC = 2.0;
-  const AV_LOOKAHEAD_WINDOWS = 2; // 4.0 s ahead of currentTime
+  const AV_LOOKAHEAD_WINDOWS = 3; // 6.0 s ahead of currentTime
+  const MAX_INFLIGHT_AV_WINDOWS = 2;
   const TRANSCRIPT_CHUNK_SEC = 8.0;
   const TRANSCRIPT_STRIDE_SEC = 6.0;
   const TRANSCRIPT_OVERLAP_SEC = 2.0;
@@ -27,6 +28,7 @@
   const SCHEDULER_INTERVAL_MS = 500;
   const TRANSCRIPT_WARMUP_RETRY_MS = 2_000;
   const PLAYER_WAIT_TIMEOUT_MS = 5_000;
+  const READY_CACHE_MS = 60_000;
 
   class ChildSafeYouTubeAdapter extends BaseAdapter {
     constructor(callbacks = {}) {
@@ -52,6 +54,8 @@
       this.isSpecialNotice = false;
       this.isColdStart = true;
       this.serverReady = false;
+      this.lastReadyAt = 0;
+      this.consecutiveAvErrors = 0;
       this.navigationGen = 0;
 
       /** @type {Set<number>} */
@@ -278,6 +282,7 @@
       this.isHardBlocked = false;
       this.isSpecialNotice = false;
       this.isColdStart = true;
+      this.consecutiveAvErrors = 0;
     }
 
     _handleNavigateFinish() {
@@ -319,37 +324,58 @@
       if (!found || gen !== this.navigationGen || !this.mounted) return;
 
       // 1. Auto-wake /readyz (handles Modal cold-start 503, timeout, or network wake cleanly).
-      const readyRes = await this._sendMessage({
-        type: "GET_READY",
-        phase: "waking_up",
-      });
-      if (gen !== this.navigationGen || !this.mounted) return;
-
-      if (!readyRes.ok) {
-        if (readyRes.aborted) return;
-        this.callbacks.onSafeCurtain({
-          active: true,
-          phase: "waking_up",
-          message: "Đang tự động đánh thức máy chủ GPU...",
-        });
-        const wakeRes = await this._sendMessage({
+      if (!(this.serverReady && Date.now() - this.lastReadyAt < READY_CACHE_MS)) {
+        const readyRes = await this._sendMessage({
           type: "GET_READY",
           phase: "waking_up",
         });
         if (gen !== this.navigationGen || !this.mounted) return;
-        if (!wakeRes.ok) {
-          this._handleBackendError(wakeRes, "waking_up");
-          return;
-        }
-      }
-      this.serverReady = true;
 
-      // 2. Check cached global video verdict for instant 0 s HARD_BLOCK.
-      const statusRes = await this._sendMessage({
-        type: "GET_VIDEO_STATUS",
-        video_id: this.videoId,
-        phase: "steady_state",
+        if (!readyRes.ok) {
+          if (readyRes.aborted) return;
+          this.callbacks.onSafeCurtain({
+            active: true,
+            phase: "waking_up",
+            message: "Đang tự động đánh thức máy chủ GPU...",
+          });
+          const wakeRes = await this._sendMessage({
+            type: "GET_READY",
+            phase: "waking_up",
+          });
+          if (gen !== this.navigationGen || !this.mounted) return;
+          if (!wakeRes.ok) {
+            this._handleBackendError(wakeRes, "waking_up");
+            return;
+          }
+        }
+        this.serverReady = true;
+        this.lastReadyAt = Date.now();
+      }
+
+      // 2. Run GET_VIDEO_STATUS and PREPARE_VIDEO in parallel.
+      this.callbacks.onSafeCurtain({
+        active: true,
+        phase: "cold_start",
+        message: "Đang kiểm tra độ an toàn video...",
       });
+
+      const [statusRes, prepRes] = await Promise.all([
+        this._sendMessage({
+          type: "GET_VIDEO_STATUS",
+          video_id: this.videoId,
+          phase: "steady_state",
+        }),
+        this._sendMessage({
+          type: "PREPARE_VIDEO",
+          phase: "cold_start",
+          payload: {
+            session_id: this.sessionId,
+            video_id: this.videoId,
+            start_sec: this.videoEl ? this.videoEl.currentTime || 0.0 : 0.0,
+            audio_lang: this.getAudioLang(),
+          },
+        }),
+      ]);
       if (gen !== this.navigationGen || !this.mounted) return;
 
       if (statusRes.ok && statusRes.data && statusRes.data.verdict === "HARD_BLOCK") {
@@ -360,26 +386,8 @@
         return;
       }
 
-      // 3. Call /video/prepare (may return instant platform_age_restricted HARD_BLOCK).
-      this.callbacks.onSafeCurtain({
-        active: true,
-        phase: "cold_start",
-        message: "Đang kiểm tra độ an toàn video...",
-      });
-
-      const prepRes = await this._sendMessage({
-        type: "PREPARE_VIDEO",
-        phase: "cold_start",
-        payload: {
-          session_id: this.sessionId,
-          video_id: this.videoId,
-          start_sec: this.videoEl ? this.videoEl.currentTime || 0.0 : 0.0,
-          audio_lang: this.getAudioLang(),
-        },
-      });
-      if (gen !== this.navigationGen || !this.mounted) return;
-
       if (!prepRes.ok) {
+        this.lastReadyAt = 0;
         this._handleBackendError(prepRes, "cold_start");
         return;
       }
@@ -592,20 +600,24 @@
         if (this.inFlightWindows.has(winIdx) || this.completedWindows.has(winIdx)) continue;
 
         const isSafeStart = offset === 0 && (this.isColdStart || forceSafeStart);
+        if (!isSafeStart && this.inFlightWindows.size >= MAX_INFLIGHT_AV_WINDOWS) break;
         this._dispatchAvWindow(gen, winIdx, winStart, playbackRate, audioLang, isSafeStart);
       }
 
       // 2. Transcript Chunks (8.0 s, stride 6.0 s, overlap 2.0 s)
-      const currentChunkIdx = Math.floor(currentTime / TRANSCRIPT_STRIDE_SEC);
-      for (let offset = 0; offset <= 1; offset++) {
-        const chunkIdx = currentChunkIdx + offset;
-        const chunkStart = chunkIdx * TRANSCRIPT_STRIDE_SEC;
-        if (chunkStart >= duration) break;
-        const chunkEnd = Math.min(chunkStart + TRANSCRIPT_CHUNK_SEC, duration);
-        if (chunkEnd <= chunkStart) break;
-        if (this.inFlightChunks.has(chunkIdx) || this.completedChunks.has(chunkIdx)) continue;
+      // Defer Transcript until t=0 s safe_start completes so Safe Curtain lifts fast.
+      if (!this.isColdStart && !forceSafeStart) {
+        const currentChunkIdx = Math.floor(currentTime / TRANSCRIPT_STRIDE_SEC);
+        for (let offset = 0; offset <= 1; offset++) {
+          const chunkIdx = currentChunkIdx + offset;
+          const chunkStart = chunkIdx * TRANSCRIPT_STRIDE_SEC;
+          if (chunkStart >= duration) break;
+          const chunkEnd = Math.min(chunkStart + TRANSCRIPT_CHUNK_SEC, duration);
+          if (chunkEnd <= chunkStart) break;
+          if (this.inFlightChunks.has(chunkIdx) || this.completedChunks.has(chunkIdx)) continue;
 
-        this._dispatchTranscriptChunk(gen, chunkIdx, chunkStart, chunkEnd, audioLang);
+          this._dispatchTranscriptChunk(gen, chunkIdx, chunkStart, chunkEnd, audioLang);
+        }
       }
     }
 
@@ -633,11 +645,29 @@
 
       if (!res.ok) {
         if (!res.aborted) {
-          this._handleBackendError(res, isSafeStart ? "cold_start" : "steady_state");
+          const code = res.error_code;
+          if (
+            code === "YOUTUBE_BOT_BLOCKED" ||
+            code === "UNSUPPORTED_LIVESTREAM" ||
+            code === "DEMO_ONLY_RESTRICTED"
+          ) {
+            this._handleBackendError(res, isSafeStart ? "cold_start" : "steady_state");
+            return;
+          }
+
+          this.consecutiveAvErrors += 1;
+          const currentWinIdx =
+            this.videoEl && Number.isFinite(this.videoEl.currentTime)
+              ? Math.floor(Math.max(0, this.videoEl.currentTime) / AV_WINDOW_SEC)
+              : 0;
+          if (isSafeStart || winIdx <= currentWinIdx || this.consecutiveAvErrors >= 3) {
+            this._handleBackendError(res, isSafeStart ? "cold_start" : "steady_state");
+          }
         }
         return;
       }
 
+      this.consecutiveAvErrors = 0;
       this.completedWindows.add(winIdx);
       const data = res.data || {};
 
