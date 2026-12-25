@@ -128,17 +128,12 @@ if (-not [string]::IsNullOrEmpty($DemoCode)) {
 }
 Set-Content -Path $EnvFile -Value $envLines -Encoding UTF8
 
-# Restrict ACL on helper.env to current user only
+# Restrict ACL on helper.env to current user only (no admin / SeSecurityPrivilege required)
 $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-$acl = New-Object System.Security.AccessControl.FileSecurity
-$acl.SetAccessRuleProtection($true, $false)
-$rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-    $currentUser,
-    "FullControl",
-    "Allow"
-)
-$acl.SetAccessRule($rule)
-Set-Acl -Path $EnvFile -AclObject $acl
+& icacls $EnvFile /inheritance:r /grant:r "${currentUser}:(F)" | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    Write-Warning "Could not tighten ACL on $EnvFile (exit code $LASTEXITCODE); continuing."
+}
 
 # Write PowerShell runner script that loads helper.env and starts local_helper.py
 $runnerContent = @"
