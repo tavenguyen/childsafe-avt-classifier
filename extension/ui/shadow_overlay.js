@@ -354,6 +354,8 @@
       this._hostAttrObserver = null;
       this._healing = false;
       this._guardsAttached = false;
+      this._savedUserMuted = null;
+      this._pausedByOverlay = false;
 
       this._onPlayGuard = this._handlePlayGuard.bind(this);
       this._onVolumeGuard = this._handleVolumeGuard.bind(this);
@@ -494,8 +496,12 @@
     }
 
     hide() {
+      const prevMode = this._mode;
       this._mode = "idle";
       this._render();
+      if (prevMode === "safe_curtain" || prevMode === "notice") {
+        this._restoreVideoLock(prevMode === "safe_curtain");
+      }
     }
 
     clear() {
@@ -519,7 +525,14 @@
     }
 
     destroy() {
+      const prevMode = this._mode;
       this._mode = "idle";
+      if (prevMode === "safe_curtain" || prevMode === "notice") {
+        this._restoreVideoLock(false);
+      } else {
+        this._savedUserMuted = null;
+        this._pausedByOverlay = false;
+      }
       this._detachObservers();
       this._unbindVideoGuards();
       if (this._host && this._host.parentElement) {
@@ -742,7 +755,11 @@
         this._video.addEventListener("play", this._onPlayGuard, true);
         this._video.addEventListener("volumechange", this._onVolumeGuard, true);
       }
+      if (this._savedUserMuted === null) {
+        this._savedUserMuted = Boolean(video.muted);
+      }
       if (!video.paused) {
+        this._pausedByOverlay = true;
         try {
           video.pause();
         } catch (_) {
@@ -751,6 +768,29 @@
       }
       if (!video.muted) {
         video.muted = true;
+      }
+    }
+
+    _restoreVideoLock(shouldResumePlay) {
+      const video = this._video || findActiveVideo(this._container);
+      const savedMuted = this._savedUserMuted;
+      const shouldPlay = Boolean(shouldResumePlay && this._pausedByOverlay);
+      this._savedUserMuted = null;
+      this._pausedByOverlay = false;
+
+      if (!video) return;
+      if (savedMuted !== null) {
+        video.muted = savedMuted;
+      }
+      if (shouldPlay && video.paused) {
+        try {
+          const playPromise = video.play();
+          if (playPromise && typeof playPromise.catch === "function") {
+            playPromise.catch(() => {});
+          }
+        } catch (_) {
+          // ignore autoplay restriction errors
+        }
       }
     }
 
