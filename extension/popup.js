@@ -146,7 +146,7 @@
 
       try {
         chrome.runtime.sendMessage(
-          { type: "GET_READY", backendUrl },
+          { type: "GET_READY", backendUrl, phase: "waking_up" },
           (resp) => {
             if (chrome.runtime.lastError) {
               resolve({ ok: false, error: chrome.runtime.lastError.message });
@@ -236,7 +236,9 @@
     if (wakeBtn) {
       wakeBtn.addEventListener("click", async () => {
         if (urlError) urlError.textContent = "";
-        if (statusLine) statusLine.textContent = "Đang đánh thức server...";
+        if (statusLine) {
+          statusLine.textContent = "Đang đánh thức server (có thể mất 20–30 s)...";
+        }
         setStatusIndicator(statusDot, "warming");
 
         const check = validateBackendUrl(urlInput ? urlInput.value : "");
