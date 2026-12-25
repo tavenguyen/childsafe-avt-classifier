@@ -46,6 +46,11 @@
       title: "Chặn tải video YouTube",
       subtitle:
         "Chế độ Demo chỉ phân tích các video đã có sẵn trên máy chủ đám mây."
+    },
+    video_unavailable: {
+      title: "Không thể phát video này",
+      subtitle:
+        "Video bị hạn chế, đã xóa hoặc không có định dạng phù hợp để kiểm tra an toàn."
     }
   };
 
@@ -806,7 +811,7 @@
       const video = this._video || findActiveVideo(this._container);
       const savedMuted = this._savedUserMuted;
       const savedDisablePip = this._savedDisablePip;
-      const shouldPlay = Boolean(shouldResumePlay && this._pausedByOverlay);
+      const wasPausedByOverlay = this._pausedByOverlay;
       this._savedUserMuted = null;
       this._savedDisablePip = null;
       this._pausedByOverlay = false;
@@ -818,6 +823,9 @@
       if (savedDisablePip !== null) {
         video.disablePictureInPicture = savedDisablePip;
       }
+      const shouldPlay =
+        Boolean(shouldResumePlay) &&
+        (wasPausedByOverlay || (video.currentTime < 1.0 && !video.ended));
       if (shouldPlay && video.paused) {
         try {
           const playPromise = video.play();
@@ -868,6 +876,9 @@
       if (!this.isBlocking()) return;
       if (event && typeof event.stopImmediatePropagation === "function") {
         event.stopImmediatePropagation();
+      }
+      if (this._mode === "safe_curtain") {
+        this._pausedByOverlay = true;
       }
       this._enforceVideoLock();
     }

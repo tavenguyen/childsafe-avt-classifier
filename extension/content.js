@@ -33,6 +33,12 @@
       subtitle:
         "Chế độ Demo chỉ phân tích các video đã có sẵn trên máy chủ đám mây.",
     },
+    VIDEO_UNAVAILABLE: {
+      key: "video_unavailable",
+      title: "Không thể phát video này",
+      subtitle:
+        "Video bị hạn chế, đã xóa hoặc không có định dạng phù hợp để kiểm tra an toàn.",
+    },
   });
 
   const overlay =

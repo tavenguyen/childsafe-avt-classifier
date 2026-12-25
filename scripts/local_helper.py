@@ -113,10 +113,32 @@ _AGE_RESTRICTED_MARKERS = (
     "age verification",
 )
 _LIVE_MARKERS = (
+    "is_live",
+    "is_upcoming",
     "is live",
     "live event",
     "live stream",
     "premiere",
+)
+_UNAVAILABLE_MARKERS = (
+    "has_drm",
+    "drm",
+    "video unavailable",
+    "private video",
+    "members-only",
+    "not available in your country",
+    "has been removed",
+    "requested format is not available",
+    "no playable video stream",
+)
+_NEG_UNAVAILABLE_TTL_SEC = 60.0
+_NEG_UNAVAILABLE_MAX_ENTRIES = 200
+_NON_MEDIA_CONTENT_TYPES = (
+    "text/html",
+    "application/json",
+    "mpegurl",
+    "dash+xml",
+    "text/plain",
 )
 _RETRYABLE_STREAM_ERROR_MARKERS = (
     "403",
@@ -808,6 +830,62 @@ def _build_cached_result_response(
     return JSONResponse(status_code=200, content=parsed)
 
 
+class _NegativeUnavailableCache:
+    """Bounded LRU+TTL negative cache for unrecoverable VIDEO_UNAVAILABLE results."""
+
+    def __init__(
+        self,
+        *,
+        max_entries: int = _NEG_UNAVAILABLE_MAX_ENTRIES,
+        ttl_sec: float = _NEG_UNAVAILABLE_TTL_SEC,
+    ) -> None:
+        self._max_entries = max(1, max_entries)
+        self._ttl_sec = max(1.0, ttl_sec)
+        self._entries: OrderedDict[str, tuple[str, float]] = OrderedDict()
+
+    def get(self, video_id: str) -> str | None:
+        item = self._entries.get(video_id)
+        if item is None:
+            return None
+        detail, expires_at = item
+        if time.monotonic() >= expires_at:
+            self._entries.pop(video_id, None)
+            return None
+        self._entries.move_to_end(video_id)
+        return detail
+
+    def put(self, video_id: str, detail: str) -> None:
+        now = time.monotonic()
+        expired = [k for k, (_, exp) in self._entries.items() if exp <= now]
+        for k in expired:
+            self._entries.pop(k, None)
+        self._entries.pop(video_id, None)
+        while len(self._entries) >= self._max_entries:
+            self._entries.popitem(last=False)
+        self._entries[video_id] = (detail, now + self._ttl_sec)
+
+
+def _detect_js_runtimes() -> dict[str, dict[str, str]]:
+    """Detect installed JS runtimes (deno, node) for yt-dlp without using a shell."""
+    runtimes: dict[str, dict[str, str]] = {}
+    for runtime in ("deno", "node"):
+        path = shutil.which(runtime)
+        if path:
+            runtimes[runtime] = {"path": path}
+    return runtimes
+
+
+def _is_hls_or_manifest_url(url: str) -> bool:
+    """Return True when URL points to an HLS playlist or manifest host."""
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if host == "manifest.googlevideo.com":
+        return True
+    path_lower = parsed.path.lower()
+    query_lower = parsed.query.lower()
+    return ".m3u8" in path_lower or ".m3u8" in query_lower
+
+
 def _sanitize_user_agent(raw: object) -> str | None:
     """Strip control characters from a User-Agent header value."""
     if not isinstance(raw, str):
@@ -914,9 +992,9 @@ def _download_video_to_buffer_sync(
         "socket_timeout": timeout_sec,
         "outtmpl": str(out_dir / f"{vid}.%(ext)s"),
     }
-    node_path = shutil.which("node")
-    if node_path:
-        opts["js_runtimes"] = {"node": {"path": node_path}}
+    js_runtimes = _detect_js_runtimes()
+    if js_runtimes:
+        opts["js_runtimes"] = js_runtimes
 
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
@@ -986,6 +1064,15 @@ async def _download_muxed_stream_async(
                     part_path.unlink(missing_ok=True)
                     return None
 
+                if _is_hls_or_manifest_url(safe_url):
+                    logger.debug(
+                        "Local buffer download skipped (HLS/manifest URL) for video_id=%s hop=%d",
+                        vid,
+                        hop,
+                    )
+                    part_path.unlink(missing_ok=True)
+                    return None
+
                 async with client.stream("GET", safe_url, headers=headers) as resp:
                     if resp.status_code in _REDIRECT_STATUS_CODES:
                         location = resp.headers.get("location")
@@ -1007,6 +1094,17 @@ async def _download_muxed_stream_async(
                             "Local buffer download aborted for video_id=%s status=%d",
                             vid,
                             resp.status_code,
+                        )
+                        part_path.unlink(missing_ok=True)
+                        return None
+
+                    content_type = resp.headers.get("content-type", "").lower()
+                    if any(marker in content_type for marker in _NON_MEDIA_CONTENT_TYPES):
+                        logger.debug(
+                            "Local buffer download aborted (non-media content-type=%r) "
+                            "for video_id=%s",
+                            content_type,
+                            vid,
                         )
                         part_path.unlink(missing_ok=True)
                         return None
@@ -1095,19 +1193,11 @@ def _extract_ytdlp_info_sync(watch_url: str, timeout_sec: float) -> dict[str, An
         "noplaylist": True,
         "allowed_extractors": ["youtube"],
         "socket_timeout": timeout_sec,
-        "format": (
-            "best[height<=360][acodec!=none][vcodec!=none]/"
-            "bestvideo[height<=240]+bestaudio/"
-            "bestvideo[height<=360]+bestaudio/"
-            "bestvideo[height<=480]+bestaudio/"
-            "bestvideo+bestaudio/"
-            "best[height<=480]/"
-            "best"
-        ),
+        "format": None,
     }
-    node_path = shutil.which("node")
-    if node_path:
-        opts["js_runtimes"] = {"node": {"path": node_path}}
+    js_runtimes = _detect_js_runtimes()
+    if js_runtimes:
+        opts["js_runtimes"] = js_runtimes
 
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(watch_url, download=False)
@@ -1116,94 +1206,198 @@ def _extract_ytdlp_info_sync(watch_url: str, timeout_sec: float) -> dict[str, An
     return info
 
 
-def _extract_stream_urls_from_info(
+def _is_usable_format(fmt: Any) -> bool:
+    """Return True when a yt-dlp format entry is a playable, non-DRM media stream."""
+    if not isinstance(fmt, dict):
+        return False
+    raw_url = fmt.get("url")
+    if not isinstance(raw_url, str) or not raw_url:
+        return False
+    if fmt.get("has_drm") is True:
+        return False
+    if str(fmt.get("ext") or "").lower() == "mhtml":
+        return False
+    return not (fmt.get("vcodec") == "none" and fmt.get("acodec") in (None, "none"))
+
+
+def _protocol_rank(fmt: dict[str, Any]) -> int:
+    """Rank format protocol: 0=direct HTTP(S), 1=HLS (m3u8), 2=other."""
+    proto = str(fmt.get("protocol") or "").strip().lower()
+    if proto in ("https", "http"):
+        return 0
+    if proto in ("m3u8_native", "m3u8"):
+        return 1
+    if not proto:
+        raw_url = str(fmt.get("url") or "")
+        if urlsplit(raw_url).scheme.lower() in ("https", "http"):
+            return 1 if _is_hls_or_manifest_url(raw_url) else 0
+    return 2
+
+
+def _min_video_dim(fmt: dict[str, Any]) -> int:
+    """Return the shortest video side (handles vertical/Shorts) or 9999 if unknown."""
+    width = fmt.get("width")
+    height = fmt.get("height")
+    has_w = isinstance(width, (int, float)) and not isinstance(width, bool) and width > 0
+    has_h = isinstance(height, (int, float)) and not isinstance(height, bool) and height > 0
+    if has_w and has_h:
+        return min(int(width), int(height))
+    if has_h:
+        return int(height)
+    return 9999
+
+
+def _video_codec_rank(fmt: dict[str, Any]) -> int:
+    """Rank video codecs for ffmpeg decode compatibility and speed (lower is better)."""
+    vcodec = str(fmt.get("vcodec") or "").lower()
+    if vcodec.startswith(("avc1", "h264")):
+        return 0
+    if vcodec.startswith(("vp9", "vp09")):
+        return 1
+    if vcodec.startswith(("av01", "av1")):
+        return 2
+    return 3
+
+
+def _audio_sort_key(fmt: dict[str, Any]) -> tuple[int, int, int, int, int, float]:
+    """Sort key for audio-only candidates (lower is better)."""
+    proto = _protocol_rank(fmt)
+    is_dubbed = 1 if "dubbed" in str(fmt.get("format_note") or "").lower() else 0
+    is_drc = 1 if str(fmt.get("format_id") or "").lower().endswith("-drc") else 0
+    raw_lang_pref = fmt.get("language_preference")
+    try:
+        lang_pref = int(raw_lang_pref) if raw_lang_pref is not None else 0
+    except (TypeError, ValueError):
+        lang_pref = 0
+    is_non_mp4a = 0 if str(fmt.get("acodec") or "").lower().startswith("mp4a") else 1
+    raw_abr = fmt.get("abr")
+    try:
+        abr = float(raw_abr) if raw_abr is not None else 0.0
+    except (TypeError, ValueError):
+        abr = 0.0
+    abr_score = abs(abr - 128.0) if abr > 192.0 else -abr
+    return (proto, is_dubbed, is_drc, -lang_pref, is_non_mp4a, abr_score)
+
+
+def _extract_format_user_agent(
+    selected_fmts: tuple[dict[str, Any] | None, ...],
+    info: dict[str, Any],
+) -> str | None:
+    """Prefer User-Agent from selected format headers, falling back to info headers."""
+    for fmt in selected_fmts:
+        if isinstance(fmt, dict):
+            hdrs = fmt.get("http_headers")
+            if isinstance(hdrs, dict):
+                ua = _sanitize_user_agent(hdrs.get("User-Agent"))
+                if ua:
+                    return ua
+    info_hdrs = info.get("http_headers")
+    if isinstance(info_hdrs, dict):
+        return _sanitize_user_agent(info_hdrs.get("User-Agent"))
+    return None
+
+
+def _extract_stream_selection_from_info(
     info: dict[str, Any],
     *,
     dns_resolver: DnsResolver | None = None,
-) -> tuple[str | None, str | None]:
-    """Prefer muxed <=360p stream (single HTTPS connection), else <=240p video + audio."""
-    muxed_candidates: list[dict[str, Any]] = []
+) -> tuple[str | None, str | None, str | None]:
+    """Select best playable (video_url, audio_url, user_agent) from yt-dlp info dict."""
+    if info.get("live_status") in ("is_live", "is_upcoming") or info.get("is_live") is True:
+        raise ValueError("UNSUPPORTED_LIVESTREAM")
+
+    all_usable: list[dict[str, Any]] = []
     for key in ("formats", "requested_formats"):
         entries = info.get(key)
         if not isinstance(entries, list):
             continue
         for fmt in entries:
-            if (
-                isinstance(fmt, dict)
-                and isinstance(fmt.get("url"), str)
-                and fmt["url"]
-                and fmt.get("vcodec") not in (None, "none")
-                and fmt.get("acodec") not in (None, "none")
-                and (fmt.get("height") or 9999) <= 360
-            ):
-                muxed_candidates.append(fmt)
+            if _is_usable_format(fmt):
+                all_usable.append(fmt)
 
+    muxed_candidates = [
+        f
+        for f in all_usable
+        if f.get("vcodec") not in (None, "none")
+        and f.get("acodec") not in (None, "none")
+        and _protocol_rank(f) == 0
+        and _min_video_dim(f) <= 360
+    ]
     if muxed_candidates:
-        best_muxed = max(muxed_candidates, key=lambda f: f.get("height") or 0)
+        best_muxed = min(
+            muxed_candidates,
+            key=lambda f: (_video_codec_rank(f), -_min_video_dim(f)),
+        )
         validated_muxed = validate_media_stream_url(str(best_muxed["url"]), resolver=dns_resolver)
-        return validated_muxed, validated_muxed
+        ua = _extract_format_user_agent((best_muxed,), info)
+        return validated_muxed, validated_muxed, ua
 
+    best_video_fmt: dict[str, Any] | None = None
+    best_audio_fmt: dict[str, Any] | None = None
     video_url: str | None = None
     audio_url: str | None = None
 
-    requested = info.get("requested_formats")
-    if isinstance(requested, list):
-        for fmt in requested:
-            if not isinstance(fmt, dict):
-                continue
-            raw_url = fmt.get("url")
-            if not isinstance(raw_url, str) or not raw_url:
-                continue
-            vcodec = fmt.get("vcodec")
-            acodec = fmt.get("acodec")
-            if vcodec and vcodec != "none" and video_url is None:
-                video_url = validate_media_stream_url(raw_url, resolver=dns_resolver)
-            elif acodec and acodec != "none" and audio_url is None:
-                audio_url = validate_media_stream_url(raw_url, resolver=dns_resolver)
+    split_video_candidates = [
+        f
+        for f in all_usable
+        if f.get("vcodec") not in (None, "none") and _protocol_rank(f) <= 1
+    ]
+    if split_video_candidates:
+        min_proto = min(_protocol_rank(f) for f in split_video_candidates)
+        proto_pool = [f for f in split_video_candidates if _protocol_rank(f) == min_proto]
+        for max_h in (240, 360, 480):
+            tier = [f for f in proto_pool if _min_video_dim(f) <= max_h]
+            if tier:
+                best_video_fmt = min(
+                    tier,
+                    key=lambda f: (_video_codec_rank(f), -_min_video_dim(f)),
+                )
+                break
+        if best_video_fmt is None:
+            best_video_fmt = min(
+                proto_pool,
+                key=lambda f: (_min_video_dim(f), _video_codec_rank(f)),
+            )
+        video_url = validate_media_stream_url(str(best_video_fmt["url"]), resolver=dns_resolver)
 
-    if video_url is None or audio_url is None:
-        formats = info.get("formats")
-        if isinstance(formats, list):
-            all_video_candidates = [
-                f
-                for f in formats
-                if isinstance(f, dict)
-                and f.get("url")
-                and f.get("vcodec") not in (None, "none")
-            ]
-            if video_url is None and all_video_candidates:
-                best_v = None
-                for max_h in (240, 360, 480):
-                    tier = [f for f in all_video_candidates if (f.get("height") or 9999) <= max_h]
-                    if tier:
-                        best_v = max(tier, key=lambda f: f.get("height") or 0)
-                        break
-                if best_v is None:
-                    best_v = min(all_video_candidates, key=lambda f: f.get("height") or 9999)
-                video_url = validate_media_stream_url(str(best_v["url"]), resolver=dns_resolver)
-            audio_candidates = [
-                f
-                for f in formats
-                if isinstance(f, dict)
-                and f.get("url")
-                and f.get("acodec") not in (None, "none")
-                and f.get("vcodec") in (None, "none")
-            ]
-            if audio_url is None and audio_candidates:
-                best_a = max(audio_candidates, key=lambda f: f.get("abr") or 0)
-                audio_url = validate_media_stream_url(str(best_a["url"]), resolver=dns_resolver)
+    audio_candidates = [
+        f
+        for f in all_usable
+        if f.get("acodec") not in (None, "none")
+        and f.get("vcodec") in (None, "none")
+        and _protocol_rank(f) <= 1
+    ]
+    if audio_candidates:
+        best_audio_fmt = min(audio_candidates, key=_audio_sort_key)
+        audio_url = validate_media_stream_url(str(best_audio_fmt["url"]), resolver=dns_resolver)
 
     if video_url is None:
         raw_top = info.get("url")
-        if isinstance(raw_top, str) and raw_top:
+        if isinstance(raw_top, str) and raw_top and info.get("has_drm") is not True:
             validated = validate_media_stream_url(raw_top, resolver=dns_resolver)
             video_url = validated
             if audio_url is None:
                 audio_url = validated
 
-    if audio_url is None and video_url is not None:
+    if video_url is None:
+        raise InvalidVideoError("No playable video stream available")
+
+    if audio_url is None:
         audio_url = video_url
 
+    ua = _extract_format_user_agent((best_video_fmt, best_audio_fmt), info)
+    return video_url, audio_url, ua
+
+
+def _extract_stream_urls_from_info(
+    info: dict[str, Any],
+    *,
+    dns_resolver: DnsResolver | None = None,
+) -> tuple[str | None, str | None]:
+    """Backwards-compatible wrapper returning (video_url, audio_url)."""
+    video_url, audio_url, _ua = _extract_stream_selection_from_info(
+        info, dns_resolver=dns_resolver
+    )
     return video_url, audio_url
 
 
@@ -1329,6 +1523,7 @@ def create_helper_app(
         raise ValueError("allowed_extension_id must be a 32-char Chrome extension ID (a-p)")
 
     cache = _StreamCache()
+    neg_unavailable_cache = _NegativeUnavailableCache()
     result_cache = _LocalResultCache()
     local_buffer = _LocalMediaBuffer()
     scene_tracker = _StaticSceneTracker()
@@ -1511,7 +1706,7 @@ def create_helper_app(
                 ),
                 timeout=ytdlp_timeout_sec,
             )
-            if bool(info.get("is_live")):
+            if info.get("live_status") in ("is_live", "is_upcoming") or bool(info.get("is_live")):
                 raise ValueError("UNSUPPORTED_LIVESTREAM")
 
             age_limit = info.get("age_limit")
@@ -1528,15 +1723,11 @@ def create_helper_app(
                     age_restricted=True,
                 )
 
-            video_url, audio_url = _extract_stream_urls_from_info(info, dns_resolver=dns_resolver)
+            video_url, audio_url, user_agent = _extract_stream_selection_from_info(
+                info, dns_resolver=dns_resolver
+            )
             duration_raw = info.get("duration")
             duration_sec = float(duration_raw) if isinstance(duration_raw, (int, float)) else None
-            http_headers = info.get("http_headers")
-            user_agent = (
-                _sanitize_user_agent(http_headers.get("User-Agent"))
-                if isinstance(http_headers, dict)
-                else None
-            )
             return cache.put(
                 video_id,
                 session_id=session_id,
@@ -1661,9 +1852,17 @@ def create_helper_app(
 
     @app.post("/api/v1/video/prepare", response_model=VideoPrepareResponse)
     async def video_prepare(req: VideoPrepareRequest) -> Response:
+        cached_unavail = neg_unavailable_cache.get(req.video_id)
+        if cached_unavail is not None:
+            return _error_response(422, "VIDEO_UNAVAILABLE", cached_unavail)
+
         try:
             stream = await _resolve_stream(req.video_id, session_id=str(req.session_id))
         except InvalidVideoError as exc:
+            lowered = exc.detail.lower()
+            if any(marker in lowered for marker in _UNAVAILABLE_MARKERS):
+                neg_unavailable_cache.put(req.video_id, exc.detail)
+                return _error_response(422, "VIDEO_UNAVAILABLE", exc.detail)
             return _error_response(400, exc.error_code, exc.detail)
         except UnsafeUrlError as exc:
             return _error_response(400, exc.error_code, exc.detail)
@@ -1674,14 +1873,14 @@ def create_helper_app(
         except ValueError as exc:
             if str(exc) == "UNSUPPORTED_LIVESTREAM":
                 return _error_response(
-                    400, "UNSUPPORTED_LIVESTREAM", "Livestream content is not supported"
+                    422, "UNSUPPORTED_LIVESTREAM", "Livestream content is not supported"
                 )
             return _error_response(400, "INVALID_VIDEO", str(exc))
         except Exception as exc:  # noqa: BLE001
             lowered = str(exc).lower()
             if any(marker in lowered for marker in _LIVE_MARKERS):
                 return _error_response(
-                    400, "UNSUPPORTED_LIVESTREAM", "Livestream content is not supported"
+                    422, "UNSUPPORTED_LIVESTREAM", "Livestream content is not supported"
                 )
             if any(marker in lowered for marker in _AGE_RESTRICTED_MARKERS):
                 resp_model = VideoPrepareResponse(
@@ -1691,6 +1890,10 @@ def create_helper_app(
                     estimated_ready_ms=0,
                 )
                 return JSONResponse(content=resp_model.model_dump())
+            if any(marker in lowered for marker in _UNAVAILABLE_MARKERS):
+                detail = "Video stream is unavailable"
+                neg_unavailable_cache.put(req.video_id, detail)
+                return _error_response(422, "VIDEO_UNAVAILABLE", detail)
             logger.warning("yt-dlp prepare failed for video_id=%s (%s)", req.video_id, type(exc).__name__)
             return _error_response(502, "PREPARE_FAILED", "Failed to prepare video stream")
 

@@ -81,6 +81,11 @@ _LIVE_MARKERS = (
     "live stream",
     "premiere",
 )
+_DRM_MARKERS = (
+    "drm",
+    "widevine",
+    "playready",
+)
 
 DEFAULT_CB_THRESHOLD = 3
 DEFAULT_CB_WINDOW_SEC = 60.0
@@ -159,6 +164,7 @@ def build_format_candidates(
             f"/best[height<={max_height}]",
             f"{video_sel}+bestaudio[format_note!*=dubbed]/best[height<={max_height}]",
             f"{video_sel}+bestaudio/best[height<={max_height}]",
+            "bestvideo[height<=360]+bestaudio/bestvideo[height<=480]+bestaudio/bestvideo+bestaudio",
             "18/best",
         ]
     )
@@ -223,6 +229,8 @@ def _classify_ytdlp_error(message: str) -> str:
         return "private"
     if any(marker in lowered for marker in _NOT_FOUND_MARKERS):
         return "not_found"
+    if any(marker in lowered for marker in _DRM_MARKERS):
+        return "unavailable"
     return "unavailable"
 
 
@@ -233,6 +241,102 @@ def _import_yt_dlp() -> Any:
     return yt_dlp
 
 
+_VIDEO_DIM_TIERS = (240, 360, 480)
+_MAX_PREFERRED_ABR_KBPS = 192.0
+
+
+def _is_skipped_format(fmt: dict[str, Any]) -> bool:
+    """Return True for non-media, storyboard, or DRM-protected format entries."""
+    if fmt.get("has_drm") is True:
+        return True
+    return str(fmt.get("ext") or "").lower() == "mhtml"
+
+
+def _protocol_rank(fmt: dict[str, Any]) -> int:
+    """Rank stream transport protocols: direct HTTP/HTTPS > HLS > other."""
+    proto = str(fmt.get("protocol") or "").lower()
+    if proto in ("https", "http"):
+        return 0
+    if proto in ("m3u8_native", "m3u8"):
+        return 1
+    return 2
+
+
+def _min_video_dim(fmt: dict[str, Any]) -> int:
+    """Return short-edge pixel dimension for landscape/vertical video ranking."""
+    width = fmt.get("width")
+    height = fmt.get("height")
+    if (
+        isinstance(width, (int, float))
+        and isinstance(height, (int, float))
+        and width > 0
+        and height > 0
+    ):
+        return int(min(width, height))
+    if isinstance(height, (int, float)) and height > 0:
+        return int(height)
+    return 9999
+
+
+def _video_codec_rank(fmt: dict[str, Any]) -> int:
+    vcodec = str(fmt.get("vcodec") or "").lower()
+    if vcodec.startswith(("avc1", "h264")):
+        return 0
+    if vcodec.startswith(("vp9", "vp09")):
+        return 1
+    if vcodec.startswith(("av01", "av1")):
+        return 2
+    return 3
+
+
+def _audio_codec_rank(fmt: dict[str, Any]) -> int:
+    acodec = str(fmt.get("acodec") or "").lower()
+    if acodec.startswith("mp4a"):
+        return 0
+    if acodec.startswith("opus"):
+        return 1
+    return 2
+
+
+def _audio_sort_key(fmt: dict[str, Any]) -> tuple[int, int, int, float, int, float]:
+    format_note = str(fmt.get("format_note") or "").lower()
+    format_id = str(fmt.get("format_id") or "").lower()
+    lang_pref_raw = fmt.get("language_preference")
+    lang_pref = float(lang_pref_raw) if isinstance(lang_pref_raw, (int, float)) else 0.0
+    abr_raw = fmt.get("abr")
+    abr = min(float(abr_raw), _MAX_PREFERRED_ABR_KBPS) if isinstance(abr_raw, (int, float)) else 0.0
+    return (
+        _protocol_rank(fmt),
+        1 if "dubbed" in format_note else 0,
+        1 if "-drc" in format_id else 0,
+        -lang_pref,
+        _audio_codec_rank(fmt),
+        -abr,
+    )
+
+
+def _select_video_format(video_formats: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Choose best video format across (240, 360, 480) short-edge tiers or smallest available."""
+    if not video_formats:
+        return None
+    for tier in _VIDEO_DIM_TIERS:
+        tier_matches = [fmt for fmt in video_formats if _min_video_dim(fmt) <= tier]
+        if tier_matches:
+            return min(
+                tier_matches,
+                key=lambda fmt: (
+                    _protocol_rank(fmt),
+                    _video_codec_rank(fmt),
+                    0 if fmt.get("acodec") in (None, "none") else 1,
+                    _min_video_dim(fmt),
+                ),
+            )
+    return min(
+        video_formats,
+        key=lambda fmt: (_min_video_dim(fmt), _protocol_rank(fmt), _video_codec_rank(fmt)),
+    )
+
+
 def _extract_stream_urls(info: dict[str, Any], resolver: DnsResolver | None = None) -> tuple[str | None, str | None]:
     """Extract and SSRF-validate video and audio CDN stream URLs from yt-dlp info dict."""
     video_url: str | None = None
@@ -241,7 +345,7 @@ def _extract_stream_urls(info: dict[str, Any], resolver: DnsResolver | None = No
     requested = info.get("requested_formats")
     if isinstance(requested, list):
         for fmt in requested:
-            if not isinstance(fmt, dict):
+            if not isinstance(fmt, dict) or _is_skipped_format(fmt):
                 continue
             raw_url = fmt.get("url")
             if not isinstance(raw_url, str) or not raw_url:
@@ -253,6 +357,38 @@ def _extract_stream_urls(info: dict[str, Any], resolver: DnsResolver | None = No
             elif acodec and acodec != "none" and audio_url is None:
                 audio_url = validate_media_stream_url(raw_url, resolver=resolver)
 
+    chosen_muxed_url: str | None = None
+    if video_url is None or audio_url is None:
+        raw_formats = info.get("formats")
+        if isinstance(raw_formats, list):
+            video_formats: list[dict[str, Any]] = []
+            audio_only_formats: list[dict[str, Any]] = []
+            for fmt in raw_formats:
+                if not isinstance(fmt, dict) or _is_skipped_format(fmt):
+                    continue
+                raw_url = fmt.get("url")
+                if not isinstance(raw_url, str) or not raw_url:
+                    continue
+                vcodec = fmt.get("vcodec")
+                acodec = fmt.get("acodec")
+                if vcodec == "none" and acodec in (None, "none"):
+                    continue
+                if vcodec not in (None, "none"):
+                    video_formats.append(fmt)
+                elif acodec not in (None, "none"):
+                    audio_only_formats.append(fmt)
+
+            if video_url is None:
+                selected_video = _select_video_format(video_formats)
+                if selected_video is not None:
+                    video_url = validate_media_stream_url(selected_video["url"], resolver=resolver)
+                    if selected_video.get("acodec") not in (None, "none"):
+                        chosen_muxed_url = video_url
+
+            if audio_url is None and audio_only_formats:
+                selected_audio = min(audio_only_formats, key=_audio_sort_key)
+                audio_url = validate_media_stream_url(selected_audio["url"], resolver=resolver)
+
     if video_url is None:
         raw_top = info.get("url")
         if isinstance(raw_top, str) and raw_top:
@@ -260,6 +396,8 @@ def _extract_stream_urls(info: dict[str, Any], resolver: DnsResolver | None = No
             video_url = validated
             if audio_url is None:
                 audio_url = validated
+    elif audio_url is None and chosen_muxed_url is not None:
+        audio_url = chosen_muxed_url
 
     return video_url, audio_url
 

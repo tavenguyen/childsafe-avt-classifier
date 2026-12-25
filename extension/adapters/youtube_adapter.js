@@ -900,7 +900,8 @@
       if (
         code === "YOUTUBE_BOT_BLOCKED" ||
         code === "UNSUPPORTED_LIVESTREAM" ||
-        code === "DEMO_ONLY_RESTRICTED"
+        code === "DEMO_ONLY_RESTRICTED" ||
+        code === "VIDEO_UNAVAILABLE"
       ) {
         this.isSpecialNotice = true;
         this._clearTimers();
@@ -1098,7 +1099,8 @@
           if (
             code === "YOUTUBE_BOT_BLOCKED" ||
             code === "UNSUPPORTED_LIVESTREAM" ||
-            code === "DEMO_ONLY_RESTRICTED"
+            code === "DEMO_ONLY_RESTRICTED" ||
+            code === "VIDEO_UNAVAILABLE"
           ) {
             this._handleBackendError(res, isSafeStart ? "cold_start" : "steady_state");
             return;
