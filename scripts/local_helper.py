@@ -68,6 +68,10 @@ _MAX_AV_CHUNK_BYTES = 2 * 1024 * 1024  # 2 MB
 _MAX_TR_CHUNK_BYTES = 1 * 1024 * 1024  # 1 MB
 _STREAM_CACHE_TTL_SEC = 15 * 60.0  # 15 minutes
 _STREAM_CACHE_MAX_ENTRIES = 64
+_LOCAL_BUF_MAX_VIDEOS = 3
+_LOCAL_BUF_MAX_FILE_BYTES = 120 * 1024 * 1024  # 120 MB
+_LOCAL_BUF_SKIPPED_MAX_ENTRIES = 64
+_YOUTUBE_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 _DEFAULT_AV_DURATION_SEC = 2.0
 _MAX_TR_DURATION_SEC = 10.0
 
@@ -190,6 +194,8 @@ def build_av_chunk_ffmpeg_cmd(
     duration_sec: float = _DEFAULT_AV_DURATION_SEC,
     audio_url: str | None = None,
     ffmpeg_bin: str = "ffmpeg",
+    is_local: bool = False,
+    stream_copy: bool = False,
 ) -> list[str]:
     """Build a safe ffmpeg argv list to cut a 2.0 s 240p/8fps AV MP4 chunk (zero shell=True)."""
     safe_start = max(0.0, float(start_sec))
@@ -200,18 +206,22 @@ def build_av_chunk_ffmpeg_cmd(
         "-hide_banner",
         "-loglevel",
         "error",
-        "-protocol_whitelist",
-        "https,tls,tcp",
-        "-tls_verify",
-        "1",
-        "-reconnect",
-        "0",
-        "-ss",
-        f"{safe_start:.3f}",
-        "-i",
-        video_url,
     ]
-    if audio_url and audio_url != video_url:
+    if is_local:
+        cmd.extend(["-protocol_whitelist", "file"])
+    else:
+        cmd.extend(
+            [
+                "-protocol_whitelist",
+                "https,tls,tcp",
+                "-tls_verify",
+                "1",
+                "-reconnect",
+                "0",
+            ]
+        )
+    cmd.extend(["-ss", f"{safe_start:.3f}", "-i", video_url])
+    if not is_local and audio_url and audio_url != video_url:
         cmd.extend(
             [
                 "-ss",
@@ -224,6 +234,21 @@ def build_av_chunk_ffmpeg_cmd(
                 "1:a:0?",
             ]
         )
+    if is_local and stream_copy:
+        cmd.extend(
+            [
+                "-t",
+                f"{safe_dur:.3f}",
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+                "-f",
+                "mp4",
+                str(out_path),
+            ]
+        )
+        return cmd
     cmd.extend(
         [
             "-t",
@@ -265,39 +290,52 @@ def build_tr_chunk_ffmpeg_cmd(
     out_path: str | Path,
     *,
     ffmpeg_bin: str = "ffmpeg",
+    is_local: bool = False,
 ) -> list[str]:
     """Build a safe ffmpeg argv list to cut a <=10.0 s 16 kHz mono PCM WAV chunk."""
     safe_start = max(0.0, float(start_sec))
     safe_dur = max(0.1, min(float(end_sec) - safe_start, _MAX_TR_DURATION_SEC))
-    return [
+    cmd = [
         ffmpeg_bin,
         "-nostdin",
         "-hide_banner",
         "-loglevel",
         "error",
-        "-protocol_whitelist",
-        "https,tls,tcp",
-        "-tls_verify",
-        "1",
-        "-reconnect",
-        "0",
-        "-ss",
-        f"{safe_start:.3f}",
-        "-i",
-        audio_url,
-        "-t",
-        f"{safe_dur:.3f}",
-        "-vn",
-        "-ac",
-        "1",
-        "-ar",
-        "16000",
-        "-c:a",
-        "pcm_s16le",
-        "-f",
-        "wav",
-        str(out_path),
     ]
+    if is_local:
+        cmd.extend(["-protocol_whitelist", "file"])
+    else:
+        cmd.extend(
+            [
+                "-protocol_whitelist",
+                "https,tls,tcp",
+                "-tls_verify",
+                "1",
+                "-reconnect",
+                "0",
+            ]
+        )
+    cmd.extend(
+        [
+            "-ss",
+            f"{safe_start:.3f}",
+            "-i",
+            audio_url,
+            "-t",
+            f"{safe_dur:.3f}",
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "wav",
+            str(out_path),
+        ]
+    )
+    return cmd
 
 
 @dataclass(frozen=True)
@@ -369,6 +407,133 @@ class _StreamCache:
             vids = self._session_videos.pop(session_id, set())
             for vid in vids:
                 self._entries.pop(vid, None)
+
+
+def _validate_buffer_video_id(video_id: str) -> str:
+    """Validate that video_id is a strict 11-char YouTube ID (prevents path traversal)."""
+    if not isinstance(video_id, str) or not _YOUTUBE_VIDEO_ID_RE.fullmatch(video_id):
+        raise ValueError("Invalid video_id for local media buffer")
+    return video_id
+
+
+class _LocalMediaBuffer:
+    """Bounded LRU cache of locally downloaded video files in a dedicated temp directory."""
+
+    def __init__(self, *, max_videos: int = _LOCAL_BUF_MAX_VIDEOS) -> None:
+        self._max_videos = max(1, max_videos)
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="childsafe_buf_")
+        self._entries: OrderedDict[str, Path] = OrderedDict()
+        self._cleaned = False
+
+    @property
+    def directory(self) -> Path:
+        return Path(self._tmpdir.name)
+
+    def get(self, video_id: str) -> Path | None:
+        if self._cleaned or not isinstance(video_id, str) or not _YOUTUBE_VIDEO_ID_RE.fullmatch(video_id):
+            return None
+        path = self._entries.get(video_id)
+        if path is None:
+            return None
+        if not path.is_file():
+            self._entries.pop(video_id, None)
+            return None
+        self._entries.move_to_end(video_id)
+        return path
+
+    def put(self, video_id: str, path: Path) -> Path:
+        vid = _validate_buffer_video_id(video_id)
+        existing = self._entries.pop(vid, None)
+        if existing is not None and existing != path:
+            existing.unlink(missing_ok=True)
+        while len(self._entries) >= self._max_videos:
+            _, evicted_path = self._entries.popitem(last=False)
+            evicted_path.unlink(missing_ok=True)
+        self._entries[vid] = path
+        return path
+
+    def remove(self, video_id: str) -> None:
+        if not isinstance(video_id, str) or not _YOUTUBE_VIDEO_ID_RE.fullmatch(video_id):
+            return
+        path = self._entries.pop(video_id, None)
+        if path is not None:
+            path.unlink(missing_ok=True)
+
+    def cleanup(self) -> None:
+        if self._cleaned:
+            return
+        self._cleaned = True
+        for path in self._entries.values():
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+        self._entries.clear()
+        with contextlib.suppress(OSError):
+            self._tmpdir.cleanup()
+
+
+def _cleanup_video_files(out_dir: Path, video_id: str) -> None:
+    """Remove any downloaded or partial files for video_id in out_dir."""
+    if not _YOUTUBE_VIDEO_ID_RE.fullmatch(video_id):
+        return
+    for candidate in out_dir.glob(f"{video_id}.*"):
+        if candidate.is_file():
+            with contextlib.suppress(OSError):
+                candidate.unlink(missing_ok=True)
+
+
+def _download_video_to_buffer_sync(
+    watch_url: str,
+    out_dir: Path,
+    video_id: str,
+    *,
+    max_bytes: int,
+    timeout_sec: float,
+) -> Path | None:
+    """Download a <=360p muxed video into out_dir via yt-dlp; return Path or None."""
+    vid = _validate_buffer_video_id(video_id)
+    import yt_dlp  # type: ignore[import-not-found]
+
+    opts: dict[str, Any] = {
+        "format": (
+            "best[ext=mp4][height<=360][acodec!=none][vcodec!=none]/"
+            "best[height<=360][acodec!=none][vcodec!=none]/"
+            "best[height<=240][acodec!=none][vcodec!=none]"
+        ),
+        "max_filesize": max_bytes,
+        "noplaylist": True,
+        "allowed_extractors": ["youtube"],
+        "quiet": True,
+        "no_warnings": True,
+        "socket_timeout": timeout_sec,
+        "outtmpl": str(out_dir / f"{vid}.%(ext)s"),
+    }
+    node_path = shutil.which("node")
+    if node_path:
+        opts["js_runtimes"] = {"node": {"path": node_path}}
+
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.download([watch_url])
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Local buffer download failed for video_id=%s (%s)", vid, type(exc).__name__)
+        _cleanup_video_files(out_dir, vid)
+        return None
+
+    candidates = [
+        p
+        for p in out_dir.glob(f"{vid}.*")
+        if p.is_file() and p.suffix.lower() not in (".part", ".ytdl")
+    ]
+    for candidate in candidates:
+        try:
+            size = candidate.stat().st_size
+        except OSError:
+            continue
+        if 0 < size <= max_bytes:
+            return candidate
+
+    _cleanup_video_files(out_dir, vid)
+    return None
 
 
 def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
@@ -601,6 +766,10 @@ def create_helper_app(
         raise ValueError("allowed_extension_id must be a 32-char Chrome extension ID (a-p)")
 
     cache = _StreamCache()
+    local_buffer = _LocalMediaBuffer()
+    video_locks: dict[str, asyncio.Lock] = {}
+    skipped_buffer_videos: OrderedDict[str, None] = OrderedDict()
+    prefetch_tasks: set[asyncio.Task[Path | None]] = set()
     executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="helper_ytdlp")
     client_holder: dict[str, httpx.AsyncClient] = {}
 
@@ -615,6 +784,12 @@ def create_helper_app(
         try:
             yield
         finally:
+            pending = list(prefetch_tasks)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            local_buffer.cleanup()
             await client_holder["client"].aclose()
             executor.shutdown(wait=False)
 
@@ -638,6 +813,91 @@ def create_helper_app(
 
     def _get_client() -> httpx.AsyncClient:
         return client_holder["client"]
+
+    def _get_video_lock(video_id: str) -> asyncio.Lock:
+        lock = video_locks.get(video_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            video_locks[video_id] = lock
+        return lock
+
+    def _mark_buffer_skipped(video_id: str) -> None:
+        skipped_buffer_videos.pop(video_id, None)
+        while len(skipped_buffer_videos) >= _LOCAL_BUF_SKIPPED_MAX_ENTRIES:
+            skipped_buffer_videos.popitem(last=False)
+        skipped_buffer_videos[video_id] = None
+
+    async def _ensure_local_file(video_id: str) -> Path | None:
+        if not isinstance(video_id, str) or not _YOUTUBE_VIDEO_ID_RE.fullmatch(video_id):
+            return None
+        cached_path = local_buffer.get(video_id)
+        if cached_path is not None:
+            return cached_path
+        if video_id in skipped_buffer_videos:
+            return None
+
+        lock = _get_video_lock(video_id)
+        async with lock:
+            cached_path = local_buffer.get(video_id)
+            if cached_path is not None:
+                return cached_path
+            if video_id in skipped_buffer_videos:
+                return None
+
+            watch_url = build_youtube_watch_url(video_id)
+            download_timeout = max(ytdlp_timeout_sec * 4.0, 60.0)
+            loop = asyncio.get_running_loop()
+            try:
+                downloaded = await asyncio.wait_for(
+                    loop.run_in_executor(
+                        executor,
+                        lambda: _download_video_to_buffer_sync(
+                            watch_url,
+                            local_buffer.directory,
+                            video_id,
+                            max_bytes=_LOCAL_BUF_MAX_FILE_BYTES,
+                            timeout_sec=ytdlp_timeout_sec,
+                        ),
+                    ),
+                    timeout=download_timeout,
+                )
+            except asyncio.CancelledError:
+                _cleanup_video_files(local_buffer.directory, video_id)
+                raise
+            except (TimeoutError, Exception) as exc:  # noqa: BLE001
+                logger.info(
+                    "Local buffer download skipped for video_id=%s (%s)",
+                    video_id,
+                    type(exc).__name__,
+                )
+                _cleanup_video_files(local_buffer.directory, video_id)
+                _mark_buffer_skipped(video_id)
+                return None
+
+            if downloaded is None:
+                _mark_buffer_skipped(video_id)
+                return None
+
+            return local_buffer.put(video_id, downloaded)
+
+    def _schedule_prefetch(video_id: str) -> None:
+        if local_buffer.get(video_id) is not None or video_id in skipped_buffer_videos:
+            return
+        task = asyncio.create_task(_ensure_local_file(video_id))
+        prefetch_tasks.add(task)
+
+        def _on_done(t: asyncio.Task[Path | None]) -> None:
+            prefetch_tasks.discard(t)
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    logger.debug(
+                        "Prefetch task failed for video_id=%s (%s)",
+                        video_id,
+                        type(exc).__name__,
+                    )
+
+        task.add_done_callback(_on_done)
 
     async def _resolve_stream(
         video_id: str,
@@ -800,6 +1060,7 @@ def create_helper_app(
             )
             return JSONResponse(content=resp_model.model_dump())
 
+        _schedule_prefetch(req.video_id)
         resp_model = VideoPrepareResponse(
             status="ready",
             verdict=VerdictType.UNKNOWN,
@@ -816,75 +1077,130 @@ def create_helper_app(
                 return _error_response(400, exc.error_code, exc.detail)
 
         chunk_bytes = b""
-        for attempt in range(2):
-            try:
-                stream = await _resolve_stream(
-                    req.video_id,
-                    session_id=str(req.session_id),
-                    force_refresh=(attempt > 0),
-                )
-            except UnsafeUrlError as exc:
-                return _error_response(400, exc.error_code, exc.detail)
-            except ValueError as exc:
-                if str(exc) == "UNSUPPORTED_LIVESTREAM":
-                    return _error_response(
-                        400, "UNSUPPORTED_LIVESTREAM", "Livestream content is not supported"
-                    )
-                return _error_response(400, "INVALID_VIDEO", str(exc))
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "AV stream resolve failed for video_id=%s (%s)",
-                    req.video_id,
-                    type(exc).__name__,
-                )
-                return _error_response(502, "PREPARE_FAILED", "Failed to resolve video stream")
-
-            if not stream.video_url:
-                return _error_response(403, "PLATFORM_AGE_RESTRICTED", "Video stream unavailable")
-
-            try:
-                safe_video_url = validate_media_stream_url(stream.video_url, resolver=dns_resolver)
-                safe_audio_url = (
-                    validate_media_stream_url(stream.audio_url, resolver=dns_resolver)
-                    if stream.audio_url
-                    else None
-                )
-            except UnsafeUrlError as exc:
-                return _error_response(400, exc.error_code, exc.detail)
-
+        local_path = await _ensure_local_file(req.video_id) if req.source == "youtube" else None
+        if local_path is not None:
             with tempfile.TemporaryDirectory(prefix="childsafe_av_") as tmpdir:
                 out_path = Path(tmpdir) / "chunk.mp4"
-                cmd = build_av_chunk_ffmpeg_cmd(
-                    safe_video_url,
-                    req.timestamp_sec,
-                    out_path,
-                    duration_sec=req.window_sec,
-                    audio_url=safe_audio_url,
-                )
-                try:
-                    chunk_bytes = await _run_ffmpeg_to_bytes(
-                        cmd,
+                for stream_copy in (True, False):
+                    if stream_copy is False:
+                        out_path.unlink(missing_ok=True)
+                    cmd = build_av_chunk_ffmpeg_cmd(
+                        str(local_path),
+                        req.timestamp_sec,
                         out_path,
-                        max_bytes=_MAX_AV_CHUNK_BYTES,
-                        timeout_sec=ffmpeg_timeout_sec,
+                        duration_sec=req.window_sec,
+                        is_local=True,
+                        stream_copy=stream_copy,
                     )
-                    break
-                except TimeoutError:
-                    return _error_response(504, "FFMPEG_TIMEOUT", "AV chunk extraction timed out")
-                except ValueError as exc:
-                    return _error_response(413, "CHUNK_TOO_LARGE", str(exc))
-                except FileNotFoundError:
-                    return _error_response(503, "FFMPEG_MISSING", "ffmpeg is not installed locally")
-                except RuntimeError as exc:
-                    if attempt == 0 and _is_retryable_stream_error(str(exc)):
-                        logger.info(
-                            "AV ffmpeg hit retryable stream error for video_id=%s; refreshing stream URL once",
-                            req.video_id,
+                    try:
+                        chunk_bytes = await _run_ffmpeg_to_bytes(
+                            cmd,
+                            out_path,
+                            max_bytes=_MAX_AV_CHUNK_BYTES,
+                            timeout_sec=ffmpeg_timeout_sec,
                         )
-                        cache.clear(video_id=req.video_id)
-                        continue
-                    logger.warning("AV ffmpeg failed for video_id=%s: %s", req.video_id, exc)
-                    return _error_response(502, "FFMPEG_ERROR", "Failed to extract AV chunk")
+                        break
+                    except TimeoutError:
+                        return _error_response(
+                            504, "FFMPEG_TIMEOUT", "AV chunk extraction timed out"
+                        )
+                    except FileNotFoundError:
+                        return _error_response(
+                            503, "FFMPEG_MISSING", "ffmpeg is not installed locally"
+                        )
+                    except ValueError as exc:
+                        if stream_copy:
+                            continue
+                        return _error_response(413, "CHUNK_TOO_LARGE", str(exc))
+                    except RuntimeError as exc:
+                        if stream_copy:
+                            logger.debug(
+                                "AV local stream copy failed for video_id=%s; retrying ultrafast encode",
+                                req.video_id,
+                            )
+                            continue
+                        logger.warning(
+                            "AV local ffmpeg failed for video_id=%s: %s", req.video_id, exc
+                        )
+                        return _error_response(502, "FFMPEG_ERROR", "Failed to extract AV chunk")
+        else:
+            for attempt in range(2):
+                try:
+                    stream = await _resolve_stream(
+                        req.video_id,
+                        session_id=str(req.session_id),
+                        force_refresh=(attempt > 0),
+                    )
+                except UnsafeUrlError as exc:
+                    return _error_response(400, exc.error_code, exc.detail)
+                except ValueError as exc:
+                    if str(exc) == "UNSUPPORTED_LIVESTREAM":
+                        return _error_response(
+                            400, "UNSUPPORTED_LIVESTREAM", "Livestream content is not supported"
+                        )
+                    return _error_response(400, "INVALID_VIDEO", str(exc))
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "AV stream resolve failed for video_id=%s (%s)",
+                        req.video_id,
+                        type(exc).__name__,
+                    )
+                    return _error_response(502, "PREPARE_FAILED", "Failed to resolve video stream")
+
+                if not stream.video_url:
+                    return _error_response(
+                        403, "PLATFORM_AGE_RESTRICTED", "Video stream unavailable"
+                    )
+
+                try:
+                    safe_video_url = validate_media_stream_url(
+                        stream.video_url, resolver=dns_resolver
+                    )
+                    safe_audio_url = (
+                        validate_media_stream_url(stream.audio_url, resolver=dns_resolver)
+                        if stream.audio_url
+                        else None
+                    )
+                except UnsafeUrlError as exc:
+                    return _error_response(400, exc.error_code, exc.detail)
+
+                with tempfile.TemporaryDirectory(prefix="childsafe_av_") as tmpdir:
+                    out_path = Path(tmpdir) / "chunk.mp4"
+                    cmd = build_av_chunk_ffmpeg_cmd(
+                        safe_video_url,
+                        req.timestamp_sec,
+                        out_path,
+                        duration_sec=req.window_sec,
+                        audio_url=safe_audio_url,
+                    )
+                    try:
+                        chunk_bytes = await _run_ffmpeg_to_bytes(
+                            cmd,
+                            out_path,
+                            max_bytes=_MAX_AV_CHUNK_BYTES,
+                            timeout_sec=ffmpeg_timeout_sec,
+                        )
+                        break
+                    except TimeoutError:
+                        return _error_response(
+                            504, "FFMPEG_TIMEOUT", "AV chunk extraction timed out"
+                        )
+                    except ValueError as exc:
+                        return _error_response(413, "CHUNK_TOO_LARGE", str(exc))
+                    except FileNotFoundError:
+                        return _error_response(
+                            503, "FFMPEG_MISSING", "ffmpeg is not installed locally"
+                        )
+                    except RuntimeError as exc:
+                        if attempt == 0 and _is_retryable_stream_error(str(exc)):
+                            logger.info(
+                                "AV ffmpeg hit retryable stream error for video_id=%s; refreshing stream URL once",
+                                req.video_id,
+                            )
+                            cache.clear(video_id=req.video_id)
+                            continue
+                        logger.warning("AV ffmpeg failed for video_id=%s: %s", req.video_id, exc)
+                        return _error_response(502, "FFMPEG_ERROR", "Failed to extract AV chunk")
 
         meta = req.model_dump(mode="json")
         try:
@@ -911,45 +1227,16 @@ def create_helper_app(
                 return _error_response(400, exc.error_code, exc.detail)
 
         chunk_bytes = b""
-        for attempt in range(2):
-            try:
-                stream = await _resolve_stream(
-                    req.video_id,
-                    session_id=str(req.session_id),
-                    force_refresh=(attempt > 0),
-                )
-            except UnsafeUrlError as exc:
-                return _error_response(400, exc.error_code, exc.detail)
-            except ValueError as exc:
-                if str(exc) == "UNSUPPORTED_LIVESTREAM":
-                    return _error_response(
-                        400, "UNSUPPORTED_LIVESTREAM", "Livestream content is not supported"
-                    )
-                return _error_response(400, "INVALID_VIDEO", str(exc))
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "Transcript stream resolve failed for video_id=%s (%s)",
-                    req.video_id,
-                    type(exc).__name__,
-                )
-                return _error_response(502, "PREPARE_FAILED", "Failed to resolve audio stream")
-
-            raw_audio_url = stream.audio_url or stream.video_url
-            if not raw_audio_url:
-                return _error_response(403, "PLATFORM_AGE_RESTRICTED", "Audio stream unavailable")
-
-            try:
-                safe_audio_url = validate_media_stream_url(raw_audio_url, resolver=dns_resolver)
-            except UnsafeUrlError as exc:
-                return _error_response(400, exc.error_code, exc.detail)
-
+        local_path = await _ensure_local_file(req.video_id) if req.source == "youtube" else None
+        if local_path is not None:
             with tempfile.TemporaryDirectory(prefix="childsafe_tr_") as tmpdir:
                 out_path = Path(tmpdir) / "chunk.wav"
                 cmd = build_tr_chunk_ffmpeg_cmd(
-                    safe_audio_url,
+                    str(local_path),
                     req.chunk_start_sec,
                     req.chunk_end_sec,
                     out_path,
+                    is_local=True,
                 )
                 try:
                     chunk_bytes = await _run_ffmpeg_to_bytes(
@@ -958,7 +1245,6 @@ def create_helper_app(
                         max_bytes=_MAX_TR_CHUNK_BYTES,
                         timeout_sec=ffmpeg_timeout_sec,
                     )
-                    break
                 except TimeoutError:
                     return _error_response(
                         504, "FFMPEG_TIMEOUT", "Audio chunk extraction timed out"
@@ -968,17 +1254,83 @@ def create_helper_app(
                 except FileNotFoundError:
                     return _error_response(503, "FFMPEG_MISSING", "ffmpeg is not installed locally")
                 except RuntimeError as exc:
-                    if attempt == 0 and _is_retryable_stream_error(str(exc)):
-                        logger.info(
-                            "Transcript ffmpeg hit retryable stream error for video_id=%s; refreshing stream URL once",
-                            req.video_id,
-                        )
-                        cache.clear(video_id=req.video_id)
-                        continue
                     logger.warning(
-                        "Transcript ffmpeg failed for video_id=%s: %s", req.video_id, exc
+                        "Transcript local ffmpeg failed for video_id=%s: %s", req.video_id, exc
                     )
                     return _error_response(502, "FFMPEG_ERROR", "Failed to extract audio chunk")
+        else:
+            for attempt in range(2):
+                try:
+                    stream = await _resolve_stream(
+                        req.video_id,
+                        session_id=str(req.session_id),
+                        force_refresh=(attempt > 0),
+                    )
+                except UnsafeUrlError as exc:
+                    return _error_response(400, exc.error_code, exc.detail)
+                except ValueError as exc:
+                    if str(exc) == "UNSUPPORTED_LIVESTREAM":
+                        return _error_response(
+                            400, "UNSUPPORTED_LIVESTREAM", "Livestream content is not supported"
+                        )
+                    return _error_response(400, "INVALID_VIDEO", str(exc))
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Transcript stream resolve failed for video_id=%s (%s)",
+                        req.video_id,
+                        type(exc).__name__,
+                    )
+                    return _error_response(502, "PREPARE_FAILED", "Failed to resolve audio stream")
+
+                raw_audio_url = stream.audio_url or stream.video_url
+                if not raw_audio_url:
+                    return _error_response(
+                        403, "PLATFORM_AGE_RESTRICTED", "Audio stream unavailable"
+                    )
+
+                try:
+                    safe_audio_url = validate_media_stream_url(raw_audio_url, resolver=dns_resolver)
+                except UnsafeUrlError as exc:
+                    return _error_response(400, exc.error_code, exc.detail)
+
+                with tempfile.TemporaryDirectory(prefix="childsafe_tr_") as tmpdir:
+                    out_path = Path(tmpdir) / "chunk.wav"
+                    cmd = build_tr_chunk_ffmpeg_cmd(
+                        safe_audio_url,
+                        req.chunk_start_sec,
+                        req.chunk_end_sec,
+                        out_path,
+                    )
+                    try:
+                        chunk_bytes = await _run_ffmpeg_to_bytes(
+                            cmd,
+                            out_path,
+                            max_bytes=_MAX_TR_CHUNK_BYTES,
+                            timeout_sec=ffmpeg_timeout_sec,
+                        )
+                        break
+                    except TimeoutError:
+                        return _error_response(
+                            504, "FFMPEG_TIMEOUT", "Audio chunk extraction timed out"
+                        )
+                    except ValueError as exc:
+                        return _error_response(413, "CHUNK_TOO_LARGE", str(exc))
+                    except FileNotFoundError:
+                        return _error_response(
+                            503, "FFMPEG_MISSING", "ffmpeg is not installed locally"
+                        )
+                    except RuntimeError as exc:
+                        if attempt == 0 and _is_retryable_stream_error(str(exc)):
+                            logger.info(
+                                "Transcript ffmpeg hit retryable stream error for video_id=%s; refreshing stream URL once",
+                                req.video_id,
+                            )
+                            cache.clear(video_id=req.video_id)
+                            continue
+                        logger.warning(
+                            "Transcript ffmpeg failed for video_id=%s: %s", req.video_id, exc
+                        )
+                        return _error_response(502, "FFMPEG_ERROR", "Failed to extract audio chunk")
 
         meta = req.model_dump(mode="json")
         try:

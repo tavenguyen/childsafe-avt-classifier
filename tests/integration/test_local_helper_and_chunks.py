@@ -909,3 +909,132 @@ async def test_incoming_demo_code_overrides_startup_demo_code(
         ("/readyz", "override-code"),
         ("/api/v1/infer/av-chunk", "override-av-code"),
     ]
+
+
+def test_local_media_buffer_lru_eviction_cleanup_and_validation() -> None:
+    buf = local_helper._LocalMediaBuffer(max_videos=3)
+    buf_dir = buf.directory
+    assert buf_dir.is_dir()
+
+    video_ids = ["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc", "ddddddddddd"]
+    paths: list[Path] = []
+    for vid in video_ids:
+        file_path = buf_dir / f"{vid}.mp4"
+        file_path.write_bytes(_VALID_MP4_BYTES)
+        paths.append(file_path)
+        buf.put(vid, file_path)
+
+    # Inserting 4th video evicts the oldest and deletes its file on disk.
+    assert not paths[0].exists()
+    assert buf.get(video_ids[0]) is None
+    for vid, path in zip(video_ids[1:], paths[1:], strict=True):
+        assert path.exists()
+        assert buf.get(vid) == path
+
+    with pytest.raises(ValueError, match="Invalid video_id"):
+        buf.put("../evil", buf_dir / "evil.mp4")
+
+    buf.cleanup()
+    assert not buf_dir.exists()
+
+
+def test_build_av_chunk_ffmpeg_cmd_local_stream_copy() -> None:
+    cmd = local_helper.build_av_chunk_ffmpeg_cmd(
+        "local_video.mp4",
+        start_sec=4.0,
+        out_path="out.mp4",
+        duration_sec=2.0,
+        is_local=True,
+        stream_copy=True,
+    )
+    assert cmd[cmd.index("-protocol_whitelist") + 1] == "file"
+    assert cmd[cmd.index("-c") + 1] == "copy"
+    assert "-tls_verify" not in cmd
+    assert "-reconnect" not in cmd
+    assert "libx264" not in cmd
+
+
+def test_build_tr_chunk_ffmpeg_cmd_local() -> None:
+    cmd = local_helper.build_tr_chunk_ffmpeg_cmd(
+        "local_video.mp4",
+        start_sec=0.0,
+        end_sec=8.0,
+        out_path="out.wav",
+        is_local=True,
+    )
+    assert cmd[cmd.index("-protocol_whitelist") + 1] == "file"
+    assert "-tls_verify" not in cmd
+    assert "-reconnect" not in cmd
+
+
+@pytest.mark.asyncio
+async def test_local_helper_av_falls_back_to_remote_when_buffer_download_returns_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    download_calls = 0
+    ytdlp_calls = 0
+    seen_ffmpeg_cmds: list[list[str]] = []
+
+    def _fake_download(
+        watch_url: str,
+        out_dir: Path,
+        video_id: str,
+        *,
+        max_bytes: int,
+        timeout_sec: float,
+    ) -> Path | None:
+        nonlocal download_calls
+        _ = (watch_url, out_dir, video_id, max_bytes, timeout_sec)
+        download_calls += 1
+        return None
+
+    def _fake_ytdlp(watch_url: str, timeout_sec: float) -> dict[str, Any]:
+        nonlocal ytdlp_calls
+        _ = (watch_url, timeout_sec)
+        ytdlp_calls += 1
+        return {"is_live": False, "age_limit": 0, "duration": 120, "url": _FAKE_CDN_URL}
+
+    async def _fake_ffmpeg(
+        cmd: list[str],
+        out_path: Path,
+        *,
+        max_bytes: int,
+        timeout_sec: float,
+    ) -> bytes:
+        _ = (out_path, max_bytes, timeout_sec)
+        seen_ffmpeg_cmds.append(cmd)
+        return _VALID_MP4_BYTES
+
+    def _mock_modal(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/infer/av-chunk":
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404)
+
+    monkeypatch.setattr(local_helper, "_download_video_to_buffer_sync", _fake_download)
+    monkeypatch.setattr(local_helper, "_extract_ytdlp_info_sync", _fake_ytdlp)
+    monkeypatch.setattr(local_helper, "_run_ffmpeg_to_bytes", _fake_ffmpeg)
+
+    app = local_helper.create_helper_app(
+        "https://demo.modal.run",
+        transport=httpx.MockTransport(_mock_modal),
+        dns_resolver=_fake_public_dns,
+    )
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8000",
+        ) as client,
+    ):
+        resp = await client.post("/api/v1/infer/av", json=_av_meta())
+        assert resp.status_code == 200
+        assert resp.json() == {"ok": True}
+
+    assert download_calls == 1
+    assert ytdlp_calls == 1
+    assert len(seen_ffmpeg_cmds) == 1
+    cmd = seen_ffmpeg_cmds[0]
+    assert cmd[cmd.index("-protocol_whitelist") + 1] == "https,tls,tcp"
+    assert cmd[cmd.index("-tls_verify") + 1] == "1"
+    assert _FAKE_CDN_URL in cmd

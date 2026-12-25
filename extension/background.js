@@ -13,7 +13,7 @@ const URL_CACHE_PREFIX = "url_check:";
 
 const TIMEOUT_MS = Object.freeze({
   WAKING_UP: 35_000,
-  COLD_START: 8_000,
+  COLD_START: 15_000,
   STEADY_STATE: 3_000,
   URL_CHECK: 3_000,
   READY: 5_000,
