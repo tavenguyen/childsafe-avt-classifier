@@ -724,3 +724,188 @@ async def test_local_helper_forwards_av_and_transcript_chunks_transparently(
     )
     assert decoded_tr_meta["video_id"] == tr_payload["video_id"]
     assert decoded_tr_meta["session_id"] == tr_payload["session_id"]
+
+
+def test_build_av_chunk_ffmpeg_cmd_uses_optional_audio_map() -> None:
+    audio_url = "https://rr2---sn-test.googlevideo.com/videoplayback?id=audio123"
+    cmd = local_helper.build_av_chunk_ffmpeg_cmd(
+        _FAKE_CDN_URL,
+        start_sec=2.0,
+        out_path="out.mp4",
+        audio_url=audio_url,
+    )
+    assert "1:a:0?" in cmd
+    assert "1:a:0" not in cmd
+
+
+def test_extract_stream_urls_prefers_muxed_360p_over_separate_240p() -> None:
+    muxed_url = "https://rr1---sn-test.googlevideo.com/videoplayback?itag=18"
+    video_240_url = "https://rr1---sn-test.googlevideo.com/videoplayback?itag=133"
+    audio_only_url = "https://rr1---sn-test.googlevideo.com/videoplayback?itag=140"
+    info = {
+        "formats": [
+            {
+                "url": video_240_url,
+                "vcodec": "avc1.4d4015",
+                "acodec": "none",
+                "height": 240,
+            },
+            {
+                "url": audio_only_url,
+                "vcodec": "none",
+                "acodec": "mp4a.40.2",
+                "abr": 128,
+            },
+            {
+                "url": muxed_url,
+                "vcodec": "avc1.42001E",
+                "acodec": "mp4a.40.2",
+                "height": 360,
+            },
+        ]
+    }
+    video_url, audio_url = local_helper._extract_stream_urls_from_info(
+        info,
+        dns_resolver=_fake_public_dns,
+    )
+    assert (video_url, audio_url) == (muxed_url, muxed_url)
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("HTTP error 403 Forbidden", True),
+        ("Server returned 404 Not Found", True),
+        ("Stream URL expired", True),
+        ("Connection reset by peer", True),
+        ("Invalid argument", False),
+    ],
+)
+def test_is_retryable_stream_error(message: str, expected: bool) -> None:
+    assert local_helper._is_retryable_stream_error(message) is expected
+
+
+@pytest.mark.asyncio
+async def test_session_reset_proxies_and_preserves_stream_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ytdlp_calls = 0
+    seen_paths: list[str] = []
+
+    def _mock_modal(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.path)
+        if request.url.path == "/api/v1/session/reset":
+            return httpx.Response(200, json={"reset": True})
+        if request.url.path == "/api/v1/infer/av-chunk":
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404)
+
+    def _fake_ytdlp(watch_url: str, timeout_sec: float) -> dict[str, Any]:
+        nonlocal ytdlp_calls
+        _ = (watch_url, timeout_sec)
+        ytdlp_calls += 1
+        return {"is_live": False, "age_limit": 0, "duration": 120, "url": _FAKE_CDN_URL}
+
+    async def _fake_ffmpeg(
+        cmd: list[str],
+        out_path: Path,
+        *,
+        max_bytes: int,
+        timeout_sec: float,
+    ) -> bytes:
+        _ = (cmd, out_path, max_bytes, timeout_sec)
+        return _VALID_MP4_BYTES
+
+    monkeypatch.setattr(local_helper, "_extract_ytdlp_info_sync", _fake_ytdlp)
+    monkeypatch.setattr(local_helper, "_run_ffmpeg_to_bytes", _fake_ffmpeg)
+
+    app = local_helper.create_helper_app(
+        "https://demo.modal.run",
+        transport=httpx.MockTransport(_mock_modal),
+        dns_resolver=_fake_public_dns,
+    )
+    payload = _av_meta()
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8000",
+        ) as client,
+    ):
+        assert (await client.post("/api/v1/infer/av", json=payload)).status_code == 200
+        assert ytdlp_calls == 1
+
+        reset_resp = await client.post(
+            "/api/v1/session/reset",
+            json={"session_id": payload["session_id"]},
+        )
+        assert reset_resp.status_code == 200
+        assert reset_resp.json() == {"reset": True}
+
+        assert (await client.post("/api/v1/infer/av", json=payload)).status_code == 200
+        assert ytdlp_calls == 1
+
+    assert seen_paths == [
+        "/api/v1/infer/av-chunk",
+        "/api/v1/session/reset",
+        "/api/v1/infer/av-chunk",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_incoming_demo_code_overrides_startup_demo_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_demo_codes: list[tuple[str, str | None]] = []
+
+    def _mock_modal(request: httpx.Request) -> httpx.Response:
+        seen_demo_codes.append((request.url.path, request.headers.get("x-demo-code")))
+        return httpx.Response(200, json={"ok": True})
+
+    def _fake_ytdlp(watch_url: str, timeout_sec: float) -> dict[str, Any]:
+        _ = (watch_url, timeout_sec)
+        return {"is_live": False, "age_limit": 0, "duration": 120, "url": _FAKE_CDN_URL}
+
+    async def _fake_ffmpeg(
+        cmd: list[str],
+        out_path: Path,
+        *,
+        max_bytes: int,
+        timeout_sec: float,
+    ) -> bytes:
+        _ = (cmd, out_path, max_bytes, timeout_sec)
+        return _VALID_MP4_BYTES
+
+    monkeypatch.setattr(local_helper, "_extract_ytdlp_info_sync", _fake_ytdlp)
+    monkeypatch.setattr(local_helper, "_run_ffmpeg_to_bytes", _fake_ffmpeg)
+
+    app = local_helper.create_helper_app(
+        "https://demo.modal.run",
+        demo_code="startup-code",
+        transport=httpx.MockTransport(_mock_modal),
+        dns_resolver=_fake_public_dns,
+    )
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8000",
+        ) as client,
+    ):
+        assert (
+            await client.get("/readyz", headers={"X-Demo-Code": "override-code"})
+        ).status_code == 200
+        assert (
+            await client.post(
+                "/api/v1/infer/av",
+                json=_av_meta(),
+                headers={"X-Demo-Code": "override-av-code"},
+            )
+        ).status_code == 200
+
+    assert seen_demo_codes == [
+        ("/readyz", "override-code"),
+        ("/api/v1/infer/av-chunk", "override-av-code"),
+    ]

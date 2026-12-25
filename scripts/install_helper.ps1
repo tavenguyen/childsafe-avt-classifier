@@ -23,13 +23,14 @@ $ErrorActionPreference = "Stop"
 
 $ConfigDir = Join-Path $env:LOCALAPPDATA "ChildSafeAVT"
 $EnvFile = Join-Path $ConfigDir "helper.env"
+$LogFile = Join-Path $ConfigDir "helper.log"
 $RunnerScript = Join-Path $ConfigDir "run_helper.ps1"
 $StartupDir = [Environment]::GetFolderPath("Startup")
 $StartupVbs = Join-Path $StartupDir "ChildSafeHelper.vbs"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 
 function Stop-HelperProcesses {
-    $procs = Get-CimInstance Win32_Process -Filter "Name LIKE 'python%'" -ErrorAction SilentlyContinue |
+    $procs = Get-CimInstance Win32_Process -Filter "Name LIKE 'python%' OR Name = 'uv.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -and $_.CommandLine -like "*local_helper.py*" }
     foreach ($p in $procs) {
         try {
@@ -54,6 +55,10 @@ if ($Uninstall) {
     if (Test-Path $EnvFile) {
         Remove-Item -Path $EnvFile -Force
         Write-Host "Removed config file: $EnvFile"
+    }
+    if (Test-Path $LogFile) {
+        Remove-Item -Path $LogFile -Force
+        Write-Host "Removed log file: $LogFile"
     }
     Write-Host "ChildSafe Local Helper uninstalled."
     exit 0
@@ -139,6 +144,10 @@ Set-Acl -Path $EnvFile -AclObject $acl
 $runnerContent = @"
 `$ErrorActionPreference = 'Stop'
 `$envFile = '$EnvFile'
+`$logFile = '$LogFile'
+if ((Test-Path -LiteralPath `$logFile) -and ((Get-Item -LiteralPath `$logFile).Length -gt 2097152)) {
+    Clear-Content -LiteralPath `$logFile
+}
 if (Test-Path `$envFile) {
     Get-Content `$envFile | ForEach-Object {
         if (`$_ -match '^([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
@@ -146,8 +155,10 @@ if (Test-Path `$envFile) {
         }
     }
 }
+Add-Content -LiteralPath `$logFile -Value "=== Starting ChildSafe Local Helper `$(Get-Date -Format o) ===" -Encoding UTF8
 Set-Location -LiteralPath '$RepoRoot'
-& uv run python scripts/local_helper.py
+`$ErrorActionPreference = 'Continue'
+& uv run python scripts/local_helper.py 2>&1 | ForEach-Object { "`$_" } | Out-File -LiteralPath `$logFile -Append -Encoding UTF8
 "@
 Set-Content -Path $RunnerScript -Value $runnerContent -Encoding UTF8
 
@@ -165,3 +176,4 @@ Start-Process -FilePath "wscript.exe" -ArgumentList "`"$StartupVbs`"" -WindowSty
 Write-Host "ChildSafe Local Helper installed and started on http://127.0.0.1:$Port"
 Write-Host "Config saved (user-only ACL): $EnvFile"
 Write-Host "Auto-start launcher: $StartupVbs"
+Write-Host "Log file: $LogFile"
