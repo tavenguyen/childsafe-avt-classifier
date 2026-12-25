@@ -559,7 +559,20 @@ chrome.webNavigation.onCommitted.addListener((details) => {
   // Early prepare on YouTube /watch?v= or /shorts/
   if (hostname === "www.youtube.com" || hostname === "youtube.com") {
     const videoId = extractYouTubeVideoId(rawUrl);
-    if (!videoId) return;
+    if (!videoId) {
+      // Silently pre-warm Modal GPU when opening YouTube homepage/feed.
+      getSettings().then((settings) => {
+        if (!settings.protectionEnabled) return;
+        backendFetch({
+          path: "/readyz",
+          method: "GET",
+          timeoutMs: TIMEOUT_MS.WAKING_UP,
+          tabId: details.tabId,
+          maxRetries: 0,
+        }).catch(() => {});
+      });
+      return;
+    }
 
     abortTabRequests(details.tabId);
     const sessionId = generateUuidV4();

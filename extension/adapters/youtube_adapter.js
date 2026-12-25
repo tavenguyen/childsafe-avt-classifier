@@ -318,37 +318,31 @@
       const found = await this._waitForPlayer(gen);
       if (!found || gen !== this.navigationGen || !this.mounted) return;
 
-      // 1. Check /readyz first so Modal waking up gets 35 s timeout.
+      // 1. Auto-wake /readyz (handles Modal cold-start 503, timeout, or network wake cleanly).
       const readyRes = await this._sendMessage({
         type: "GET_READY",
-        phase: "cold_start",
+        phase: "waking_up",
       });
       if (gen !== this.navigationGen || !this.mounted) return;
 
       if (!readyRes.ok) {
-        if (readyRes.status === 503) {
-          this.callbacks.onSafeCurtain({
-            active: true,
-            phase: "waking_up",
-            message: "Đang đánh thức máy chủ GPU...",
-          });
-          const wakeRes = await this._sendMessage({
-            type: "GET_READY",
-            phase: "waking_up",
-          });
-          if (gen !== this.navigationGen || !this.mounted) return;
-          if (!wakeRes.ok) {
-            this._handleBackendError(wakeRes, "waking_up");
-            return;
-          }
-          this.serverReady = true;
-        } else {
-          this._handleBackendError(readyRes, "waking_up");
+        if (readyRes.aborted) return;
+        this.callbacks.onSafeCurtain({
+          active: true,
+          phase: "waking_up",
+          message: "Đang tự động đánh thức máy chủ GPU...",
+        });
+        const wakeRes = await this._sendMessage({
+          type: "GET_READY",
+          phase: "waking_up",
+        });
+        if (gen !== this.navigationGen || !this.mounted) return;
+        if (!wakeRes.ok) {
+          this._handleBackendError(wakeRes, "waking_up");
           return;
         }
-      } else {
-        this.serverReady = true;
       }
+      this.serverReady = true;
 
       // 2. Check cached global video verdict for instant 0 s HARD_BLOCK.
       const statusRes = await this._sendMessage({
