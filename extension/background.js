@@ -31,7 +31,7 @@ const TRUSTED_SKIP_DOMAINS = Object.freeze([
 const TIMEOUT_MS = Object.freeze({
   WAKING_UP: 15_000,
   COLD_START: 15_000,
-  STEADY_STATE: 8_000,
+  STEADY_STATE: 12_000,
   URL_CHECK: 3_000,
   READY: 5_000,
 });
@@ -851,7 +851,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             p.priority === "safe_start" ? TIMEOUT_MS.COLD_START : TIMEOUT_MS.STEADY_STATE
           ),
           tabId,
-          maxRetries: p.priority === "safe_start" ? 0 : 2,
+          maxRetries: p.priority === "safe_start" ? 0 : 1,
         });
       }
 
@@ -899,6 +899,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             aborted: false,
             timed_out: false,
           };
+        }
+        if (
+          p.reason === "tab_closed" &&
+          typeof tabId === "number" &&
+          tabVideoIds.get(tabId) === p.video_id
+        ) {
+          tabVideoIds.delete(tabId);
         }
         return backendFetch({
           path: "/api/v1/session/reset",

@@ -80,7 +80,12 @@ _LOCAL_BUF_MAX_VIDEO_BYTES = 32 * 1024 * 1024  # 32 MB (split-only video)
 _LOCAL_BUF_MAX_AUDIO_BYTES = 13 * 1024 * 1024  # 13 MB (split-only audio)
 _LOCAL_BUF_MAX_BYTES_PER_SEC = 512 * 1024  # 512 KB/s (~4.1 Mbps) avoids Wi-Fi bufferbloat
 _LOCAL_BUF_SKIPPED_MAX_ENTRIES = 64
-_ORPHAN_TEMP_PREFIXES = ("childsafe_buf_", "childsafe_av_", "childsafe_tr_")
+_ROLLING_SEG_STEP_SEC = 30.0
+_ROLLING_SEG_DURATION_SEC = 32.0
+_ROLLING_SEG_PREFETCH_OFFSET_SEC = 16.0
+_ROLLING_SEG_MAX_ENTRIES = 3
+_ROLLING_SEG_MAX_BYTES = 8 * 1024 * 1024  # 8 MB cap per rolling segment
+_ORPHAN_TEMP_PREFIXES = ("childsafe_buf_", "childsafe_av_", "childsafe_tr_", "childsafe_seg_")
 _ORPHAN_TEMP_MAX_AGE_SEC = 1800.0  # 30 minutes
 _READYZ_CACHE_TTL_SEC = 10.0
 _SILENT_WAV_PEAK_THRESHOLD = 0.002
@@ -142,19 +147,38 @@ _NON_MEDIA_CONTENT_TYPES = (
     "dash+xml",
     "text/plain",
 )
-_RETRYABLE_STREAM_ERROR_MARKERS = (
+_URL_EXPIRED_ERROR_MARKERS = (
     "403",
     "404",
+    "410",
     "forbidden",
     "not found",
     "expired",
+)
+_TRANSIENT_STREAM_ERROR_MARKERS = (
     "connection reset",
     "eof",
+    "timed out",
+)
+_RETRYABLE_STREAM_ERROR_MARKERS = (
+    _URL_EXPIRED_ERROR_MARKERS + _TRANSIENT_STREAM_ERROR_MARKERS
 )
 
 
+def _is_url_expired_error(err_msg: str) -> bool:
+    """Return True when an ffmpeg error indicates an expired/rejected stream URL."""
+    lowered = err_msg.lower()
+    return any(marker in lowered for marker in _URL_EXPIRED_ERROR_MARKERS)
+
+
+def _is_transient_stream_error(err_msg: str) -> bool:
+    """Return True when an ffmpeg error indicates a transient network interruption."""
+    lowered = err_msg.lower()
+    return any(marker in lowered for marker in _TRANSIENT_STREAM_ERROR_MARKERS)
+
+
 def _is_retryable_stream_error(err_msg: str) -> bool:
-    """Return True when an ffmpeg error indicates a stale or expired stream URL."""
+    """Return True when an ffmpeg error indicates a stale or transient stream error."""
     lowered = err_msg.lower()
     return any(marker in lowered for marker in _RETRYABLE_STREAM_ERROR_MARKERS)
 
@@ -612,7 +636,7 @@ def build_av_chunk_ffmpeg_cmd(
             "-t",
             f"{safe_dur:.3f}",
             "-vf",
-            "scale=-2:240",
+            "scale=224:224:flags=bilinear",
             "-r",
             "8",
             "-c:v",
@@ -621,6 +645,87 @@ def build_av_chunk_ffmpeg_cmd(
             "ultrafast",
             "-crf",
             "32",
+            "-threads",
+            "2",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            "-b:a",
+            "32k",
+            "-f",
+            "mp4",
+            str(out_path),
+        ]
+    )
+    return cmd
+
+
+def build_rolling_segment_ffmpeg_cmd(
+    video_url: str,
+    seg_start: float,
+    out_path: str | Path,
+    *,
+    duration_sec: float = _ROLLING_SEG_DURATION_SEC,
+    audio_url: str | None = None,
+    ffmpeg_bin: str = "ffmpeg",
+    user_agent: str | None = None,
+) -> list[str]:
+    """Build a safe ffmpeg argv list to transcode a rolling 32 s 224x224/8fps segment."""
+    safe_start = max(0.0, float(seg_start))
+    safe_dur = max(0.1, float(duration_sec))
+    ua = _sanitize_user_agent(user_agent)
+    cmd = [
+        ffmpeg_bin,
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-protocol_whitelist",
+        "https,tls,tcp",
+        "-tls_verify",
+        "1",
+        "-reconnect",
+        "0",
+    ]
+    if ua:
+        cmd.extend(["-user_agent", ua])
+    cmd.extend(["-ss", f"{safe_start:.3f}", "-i", video_url])
+    if audio_url and audio_url != video_url:
+        if ua:
+            cmd.extend(["-user_agent", ua])
+        cmd.extend(
+            [
+                "-ss",
+                f"{safe_start:.3f}",
+                "-i",
+                audio_url,
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0?",
+            ]
+        )
+    cmd.extend(
+        [
+            "-t",
+            f"{safe_dur:.3f}",
+            "-vf",
+            "scale=224:224:flags=bilinear",
+            "-r",
+            "8",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "32",
+            "-threads",
+            "2",
             "-pix_fmt",
             "yuv420p",
             "-c:a",
@@ -987,6 +1092,82 @@ class _LocalMediaBuffer:
         self._entries.clear()
         with contextlib.suppress(OSError):
             self._tmpdir.cleanup()
+
+
+class _RollingSegmentCache:
+    """Bounded LRU cache of rolling transcoded 32 s MP4 segments in a dedicated temp dir."""
+
+    def __init__(self, *, max_entries: int = _ROLLING_SEG_MAX_ENTRIES) -> None:
+        self._max_entries = max(1, max_entries)
+        self._dir = Path(tempfile.mkdtemp(prefix="childsafe_seg_"))
+        self._entries: OrderedDict[tuple[str, int], Path] = OrderedDict()
+        self._cleaned = False
+
+    @property
+    def directory(self) -> Path:
+        return self._dir
+
+    def get(self, video_id: str, seg_idx: int) -> Path | None:
+        if self._cleaned:
+            return None
+        try:
+            vid = _validate_buffer_video_id(video_id)
+        except ValueError:
+            return None
+        if not isinstance(seg_idx, int) or isinstance(seg_idx, bool) or seg_idx < 0:
+            return None
+        key = (vid, seg_idx)
+        path = self._entries.get(key)
+        if path is None:
+            return None
+        if not path.is_file():
+            self._entries.pop(key, None)
+            return None
+        self._entries.move_to_end(key)
+        return path
+
+    def put(self, video_id: str, seg_idx: int, path: Path) -> Path:
+        vid = _validate_buffer_video_id(video_id)
+        if not isinstance(seg_idx, int) or isinstance(seg_idx, bool) or seg_idx < 0:
+            raise ValueError("Invalid seg_idx for rolling segment cache")
+        key = (vid, seg_idx)
+        existing = self._entries.pop(key, None)
+        if existing is not None and existing != path:
+            with contextlib.suppress(OSError):
+                existing.unlink(missing_ok=True)
+        while len(self._entries) >= self._max_entries:
+            _, evicted_path = self._entries.popitem(last=False)
+            with contextlib.suppress(OSError):
+                evicted_path.unlink(missing_ok=True)
+        self._entries[key] = path
+        return path
+
+    def remove_video(self, video_id: str) -> None:
+        try:
+            vid = _validate_buffer_video_id(video_id)
+        except ValueError:
+            return
+        matching_keys = [key for key in self._entries if key[0] == vid]
+        for key in matching_keys:
+            path = self._entries.pop(key, None)
+            if path is not None:
+                with contextlib.suppress(OSError):
+                    path.unlink(missing_ok=True)
+        for candidate in self._dir.glob(f"{vid}_*"):
+            if candidate.is_file():
+                with contextlib.suppress(OSError):
+                    candidate.unlink(missing_ok=True)
+
+    def cleanup(self) -> None:
+        if self._cleaned:
+            return
+        self._cleaned = True
+        for path in self._entries.values():
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+        self._entries.clear()
+        with contextlib.suppress(OSError):
+            shutil.rmtree(self._dir, ignore_errors=True)
 
 
 def _cleanup_video_files(out_dir: Path, video_id: str) -> None:
@@ -1556,6 +1737,60 @@ async def _run_ffmpeg_to_bytes(
     return out_path.read_bytes()
 
 
+async def _run_ffmpeg_to_file(
+    cmd: list[str],
+    out_path: Path,
+    *,
+    max_bytes: int,
+    timeout_sec: float,
+    proc_registry: set[asyncio.subprocess.Process] | None = None,
+) -> bool:
+    """Execute ffmpeg argv safely (no shell) into out_path; return True if size is valid."""
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=(os.name != "nt"),
+    )
+    if proc_registry is not None:
+        proc_registry.add(proc)
+    try:
+        try:
+            _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+        except (TimeoutError, asyncio.CancelledError):
+            _kill_process_group(proc)
+            with contextlib.suppress(TimeoutError, OSError, ProcessLookupError):
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            raise
+    finally:
+        if proc_registry is not None:
+            proc_registry.discard(proc)
+
+    if proc.returncode != 0:
+        err_preview = (stderr_bytes or b"").decode("utf-8", errors="replace").splitlines()
+        msg = err_preview[0][:120] if err_preview else f"exit={proc.returncode}"
+        if "http" in msg.lower() or "googlevideo" in msg.lower():
+            raw_lower = (stderr_bytes or b"").decode("utf-8", errors="replace").lower()
+            matched = next(
+                (m for m in _RETRYABLE_STREAM_ERROR_MARKERS if m in raw_lower),
+                None,
+            )
+            msg = (
+                f"ffmpeg failed (exit={proc.returncode}, {matched})"
+                if matched
+                else f"ffmpeg failed (exit={proc.returncode})"
+            )
+        logger.debug("Rolling segment ffmpeg failed: %s", msg)
+        return False
+
+    try:
+        size = out_path.stat().st_size if out_path.is_file() else 0
+    except OSError:
+        return False
+    return 0 < size <= max_bytes
+
+
 async def _call_run_ffmpeg_to_bytes(
     cmd: list[str],
     out_path: Path,
@@ -1658,18 +1893,21 @@ def create_helper_app(
     neg_unavailable_cache = _NegativeUnavailableCache()
     result_cache = _LocalResultCache()
     local_buffer = _LocalMediaBuffer()
+    rolling_segments = _RollingSegmentCache()
     scene_tracker = _StaticSceneTracker()
     local_blocklist = load_local_blocklist()
     single_flight = SingleFlight()
     seek_av_sem = asyncio.Semaphore(1)
     bg_av_sem = asyncio.Semaphore(1)
     tr_sem = asyncio.Semaphore(1)
+    seg_sem = asyncio.Semaphore(1)
     active_bg_procs: dict[str, set[asyncio.subprocess.Process]] = {}
     video_locks: dict[str, asyncio.Lock] = {}
     skipped_buffer_videos: OrderedDict[str, None] = OrderedDict()
     active_av_videos: OrderedDict[str, None] = OrderedDict()
     readyz_cache: dict[str, tuple[float, int, bytes, str]] = {}
     prefetch_tasks: dict[str, asyncio.Task[Path | None]] = {}
+    segment_tasks: dict[tuple[str, int], asyncio.Task[Path | None]] = {}
     executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="helper_ytdlp")
     client_holder: dict[str, httpx.AsyncClient] = {}
 
@@ -1687,12 +1925,13 @@ def create_helper_app(
         try:
             yield
         finally:
-            pending = list(prefetch_tasks.values())
+            pending = list(prefetch_tasks.values()) + list(segment_tasks.values())
             for task in pending:
                 task.cancel()
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
             local_buffer.cleanup()
+            rolling_segments.cleanup()
             await client_holder["client"].aclose()
             executor.shutdown(wait=False)
 
@@ -1860,6 +2099,125 @@ def create_helper_app(
 
         task.add_done_callback(_on_done)
 
+    async def _prefetch_rolling_segment(
+        video_id: str,
+        seg_idx: int,
+        stream: _CachedStream,
+    ) -> Path | None:
+        if not stream.video_url:
+            return None
+        if local_buffer.get_pair(video_id) is not None:
+            return None
+        existing = rolling_segments.get(video_id, seg_idx)
+        if existing is not None:
+            return existing
+        try:
+            vid = _validate_buffer_video_id(video_id)
+        except ValueError:
+            return None
+        if seg_idx < 0:
+            return None
+
+        seg_start = seg_idx * _ROLLING_SEG_STEP_SEC
+        part_path = rolling_segments.directory / f"{vid}_{seg_idx}.mp4.part"
+        final_path = rolling_segments.directory / f"{vid}_{seg_idx}.mp4"
+        seg_timeout = max(ffmpeg_timeout_sec * 2.0, 45.0)
+        proc_registry = active_bg_procs.setdefault(vid, set())
+
+        try:
+            safe_video_url = validate_media_stream_url(
+                stream.video_url, resolver=dns_resolver
+            )
+            safe_audio_url = (
+                validate_media_stream_url(stream.audio_url, resolver=dns_resolver)
+                if stream.audio_url and stream.audio_url != stream.video_url
+                else None
+            )
+        except UnsafeUrlError:
+            return None
+
+        cmd = build_rolling_segment_ffmpeg_cmd(
+            safe_video_url,
+            seg_start,
+            part_path,
+            duration_sec=_ROLLING_SEG_DURATION_SEC,
+            audio_url=safe_audio_url,
+            user_agent=stream.user_agent,
+        )
+        try:
+            async with seg_sem:
+                if local_buffer.get_pair(vid) is not None:
+                    return None
+                cached_again = rolling_segments.get(vid, seg_idx)
+                if cached_again is not None:
+                    return cached_again
+                ok = await _run_ffmpeg_to_file(
+                    cmd,
+                    part_path,
+                    max_bytes=_ROLLING_SEG_MAX_BYTES,
+                    timeout_sec=seg_timeout,
+                    proc_registry=proc_registry,
+                )
+                if not ok:
+                    with contextlib.suppress(OSError):
+                        part_path.unlink(missing_ok=True)
+                    return None
+                os.replace(part_path, final_path)
+                return rolling_segments.put(vid, seg_idx, final_path)
+        except asyncio.CancelledError:
+            with contextlib.suppress(OSError):
+                part_path.unlink(missing_ok=True)
+            raise
+        except (TimeoutError, FileNotFoundError, OSError, RuntimeError, ValueError) as exc:
+            logger.debug(
+                "Rolling segment prefetch failed for video_id=%s seg=%d (%s)",
+                vid,
+                seg_idx,
+                type(exc).__name__,
+            )
+            with contextlib.suppress(OSError):
+                part_path.unlink(missing_ok=True)
+            return None
+
+    def _schedule_segment_prefetch(
+        video_id: str,
+        seg_idx: int,
+        stream: _CachedStream | None = None,
+    ) -> None:
+        if not isinstance(video_id, str) or not _YOUTUBE_VIDEO_ID_RE.fullmatch(video_id):
+            return
+        if not isinstance(seg_idx, int) or isinstance(seg_idx, bool) or seg_idx < 0:
+            return
+        if stream is None or not stream.video_url:
+            return
+        if local_buffer.get_pair(video_id) is not None:
+            return
+        if rolling_segments.get(video_id, seg_idx) is not None:
+            return
+
+        key = (video_id, seg_idx)
+        existing = segment_tasks.get(key)
+        if existing is not None and not existing.done():
+            return
+
+        task = asyncio.create_task(_prefetch_rolling_segment(video_id, seg_idx, stream))
+        segment_tasks[key] = task
+
+        def _on_seg_done(t: asyncio.Task[Path | None]) -> None:
+            if segment_tasks.get(key) is t:
+                segment_tasks.pop(key, None)
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    logger.debug(
+                        "Rolling segment task failed for video_id=%s seg=%d (%s)",
+                        video_id,
+                        seg_idx,
+                        type(exc).__name__,
+                    )
+
+        task.add_done_callback(_on_seg_done)
+
     async def _resolve_stream(
         video_id: str,
         *,
@@ -2016,6 +2374,11 @@ def create_helper_app(
                 task = prefetch_tasks.pop(video_id, None)
                 if task is not None and not task.done():
                     task.cancel()
+                for seg_key in [k for k in segment_tasks if k[0] == video_id]:
+                    seg_task = segment_tasks.pop(seg_key, None)
+                    if seg_task is not None and not seg_task.done():
+                        seg_task.cancel()
+                rolling_segments.remove_video(video_id)
             _kill_bg_procs(video_id)
             scene_tracker.clear(video_id)
             # Instant local return for seeks/tab closes (backend inline-resets on is_seek=True).
@@ -2145,6 +2508,16 @@ def create_helper_app(
             local_pair = local_buffer.get_pair(req.video_id) if req.source == "youtube" else None
             local_path = local_pair[0] if local_pair is not None else None
             local_audio = local_pair[1] if local_pair is not None else None
+            local_start = req.timestamp_sec
+            if local_pair is None and req.source == "youtube":
+                seg_idx = int(req.timestamp_sec // _ROLLING_SEG_STEP_SEC)
+                seg_path = rolling_segments.get(req.video_id, seg_idx)
+                if seg_path is not None:
+                    local_path = seg_path
+                    local_audio = None
+                    local_start = max(
+                        0.0, req.timestamp_sec - seg_idx * _ROLLING_SEG_STEP_SEC
+                    )
             if local_path is not None:
                 is_static_eligible = (
                     not req.is_ad
@@ -2165,7 +2538,7 @@ def create_helper_app(
                         async with av_sem:
                             current_thumbs = await _extract_local_thumb_pair(
                                 local_path,
-                                req.timestamp_sec,
+                                local_start,
                                 req.window_sec,
                                 timeout_sec=min(5.0, ffmpeg_timeout_sec),
                             )
@@ -2182,7 +2555,7 @@ def create_helper_app(
                                 ):
                                     audio_peak = await _extract_local_audio_peak(
                                         local_audio or local_path,
-                                        req.timestamp_sec,
+                                        local_start,
                                         req.window_sec,
                                         timeout_sec=min(5.0, ffmpeg_timeout_sec),
                                     )
@@ -2220,7 +2593,7 @@ def create_helper_app(
                     out_path = Path(tmpdir) / "chunk.mp4"
                     cmd = build_av_chunk_ffmpeg_cmd(
                         str(local_path),
-                        req.timestamp_sec,
+                        local_start,
                         out_path,
                         duration_sec=req.window_sec,
                         audio_url=str(local_audio) if local_audio is not None else None,
@@ -2252,12 +2625,13 @@ def create_helper_app(
                         )
                         return _error_payload(502, "FFMPEG_ERROR", "Failed to extract AV chunk")
             else:
+                need_url_refresh = False
                 for attempt in range(2):
                     try:
                         stream = await _resolve_stream(
                             req.video_id,
                             session_id=str(req.session_id),
-                            force_refresh=(attempt > 0),
+                            force_refresh=(attempt > 0 and need_url_refresh),
                         )
                         resolved_stream = stream
                     except UnsafeUrlError as exc:
@@ -2328,12 +2702,20 @@ def create_helper_app(
                                 503, "FFMPEG_MISSING", "ffmpeg is not installed locally"
                             )
                         except RuntimeError as exc:
-                            if attempt == 0 and _is_retryable_stream_error(str(exc)):
+                            if attempt == 0 and _is_url_expired_error(str(exc)):
                                 logger.info(
-                                    "AV ffmpeg hit retryable stream error for video_id=%s; refreshing stream URL once",
+                                    "AV ffmpeg hit expired stream URL for video_id=%s; refreshing once",
                                     req.video_id,
                                 )
+                                need_url_refresh = True
                                 cache.clear(video_id=req.video_id)
+                                continue
+                            if attempt == 0 and _is_transient_stream_error(str(exc)):
+                                logger.info(
+                                    "AV ffmpeg hit transient stream error for video_id=%s; retrying same URL once",
+                                    req.video_id,
+                                )
+                                need_url_refresh = False
                                 continue
                             logger.warning(
                                 "AV ffmpeg failed for video_id=%s: %s", req.video_id, exc
@@ -2375,7 +2757,7 @@ def create_helper_app(
                                             async with av_sem:
                                                 thumbs_to_store = await _extract_local_thumb_pair(
                                                     local_path,
-                                                    req.timestamp_sec,
+                                                    local_start,
                                                     req.window_sec,
                                                     timeout_sec=min(5.0, ffmpeg_timeout_sec),
                                                 )
@@ -2397,13 +2779,21 @@ def create_helper_app(
                                         scene_tracker.clear(req.video_id)
                                 else:
                                     scene_tracker.clear(req.video_id)
-                if (
-                    resp.status_code == 200
-                    and req.source == "youtube"
-                    and resolved_stream is not None
-                    and resolved_stream.video_url is not None
-                ):
-                    _schedule_prefetch(req.video_id, resolved_stream)
+                if resp.status_code == 200 and req.source == "youtube":
+                    if resolved_stream is not None and resolved_stream.video_url is not None:
+                        _schedule_prefetch(req.video_id, resolved_stream)
+                    seg_stream = resolved_stream or cache.get(req.video_id)
+                    if (
+                        seg_stream is not None
+                        and seg_stream.video_url is not None
+                        and local_buffer.get_pair(req.video_id) is None
+                    ):
+                        cur_seg_idx = int(req.timestamp_sec // _ROLLING_SEG_STEP_SEC)
+                        seg_start = cur_seg_idx * _ROLLING_SEG_STEP_SEC
+                        if is_high_priority_av:
+                            _schedule_segment_prefetch(req.video_id, cur_seg_idx, seg_stream)
+                        if req.timestamp_sec - seg_start >= _ROLLING_SEG_PREFETCH_OFFSET_SEC:
+                            _schedule_segment_prefetch(req.video_id, cur_seg_idx + 1, seg_stream)
                 return _httpx_response_payload(resp)
             except httpx.HTTPError:
                 return _error_payload(502, "UPSTREAM_UNREACHABLE", "Backend is unreachable")
@@ -2451,13 +2841,24 @@ def create_helper_app(
             chunk_bytes = b""
             local_pair = local_buffer.get_pair(req.video_id) if req.source == "youtube" else None
             local_path = (local_pair[1] or local_pair[0]) if local_pair is not None else None
+            local_start = req.chunk_start_sec
+            local_end = req.chunk_end_sec
+            if local_pair is None and req.source == "youtube":
+                seg_idx = int(req.chunk_start_sec // _ROLLING_SEG_STEP_SEC)
+                seg_start = seg_idx * _ROLLING_SEG_STEP_SEC
+                seg_end = seg_start + _ROLLING_SEG_DURATION_SEC
+                seg_path = rolling_segments.get(req.video_id, seg_idx)
+                if seg_path is not None and req.chunk_end_sec <= seg_end:
+                    local_path = seg_path
+                    local_start = max(0.0, req.chunk_start_sec - seg_start)
+                    local_end = max(local_start + 0.1, req.chunk_end_sec - seg_start)
             if local_path is not None:
                 with tempfile.TemporaryDirectory(prefix="childsafe_tr_") as tmpdir:
                     out_path = Path(tmpdir) / "chunk.wav"
                     cmd = build_tr_chunk_ffmpeg_cmd(
                         str(local_path),
-                        req.chunk_start_sec,
-                        req.chunk_end_sec,
+                        local_start,
+                        local_end,
                         out_path,
                         is_local=True,
                     )
@@ -2490,12 +2891,13 @@ def create_helper_app(
                             502, "FFMPEG_ERROR", "Failed to extract audio chunk"
                         )
             else:
+                need_url_refresh = False
                 for attempt in range(2):
                     try:
                         stream = await _resolve_stream(
                             req.video_id,
                             session_id=str(req.session_id),
-                            force_refresh=(attempt > 0),
+                            force_refresh=(attempt > 0 and need_url_refresh),
                         )
                     except UnsafeUrlError as exc:
                         return _error_payload(400, exc.error_code, exc.detail)
@@ -2560,12 +2962,20 @@ def create_helper_app(
                                 503, "FFMPEG_MISSING", "ffmpeg is not installed locally"
                             )
                         except RuntimeError as exc:
-                            if attempt == 0 and _is_retryable_stream_error(str(exc)):
+                            if attempt == 0 and _is_url_expired_error(str(exc)):
                                 logger.info(
-                                    "Transcript ffmpeg hit retryable stream error for video_id=%s; refreshing stream URL once",
+                                    "Transcript ffmpeg hit expired stream URL for video_id=%s; refreshing once",
                                     req.video_id,
                                 )
+                                need_url_refresh = True
                                 cache.clear(video_id=req.video_id)
+                                continue
+                            if attempt == 0 and _is_transient_stream_error(str(exc)):
+                                logger.info(
+                                    "Transcript ffmpeg hit transient stream error for video_id=%s; retrying same URL once",
+                                    req.video_id,
+                                )
+                                need_url_refresh = False
                                 continue
                             logger.warning(
                                 "Transcript ffmpeg failed for video_id=%s: %s", req.video_id, exc

@@ -31,6 +31,16 @@
   const READY_CACHE_MS = 60_000;
   const READY_MAX_ATTEMPTS = 3;
   const BOUNDARY_PREFETCH_OFFSET_SEC = 1.2;
+  const SEEKING_WATCHDOG_MS = 5_000;
+  const INFLIGHT_AV_WATCHDOG_MS = 20_000;
+  const INFLIGHT_TR_WATCHDOG_MS = 25_000;
+  const BOOTSTRAP_RETRY_BACKOFF_MS = [3_000, 6_000, 12_000];
+  const TERMINAL_ERROR_CODES = new Set([
+    "YOUTUBE_BOT_BLOCKED",
+    "UNSUPPORTED_LIVESTREAM",
+    "DEMO_ONLY_RESTRICTED",
+    "VIDEO_UNAVAILABLE",
+  ]);
 
   const SAFE_CACHE_KEY = "localSafeSeenCache";
   const SAFE_CACHE_VERSION = "av_v3+tr_v2:causal_fusion_v3";
@@ -56,11 +66,15 @@
       this.playerObserver = null;
       /** @type {number | null} */
       this.playerWaitTimer = null;
+      /** @type {number | null} */
+      this.bootstrapRetryTimer = null;
+      this.bootstrapRetryCount = 0;
 
       this.isHardBlocked = false;
       this.isSpecialNotice = false;
       this.isColdStart = true;
       this.isSeeking = false;
+      this.seekingSinceMs = 0;
       this.pendingSeekReset = false;
       this.wasAdShowing = false;
       this.isLivestream = false;
@@ -71,15 +85,20 @@
       this.consecutiveAvErrors = 0;
       this.navigationGen = 0;
       this.seekGen = 0;
+      this.inFlightTokenSeq = 0;
 
       /** @type {Set<number>} */
       this.inFlightWindows = new Set();
+      /** @type {Map<number, { token: number, startedAt: number }>} */
+      this.inFlightWindowMeta = new Map();
       /** @type {Set<number>} */
       this.completedWindows = new Set();
       /** @type {Set<number>} */
       this.verifiedSafeWindows = new Set();
       /** @type {Set<number>} */
       this.inFlightChunks = new Set();
+      /** @type {Map<number, { token: number, startedAt: number }>} */
+      this.inFlightChunkMeta = new Map();
       /** @type {Set<number>} */
       this.completedChunks = new Set();
 
@@ -169,6 +188,15 @@
      * @returns {HTMLVideoElement | null}
      */
     getVideoElement() {
+      const isShorts = Boolean(
+        globalThis.location &&
+          typeof globalThis.location.pathname === "string" &&
+          globalThis.location.pathname.startsWith("/shorts/")
+      );
+      if (isShorts) {
+        const activeShortsVideo = document.querySelector("ytd-reel-video-renderer[is-active] video");
+        if (activeShortsVideo) return activeShortsVideo;
+      }
       const player = this.playerEl || this.getPlayerElement();
       if (player) {
         const video = player.querySelector("video");
@@ -295,6 +323,10 @@
         clearTimeout(this.playerWaitTimer);
         this.playerWaitTimer = null;
       }
+      if (this.bootstrapRetryTimer !== null) {
+        clearTimeout(this.bootstrapRetryTimer);
+        this.bootstrapRetryTimer = null;
+      }
     }
 
     _stopPlayerObserver() {
@@ -330,9 +362,11 @@
 
     _resetTrackingState() {
       this.inFlightWindows.clear();
+      this.inFlightWindowMeta.clear();
       this.completedWindows.clear();
       this.verifiedSafeWindows.clear();
       this.inFlightChunks.clear();
+      this.inFlightChunkMeta.clear();
       this.completedChunks.clear();
       this.completedAvWindows.clear();
       this.realGpuAvWindows.clear();
@@ -344,12 +378,14 @@
       this.isSpecialNotice = false;
       this.isColdStart = true;
       this.isSeeking = false;
+      this.seekingSinceMs = 0;
       this.pendingSeekReset = false;
       this.wasAdShowing = false;
       this.isLivestream = false;
       this.usingLocalSafeCache = false;
       this.safeCachePromoted = false;
       this.consecutiveAvErrors = 0;
+      this.bootstrapRetryCount = 0;
     }
 
     /**
@@ -563,7 +599,20 @@
     }
 
     async _bootstrapCurrentUrl() {
+      const prevVideoId = this.videoId;
+      const prevSessionId = this.sessionId;
       const nextVideoId = this.extractVideoId(globalThis.location.href);
+      if (prevVideoId && prevVideoId !== nextVideoId) {
+        void this._sendMessage({
+          type: "RESET_SESSION",
+          payload: {
+            session_id: prevSessionId || BaseAdapter.generateSessionId(),
+            video_id: prevVideoId,
+            reason: "tab_closed",
+          },
+        });
+      }
+
       this.navigationGen += 1;
       this.seekGen += 1;
       const gen = this.navigationGen;
@@ -631,6 +680,51 @@
         this.callbacks.onSafeCurtain({ active: false, phase: "ad_playing" });
       }
 
+      await this._ensureBackendReadyAndStart(gen);
+    }
+
+    _scheduleBootstrapRetry(gen) {
+      if (
+        gen !== this.navigationGen ||
+        !this.mounted ||
+        !this.videoId ||
+        this.isHardBlocked ||
+        this.isSpecialNotice
+      ) {
+        return;
+      }
+      if (this.bootstrapRetryCount >= BOOTSTRAP_RETRY_BACKOFF_MS.length) {
+        return;
+      }
+      if (this.bootstrapRetryTimer !== null) return;
+      const delayMs = BOOTSTRAP_RETRY_BACKOFF_MS[this.bootstrapRetryCount];
+      this.bootstrapRetryCount += 1;
+      this.bootstrapRetryTimer = setTimeout(() => {
+        this.bootstrapRetryTimer = null;
+        if (
+          gen !== this.navigationGen ||
+          !this.mounted ||
+          !this.videoId ||
+          this.isHardBlocked ||
+          this.isSpecialNotice
+        ) {
+          return;
+        }
+        this._ensureBackendReadyAndStart(gen);
+      }, delayMs);
+    }
+
+    async _ensureBackendReadyAndStart(gen) {
+      if (
+        gen !== this.navigationGen ||
+        !this.mounted ||
+        !this.videoId ||
+        this.isHardBlocked ||
+        this.isSpecialNotice
+      ) {
+        return;
+      }
+
       // 1. Auto-wake /readyz (MV3 3 x 15 s wake loop for Modal cold-start).
       if (!(this.serverReady && Date.now() - this.lastReadyAt < READY_CACHE_MS)) {
         let lastReadyRes = null;
@@ -655,12 +749,22 @@
             readyOk = true;
             break;
           }
-          if (readyRes.aborted) return;
+          if (readyRes.aborted) {
+            this._scheduleBootstrapRetry(gen);
+            return;
+          }
           lastReadyRes = readyRes;
         }
 
         if (!readyOk) {
           this._handleBackendError(lastReadyRes, "waking_up");
+          if (
+            !this.isHardBlocked &&
+            !this.isSpecialNotice &&
+            !(lastReadyRes && TERMINAL_ERROR_CODES.has(lastReadyRes.error_code))
+          ) {
+            this._scheduleBootstrapRetry(gen);
+          }
           return;
         }
         this.serverReady = true;
@@ -705,7 +809,18 @@
 
       if (!prepRes.ok) {
         this.lastReadyAt = 0;
+        if (prepRes.aborted) {
+          this._scheduleBootstrapRetry(gen);
+          return;
+        }
         this._handleBackendError(prepRes, "cold_start");
+        if (
+          !this.isHardBlocked &&
+          !this.isSpecialNotice &&
+          !TERMINAL_ERROR_CODES.has(prepRes.error_code)
+        ) {
+          this._scheduleBootstrapRetry(gen);
+        }
         return;
       }
 
@@ -718,7 +833,11 @@
       }
 
       // 4. Start Look-ahead Scheduler & dispatch immediate safe_start window.
+      this.bootstrapRetryCount = 0;
       this._tickScheduler(gen, true);
+      if (this.schedulerTimer !== null) {
+        clearInterval(this.schedulerTimer);
+      }
       this.schedulerTimer = setInterval(() => {
         this._tickScheduler(gen, false);
       }, SCHEDULER_INTERVAL_MS);
@@ -791,7 +910,12 @@
         clearTimeout(this.seekDebounceTimer);
         this.seekDebounceTimer = null;
       }
-      this.pendingSeekReset = true;
+      this.isSeeking = false;
+      this.seekingSinceMs = 0;
+      this.callbacks.onSafeCurtain({ active: false, phase: "playing_safe" });
+      if (!(targetWinIdx === 0 && video.currentTime < 1.0)) {
+        this.pendingSeekReset = true;
+      }
       this._tickScheduler(this.navigationGen, false);
       return true;
     }
@@ -803,6 +927,7 @@
       if (this.isAdShowing()) return;
       if (this._tryFastSeek()) return;
       this.isSeeking = true;
+      this.seekingSinceMs = Date.now();
       this.seekGen += 1;
       this.callbacks.onSafeCurtain({
         active: true,
@@ -880,11 +1005,14 @@
         });
 
         this.isSeeking = false;
+        this.seekingSinceMs = 0;
         this.pendingSeekReset = true;
         // Clear in-flight state for the new position while preserving
         // already-verified safe windows and completedChunks.
         this.inFlightWindows.clear();
+        this.inFlightWindowMeta.clear();
         this.inFlightChunks.clear();
+        this.inFlightChunkMeta.clear();
         this.completedWindows = new Set(this.verifiedSafeWindows);
         this.isColdStart = true;
 
@@ -949,15 +1077,40 @@
         !this.videoId ||
         this.isHardBlocked ||
         this.isSpecialNotice ||
-        this.isSeeking ||
         this.usingLocalSafeCache
       ) {
         return;
       }
 
-      const video = this.videoEl || this.getVideoElement();
-      if (!video) return;
-      this._attachVideoListeners(video);
+      const now = Date.now();
+      if (this.isSeeking && this.seekingSinceMs > 0 && now - this.seekingSinceMs > SEEKING_WATCHDOG_MS) {
+        this.isSeeking = false;
+        this.seekingSinceMs = 0;
+      }
+      if (this.isSeeking) {
+        return;
+      }
+
+      for (const [winIdx, meta] of this.inFlightWindowMeta.entries()) {
+        if (!meta || now - meta.startedAt > INFLIGHT_AV_WATCHDOG_MS) {
+          this.inFlightWindows.delete(winIdx);
+          this.inFlightWindowMeta.delete(winIdx);
+        }
+      }
+      for (const [chunkIdx, meta] of this.inFlightChunkMeta.entries()) {
+        if (!meta || now - meta.startedAt > INFLIGHT_TR_WATCHDOG_MS) {
+          this.inFlightChunks.delete(chunkIdx);
+          this.inFlightChunkMeta.delete(chunkIdx);
+        }
+      }
+
+      let video = this.videoEl;
+      if (!video || !video.isConnected) {
+        this.playerEl = this.getPlayerElement();
+        video = this.getVideoElement();
+        if (!video) return;
+        this._attachVideoListeners(video);
+      }
 
       const currentTime = Number.isFinite(video.currentTime) ? Math.max(0, video.currentTime) : 0;
       const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : Infinity;
@@ -1081,7 +1234,9 @@
       if (isSeek) {
         this.pendingSeekReset = false;
       }
+      const token = ++this.inFlightTokenSeq;
       this.inFlightWindows.add(winIdx);
+      this.inFlightWindowMeta.set(winIdx, { token, startedAt: Date.now() });
 
       const res = await this._sendMessage({
         type: "INFER_AV",
@@ -1099,8 +1254,10 @@
         },
       });
 
-      if (reqSeekGen === this.seekGen) {
+      const meta = this.inFlightWindowMeta.get(winIdx);
+      if (meta && meta.token === token) {
         this.inFlightWindows.delete(winIdx);
+        this.inFlightWindowMeta.delete(winIdx);
       }
       if (
         gen !== this.navigationGen ||
@@ -1200,7 +1357,9 @@
 
     async _dispatchTranscriptChunk(gen, chunkIdx, chunkStart, chunkEnd, audioLang) {
       const reqSeekGen = this.seekGen;
+      const token = ++this.inFlightTokenSeq;
       this.inFlightChunks.add(chunkIdx);
+      this.inFlightChunkMeta.set(chunkIdx, { token, startedAt: Date.now() });
 
       const res = await this._sendMessage({
         type: "INFER_TRANSCRIPT",
@@ -1216,8 +1375,10 @@
         },
       });
 
-      if (reqSeekGen === this.seekGen) {
+      const meta = this.inFlightChunkMeta.get(chunkIdx);
+      if (meta && meta.token === token) {
         this.inFlightChunks.delete(chunkIdx);
+        this.inFlightChunkMeta.delete(chunkIdx);
       }
       if (
         gen !== this.navigationGen ||
