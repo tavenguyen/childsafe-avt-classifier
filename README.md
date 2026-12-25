@@ -136,19 +136,34 @@ Modal runs in a US datacenter whose shared IP YouTube often blocks (`Sign in to 
 ### One-time setup (3 steps)
 
 1. **Install `git`, `uv`, and `ffmpeg`:**
-   - **Windows (PowerShell):** `winget install Git.Git Gyan.FFmpeg` and `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`
-   - **Ubuntu / Debian:** `sudo apt install git ffmpeg && curl -LsSf https://astral.sh/uv/install.sh | sh`
-   - **macOS:** `brew install git ffmpeg uv`
+   - **Windows (PowerShell):**
+     ```powershell
+     winget install Git.Git Gyan.FFmpeg
+     powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+     ```
+   - **Ubuntu / Debian:**
+     ```bash
+     sudo apt install -y git ffmpeg && curl -LsSf https://astral.sh/uv/install.sh | sh
+     ```
+   - **macOS:**
+     ```bash
+     brew install git ffmpeg uv
+     ```
 
 2. **Clone and install the auto-start helper** (runs silently on login, no terminal needed afterwards):
    - **Windows PowerShell:**
      ```powershell
-     .\scripts\install_helper.ps1 -ModalUrl https://<your-app>.modal.run
+     git clone https://github.com/tavenguyen/childsafe-avt-classifier.git
+     cd childsafe-avt-classifier
+     powershell -ExecutionPolicy Bypass -File .\scripts\install_helper.ps1 -ModalUrl https://tavenguyen--childsafe-avt-backend-childsafebackend-web.us-east.modal.run
      ```
    - **Linux / macOS:**
      ```bash
-     chmod +x scripts/install_helper.sh && ./scripts/install_helper.sh --modal-url https://<your-app>.modal.run
+     git clone https://github.com/tavenguyen/childsafe-avt-classifier.git
+     cd childsafe-avt-classifier
+     chmod +x scripts/install_helper.sh && ./scripts/install_helper.sh --modal-url https://tavenguyen--childsafe-avt-backend-childsafebackend-web.us-east.modal.run
      ```
+   *(If you self-host your own Modal backend, replace the URL above with your own `.modal.run` URL.)*
 
 3. **Connect the Chrome Extension:** open `chrome://extensions` → **Load unpacked** `extension/` → open Popup → set Backend URL to **`http://127.0.0.1:8000`** → **Save** → **Wake server**.
 
@@ -156,14 +171,20 @@ From then on, just turn on your PC and open YouTube — the helper runs automati
 
 ### Uninstall (1 command)
 
-- **Windows:** `.\scripts\install_helper.ps1 -Uninstall`
-- **Linux / macOS:** `./scripts/install_helper.sh --uninstall`
+- **Windows:**
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\scripts\install_helper.ps1 -Uninstall
+  ```
+- **Linux / macOS:**
+  ```bash
+  ./scripts/install_helper.sh --uninstall
+  ```
 
 ### Quick manual run (optional, no auto-start)
 
 ```bash
 uv sync --extra helper
-uv run python scripts/local_helper.py --modal-url https://<your-app>.modal.run
+uv run python scripts/local_helper.py --modal-url https://tavenguyen--childsafe-avt-backend-childsafebackend-web.us-east.modal.run
 ```
 
 ### Security notes
@@ -178,6 +199,7 @@ uv run python scripts/local_helper.py --modal-url https://<your-app>.modal.run
 |---|---|
 | `ffmpeg` not found | Install via `winget` / `apt` / `brew` above, then restart your terminal and re-run the installer. |
 | Port `8000` already in use | Stop the other process using `8000` (e.g. `local_mock` or another helper instance) and retry. |
+| Helper fails silently on Windows | Open `%LOCALAPPDATA%\ChildSafeAVT\helper.log` to inspect startup errors (auto-rotated at `2 MB`). |
 | Modal cold-start timeout | Container sleeps after `180 s` idle (`~24.1 s` wake time); click **Wake server** in the popup first. |
 | `DEMO_ACCESS_CODE` mismatch | Re-run the installer or manual command with the same access code configured on Modal. |
 
