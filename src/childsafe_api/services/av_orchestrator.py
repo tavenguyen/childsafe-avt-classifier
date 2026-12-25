@@ -292,6 +292,9 @@ class AVOrchestrator:
                         )
                     return {**normalized, "_cache_hit": False}
 
+            if req.is_seek:
+                await self._state_store.reset_session(session_id, req.video_id, owner_fp)
+
             history = await self._state_store.get_history(session_id, req.video_id, limit=7)
             hyst = await self._state_store.get_hysteresis(session_id, req.video_id)
             prev_hits = dict(hyst.hits) if hyst is not None else _default_hits()

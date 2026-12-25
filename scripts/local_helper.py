@@ -76,6 +76,8 @@ _STREAM_CACHE_TTL_SEC = 15 * 60.0  # 15 minutes
 _STREAM_CACHE_MAX_ENTRIES = 64
 _LOCAL_BUF_MAX_VIDEOS = 3
 _LOCAL_BUF_MAX_FILE_BYTES = 45 * 1024 * 1024  # 45 MB
+_LOCAL_BUF_MAX_VIDEO_BYTES = 32 * 1024 * 1024  # 32 MB (split-only video)
+_LOCAL_BUF_MAX_AUDIO_BYTES = 13 * 1024 * 1024  # 13 MB (split-only audio)
 _LOCAL_BUF_MAX_BYTES_PER_SEC = 1.2 * 1024 * 1024  # ~1.2 MB/s gentle pacing
 _LOCAL_BUF_SKIPPED_MAX_ENTRIES = 64
 _ORPHAN_TEMP_PREFIXES = ("childsafe_buf_", "childsafe_av_", "childsafe_tr_")
@@ -544,8 +546,8 @@ def build_av_chunk_ffmpeg_cmd(
         if ua:
             cmd.extend(["-user_agent", ua])
     cmd.extend(["-ss", f"{safe_start:.3f}", "-i", video_url])
-    if not is_local and audio_url and audio_url != video_url:
-        if ua:
+    if audio_url and audio_url != video_url:
+        if not is_local and ua:
             cmd.extend(["-user_agent", ua])
         cmd.extend(
             [
@@ -566,8 +568,6 @@ def build_av_chunk_ffmpeg_cmd(
                 f"{safe_dur:.3f}",
                 "-c",
                 "copy",
-                "-movflags",
-                "+faststart",
                 "-f",
                 "mp4",
                 str(out_path),
@@ -601,8 +601,6 @@ def build_av_chunk_ffmpeg_cmd(
                 "1",
                 "-b:a",
                 "32k",
-                "-movflags",
-                "+faststart",
                 "-f",
                 "mp4",
                 str(out_path),
@@ -633,8 +631,6 @@ def build_av_chunk_ffmpeg_cmd(
             "1",
             "-b:a",
             "32k",
-            "-movflags",
-            "+faststart",
             "-f",
             "mp4",
             str(out_path),
@@ -902,55 +898,92 @@ def _validate_buffer_video_id(video_id: str) -> str:
 
 
 class _LocalMediaBuffer:
-    """Bounded LRU cache of locally downloaded video files in a dedicated temp directory."""
+    """Bounded LRU cache of locally downloaded video/audio files in a dedicated temp dir."""
 
     def __init__(self, *, max_videos: int = _LOCAL_BUF_MAX_VIDEOS) -> None:
         self._max_videos = max(1, max_videos)
         self._tmpdir = tempfile.TemporaryDirectory(prefix="childsafe_buf_")
-        self._entries: OrderedDict[str, Path] = OrderedDict()
+        self._entries: OrderedDict[str, tuple[Path, Path | None]] = OrderedDict()
         self._cleaned = False
 
     @property
     def directory(self) -> Path:
         return Path(self._tmpdir.name)
 
-    def get(self, video_id: str) -> Path | None:
-        if self._cleaned or not isinstance(video_id, str) or not _YOUTUBE_VIDEO_ID_RE.fullmatch(video_id):
+    def get_pair(self, video_id: str) -> tuple[Path, Path | None] | None:
+        if (
+            self._cleaned
+            or not isinstance(video_id, str)
+            or not _YOUTUBE_VIDEO_ID_RE.fullmatch(video_id)
+        ):
             return None
-        path = self._entries.get(video_id)
-        if path is None:
+        pair = self._entries.get(video_id)
+        if pair is None:
             return None
-        if not path.is_file():
+        video_path, audio_path = pair
+        if not video_path.is_file():
             self._entries.pop(video_id, None)
+            if audio_path is not None:
+                with contextlib.suppress(OSError):
+                    audio_path.unlink(missing_ok=True)
             return None
+        if audio_path is not None and not audio_path.is_file():
+            audio_path = None
+            self._entries[video_id] = (video_path, None)
         self._entries.move_to_end(video_id)
-        return path
+        return (video_path, audio_path)
 
-    def put(self, video_id: str, path: Path) -> Path:
+    def get(self, video_id: str) -> Path | None:
+        pair = self.get_pair(video_id)
+        return pair[0] if pair is not None else None
+
+    def put_pair(
+        self,
+        video_id: str,
+        video_path: Path,
+        audio_path: Path | None = None,
+    ) -> tuple[Path, Path | None]:
         vid = _validate_buffer_video_id(video_id)
         existing = self._entries.pop(vid, None)
-        if existing is not None and existing != path:
-            existing.unlink(missing_ok=True)
+        keep = {video_path} if audio_path is None else {video_path, audio_path}
+        if existing is not None:
+            for old_path in existing:
+                if old_path is not None and old_path not in keep:
+                    with contextlib.suppress(OSError):
+                        old_path.unlink(missing_ok=True)
         while len(self._entries) >= self._max_videos:
-            _, evicted_path = self._entries.popitem(last=False)
-            evicted_path.unlink(missing_ok=True)
-        self._entries[vid] = path
-        return path
+            _, evicted_pair = self._entries.popitem(last=False)
+            for evicted_path in evicted_pair:
+                if evicted_path is not None:
+                    with contextlib.suppress(OSError):
+                        evicted_path.unlink(missing_ok=True)
+        pair = (video_path, audio_path)
+        self._entries[vid] = pair
+        return pair
+
+    def put(self, video_id: str, path: Path) -> Path:
+        video_path, _ = self.put_pair(video_id, path, None)
+        return video_path
 
     def remove(self, video_id: str) -> None:
         if not isinstance(video_id, str) or not _YOUTUBE_VIDEO_ID_RE.fullmatch(video_id):
             return
-        path = self._entries.pop(video_id, None)
-        if path is not None:
-            path.unlink(missing_ok=True)
+        pair = self._entries.pop(video_id, None)
+        if pair is not None:
+            for path in pair:
+                if path is not None:
+                    with contextlib.suppress(OSError):
+                        path.unlink(missing_ok=True)
 
     def cleanup(self) -> None:
         if self._cleaned:
             return
         self._cleaned = True
-        for path in self._entries.values():
-            with contextlib.suppress(OSError):
-                path.unlink(missing_ok=True)
+        for pair in self._entries.values():
+            for path in pair:
+                if path is not None:
+                    with contextlib.suppress(OSError):
+                        path.unlink(missing_ok=True)
         self._entries.clear()
         with contextlib.suppress(OSError):
             self._tmpdir.cleanup()
@@ -1032,11 +1065,12 @@ async def _download_muxed_stream_async(
     transport: httpx.AsyncBaseTransport | None = None,
     dns_resolver: DnsResolver | None = None,
     max_redirects: int = 3,
+    filename_suffix: str = ".mp4",
 ) -> Path | None:
-    """Stream a validated muxed MP4 stream to out_dir with SSRF-safe redirects."""
+    """Stream a validated media stream to out_dir with SSRF-safe redirects."""
     vid = _validate_buffer_video_id(video_id)
-    part_path = out_dir / f"{vid}.mp4.part"
-    final_path = out_dir / f"{vid}.mp4"
+    part_path = out_dir / f"{vid}{filename_suffix}.part"
+    final_path = out_dir / f"{vid}{filename_suffix}"
     headers: dict[str, str] = {}
     safe_ua = _sanitize_user_agent(user_agent)
     if safe_ua is not None:
@@ -1407,6 +1441,7 @@ async def _run_ffmpeg_to_bytes(
     *,
     max_bytes: int,
     timeout_sec: float,
+    proc_registry: set[asyncio.subprocess.Process] | None = None,
 ) -> bytes:
     """Execute ffmpeg argv safely (no shell), enforce timeout and max byte cap."""
     proc = await asyncio.create_subprocess_exec(
@@ -1416,13 +1451,19 @@ async def _run_ffmpeg_to_bytes(
         stderr=asyncio.subprocess.PIPE,
         start_new_session=(os.name != "nt"),
     )
+    if proc_registry is not None:
+        proc_registry.add(proc)
     try:
-        _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
-    except (TimeoutError, asyncio.CancelledError):
-        _kill_process_group(proc)
-        with contextlib.suppress(TimeoutError, OSError, ProcessLookupError):
-            await asyncio.wait_for(proc.wait(), timeout=2.0)
-        raise
+        try:
+            _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+        except (TimeoutError, asyncio.CancelledError):
+            _kill_process_group(proc)
+            with contextlib.suppress(TimeoutError, OSError, ProcessLookupError):
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            raise
+    finally:
+        if proc_registry is not None:
+            proc_registry.discard(proc)
 
     if proc.returncode != 0:
         err_preview = (stderr_bytes or b"").decode("utf-8", errors="replace").splitlines()
@@ -1451,6 +1492,35 @@ async def _run_ffmpeg_to_bytes(
         raise ValueError(f"Chunk size {size} exceeds cap {max_bytes}")
 
     return out_path.read_bytes()
+
+
+async def _call_run_ffmpeg_to_bytes(
+    cmd: list[str],
+    out_path: Path,
+    *,
+    max_bytes: int,
+    timeout_sec: float,
+    proc_registry: set[asyncio.subprocess.Process] | None = None,
+) -> bytes:
+    """Call _run_ffmpeg_to_bytes, staying compatible with stubs lacking proc_registry."""
+    if proc_registry is not None:
+        try:
+            return await _run_ffmpeg_to_bytes(
+                cmd,
+                out_path,
+                max_bytes=max_bytes,
+                timeout_sec=timeout_sec,
+                proc_registry=proc_registry,
+            )
+        except TypeError as exc:
+            if "proc_registry" not in str(exc):
+                raise
+    return await _run_ffmpeg_to_bytes(
+        cmd,
+        out_path,
+        max_bytes=max_bytes,
+        timeout_sec=timeout_sec,
+    )
 
 
 def _error_response(status_code: int, error_code: str, detail: str) -> JSONResponse:
@@ -1529,7 +1599,10 @@ def create_helper_app(
     scene_tracker = _StaticSceneTracker()
     local_blocklist = load_local_blocklist()
     single_flight = SingleFlight()
-    ffmpeg_sem = asyncio.Semaphore(2)
+    seek_av_sem = asyncio.Semaphore(1)
+    bg_av_sem = asyncio.Semaphore(1)
+    tr_sem = asyncio.Semaphore(1)
+    active_bg_procs: dict[str, set[asyncio.subprocess.Process]] = {}
     video_locks: dict[str, asyncio.Lock] = {}
     skipped_buffer_videos: OrderedDict[str, None] = OrderedDict()
     active_av_videos: OrderedDict[str, None] = OrderedDict()
@@ -1582,6 +1655,11 @@ def create_helper_app(
     def _get_client() -> httpx.AsyncClient:
         return client_holder["client"]
 
+    def _kill_bg_procs(video_id: str) -> None:
+        procs = active_bg_procs.pop(video_id, set())
+        for proc in procs:
+            _kill_process_group(proc)
+
     def _get_video_lock(video_id: str) -> asyncio.Lock:
         lock = video_locks.get(video_id)
         if lock is None:
@@ -1602,11 +1680,13 @@ def create_helper_app(
         active_av_videos[video_id] = None
 
     async def _prefetch_muxed_stream(video_id: str, stream: _CachedStream) -> Path | None:
-        if not stream.video_url or stream.video_url != stream.audio_url:
+        if not stream.video_url:
             return None
         if local_buffer.get(video_id) is not None or video_id in skipped_buffer_videos:
             return None
 
+        audio_url = stream.audio_url
+        is_split = bool(audio_url and audio_url != stream.video_url)
         lock = _get_video_lock(video_id)
         async with lock:
             cached_path = local_buffer.get(video_id)
@@ -1617,18 +1697,61 @@ def create_helper_app(
 
             download_timeout = max(ytdlp_timeout_sec * 4.0, 60.0)
             try:
-                downloaded = await asyncio.wait_for(
+                if not is_split or audio_url is None:
+                    downloaded = await asyncio.wait_for(
+                        _download_muxed_stream_async(
+                            stream.video_url,
+                            local_buffer.directory,
+                            video_id,
+                            max_bytes=_LOCAL_BUF_MAX_FILE_BYTES,
+                            timeout_sec=download_timeout,
+                            user_agent=stream.user_agent,
+                            dns_resolver=dns_resolver,
+                            filename_suffix=".mp4",
+                        ),
+                        timeout=download_timeout,
+                    )
+                    if downloaded is None:
+                        _mark_buffer_skipped(video_id)
+                        return None
+                    return local_buffer.put(video_id, downloaded)
+
+                v_path = await asyncio.wait_for(
                     _download_muxed_stream_async(
                         stream.video_url,
                         local_buffer.directory,
                         video_id,
-                        max_bytes=_LOCAL_BUF_MAX_FILE_BYTES,
+                        max_bytes=_LOCAL_BUF_MAX_VIDEO_BYTES,
                         timeout_sec=download_timeout,
                         user_agent=stream.user_agent,
                         dns_resolver=dns_resolver,
+                        filename_suffix=".video.mp4",
                     ),
                     timeout=download_timeout,
                 )
+                if v_path is None:
+                    _cleanup_video_files(local_buffer.directory, video_id)
+                    _mark_buffer_skipped(video_id)
+                    return None
+                a_path = await asyncio.wait_for(
+                    _download_muxed_stream_async(
+                        audio_url,
+                        local_buffer.directory,
+                        video_id,
+                        max_bytes=_LOCAL_BUF_MAX_AUDIO_BYTES,
+                        timeout_sec=download_timeout,
+                        user_agent=stream.user_agent,
+                        dns_resolver=dns_resolver,
+                        filename_suffix=".audio.m4a",
+                    ),
+                    timeout=download_timeout,
+                )
+                if a_path is None:
+                    _cleanup_video_files(local_buffer.directory, video_id)
+                    _mark_buffer_skipped(video_id)
+                    return None
+                stored_video, _ = local_buffer.put_pair(video_id, v_path, a_path)
+                return stored_video
             except asyncio.CancelledError:
                 _cleanup_video_files(local_buffer.directory, video_id)
                 raise
@@ -1641,16 +1764,10 @@ def create_helper_app(
                 _mark_buffer_skipped(video_id)
                 return None
 
-            if downloaded is None:
-                _mark_buffer_skipped(video_id)
-                return None
-
-            return local_buffer.put(video_id, downloaded)
-
     def _schedule_prefetch(video_id: str, stream: _CachedStream | None = None) -> None:
         if not isinstance(video_id, str) or not _YOUTUBE_VIDEO_ID_RE.fullmatch(video_id):
             return
-        if stream is None or not stream.video_url or stream.video_url != stream.audio_url:
+        if stream is None or not stream.video_url:
             return
         if local_buffer.get(video_id) is not None or video_id in skipped_buffer_videos:
             return
@@ -1832,9 +1949,11 @@ def create_helper_app(
             parsed = None
         if isinstance(parsed, dict) and isinstance(parsed.get("video_id"), str):
             video_id = parsed["video_id"]
+            _kill_bg_procs(video_id)
             scene_tracker.clear(video_id)
+            # Instant local return for seeks (backend inline-resets on is_seek=True).
             # Keep _StreamCache across seeks so scrubbing does not re-run yt-dlp.
-            if video_id not in active_av_videos:
+            if parsed.get("reason") == "seek" or video_id not in active_av_videos:
                 return JSONResponse(status_code=200, content={"status": "reset_ok"})
         try:
             resp = await _get_client().post(
@@ -1922,6 +2041,9 @@ def create_helper_app(
             except InvalidVideoError as exc:
                 return _error_response(400, exc.error_code, exc.detail)
 
+        if req.is_seek:
+            _kill_bg_procs(req.video_id)
+
         av_win_idx = int(req.timestamp_sec // _AV_BUCKET_SEC)
         cache_key = ("av", req.video_id, av_win_idx)
         if not req.is_ad:
@@ -1932,6 +2054,11 @@ def create_helper_app(
                     return hit_resp
 
         incoming_demo_code = request.headers.get("X-Demo-Code")
+        is_high_priority_av = req.priority == PriorityType.SAFE_START or req.is_seek
+        av_sem = seek_av_sem if is_high_priority_av else bg_av_sem
+        av_proc_registry = (
+            None if is_high_priority_av else active_bg_procs.setdefault(req.video_id, set())
+        )
 
         async def _run_av_once() -> tuple[int, bytes, str]:
             if not req.is_ad:
@@ -1948,7 +2075,9 @@ def create_helper_app(
             chunk_bytes = b""
             resolved_stream: _CachedStream | None = None
             current_thumbs: tuple[bytes, bytes] | None = None
-            local_path = local_buffer.get(req.video_id) if req.source == "youtube" else None
+            local_pair = local_buffer.get_pair(req.video_id) if req.source == "youtube" else None
+            local_path = local_pair[0] if local_pair is not None else None
+            local_audio = local_pair[1] if local_pair is not None else None
             if local_path is not None:
                 is_static_eligible = (
                     not req.is_ad
@@ -1966,7 +2095,7 @@ def create_helper_app(
                     and prev_state.consecutive_skips < _SCENE_MAX_CONSECUTIVE_SKIPS
                 ):
                     try:
-                        async with ffmpeg_sem:
+                        async with av_sem:
                             current_thumbs = await _extract_local_thumb_pair(
                                 local_path,
                                 req.timestamp_sec,
@@ -1985,7 +2114,7 @@ def create_helper_app(
                                     and diff_end < _SCENE_VISUAL_DIFF_THRESHOLD
                                 ):
                                     audio_peak = await _extract_local_audio_peak(
-                                        local_path,
+                                        local_audio or local_path,
                                         req.timestamp_sec,
                                         req.window_sec,
                                         timeout_sec=min(5.0, ffmpeg_timeout_sec),
@@ -2027,16 +2156,18 @@ def create_helper_app(
                         req.timestamp_sec,
                         out_path,
                         duration_sec=req.window_sec,
+                        audio_url=str(local_audio) if local_audio is not None else None,
                         is_local=True,
                         stream_copy=False,
                     )
                     try:
-                        async with ffmpeg_sem:
-                            chunk_bytes = await _run_ffmpeg_to_bytes(
+                        async with av_sem:
+                            chunk_bytes = await _call_run_ffmpeg_to_bytes(
                                 cmd,
                                 out_path,
                                 max_bytes=_MAX_AV_CHUNK_BYTES,
                                 timeout_sec=ffmpeg_timeout_sec,
+                                proc_registry=av_proc_registry,
                             )
                     except TimeoutError:
                         return _error_payload(
@@ -2110,12 +2241,13 @@ def create_helper_app(
                             user_agent=stream.user_agent,
                         )
                         try:
-                            async with ffmpeg_sem:
-                                chunk_bytes = await _run_ffmpeg_to_bytes(
+                            async with av_sem:
+                                chunk_bytes = await _call_run_ffmpeg_to_bytes(
                                     cmd,
                                     out_path,
                                     max_bytes=_MAX_AV_CHUNK_BYTES,
                                     timeout_sec=ffmpeg_timeout_sec,
+                                    proc_registry=av_proc_registry,
                                 )
                             break
                         except TimeoutError:
@@ -2173,7 +2305,7 @@ def create_helper_app(
                                     thumbs_to_store = current_thumbs
                                     if thumbs_to_store is None:
                                         try:
-                                            async with ffmpeg_sem:
+                                            async with av_sem:
                                                 thumbs_to_store = await _extract_local_thumb_pair(
                                                     local_path,
                                                     req.timestamp_sec,
@@ -2203,7 +2335,6 @@ def create_helper_app(
                     and req.source == "youtube"
                     and resolved_stream is not None
                     and resolved_stream.video_url is not None
-                    and resolved_stream.video_url == resolved_stream.audio_url
                 ):
                     _schedule_prefetch(req.video_id, resolved_stream)
                 return _httpx_response_payload(resp)
@@ -2236,6 +2367,7 @@ def create_helper_app(
                     return hit_resp
 
         incoming_demo_code = request.headers.get("X-Demo-Code")
+        tr_proc_registry = active_bg_procs.setdefault(req.video_id, set())
 
         async def _run_tr_once() -> tuple[int, bytes, str]:
             if not req.is_ad:
@@ -2250,7 +2382,8 @@ def create_helper_app(
                         )
 
             chunk_bytes = b""
-            local_path = local_buffer.get(req.video_id) if req.source == "youtube" else None
+            local_pair = local_buffer.get_pair(req.video_id) if req.source == "youtube" else None
+            local_path = (local_pair[1] or local_pair[0]) if local_pair is not None else None
             if local_path is not None:
                 with tempfile.TemporaryDirectory(prefix="childsafe_tr_") as tmpdir:
                     out_path = Path(tmpdir) / "chunk.wav"
@@ -2262,12 +2395,13 @@ def create_helper_app(
                         is_local=True,
                     )
                     try:
-                        async with ffmpeg_sem:
-                            chunk_bytes = await _run_ffmpeg_to_bytes(
+                        async with tr_sem:
+                            chunk_bytes = await _call_run_ffmpeg_to_bytes(
                                 cmd,
                                 out_path,
                                 max_bytes=_MAX_TR_CHUNK_BYTES,
                                 timeout_sec=ffmpeg_timeout_sec,
+                                proc_registry=tr_proc_registry,
                             )
                     except TimeoutError:
                         return _error_payload(
@@ -2339,12 +2473,13 @@ def create_helper_app(
                             user_agent=stream.user_agent,
                         )
                         try:
-                            async with ffmpeg_sem:
-                                chunk_bytes = await _run_ffmpeg_to_bytes(
+                            async with tr_sem:
+                                chunk_bytes = await _call_run_ffmpeg_to_bytes(
                                     cmd,
                                     out_path,
                                     max_bytes=_MAX_TR_CHUNK_BYTES,
                                     timeout_sec=ffmpeg_timeout_sec,
+                                    proc_registry=tr_proc_registry,
                                 )
                             break
                         except TimeoutError:
