@@ -237,10 +237,58 @@ Checkpoint mặc định: `MIT/ast-finetuned-audioset-10-10-0.4593` (phổ Log-M
 }
 ```
 
-### Bảng 3 Pretrained Backbones mặc định (Giai đoạn 1)
+### 5. Whisper & `faster-whisper` (ASR kèm mốc thời gian cấp từ)
 
-| Luồng tín hiệu | Checkpoint Hugging Face | Chuẩn đầu vào | Chiều vector | Cờ tùy biến CLI |
+Checkpoint serving mặc định: `Systran/faster-whisper-small` (`CTranslate2`, CPU `int8` trên Modal / CUDA `int8_float16` trên Colab; repo: [SYSTRAN/faster-whisper](https://github.com/SYSTRAN/faster-whisper)).
+
+```bibtex
+@inproceedings{radford2023robust,
+  title={Robust Speech Recognition via Large-Scale Weak Supervision},
+  author={Radford, Alec and Kim, Jong Wook and Xu, Tao and Brockman, Greg and McLeavey, Christine and Sutskever, Ilya},
+  booktitle={Proceedings of the 40th International Conference on Machine Learning (ICML)},
+  pages={28492--28518},
+  year={2023},
+  volume={202},
+  series={Proceedings of Machine Learning Research},
+  publisher={PMLR},
+  url={https://proceedings.mlr.press/v202/radford23a.html}
+}
+```
+
+### 6. RoBERTa & `s-nlp/roberta_toxicity_classifier` (Phân loại ngôn từ độc hại)
+
+Checkpoint serving mặc định: `s-nlp/roberta_toxicity_classifier` (pin SHA `048c25bb1e199b98802784f96325f4840f22145d`, lượng tử hóa động sang ONNX INT8 kèm kiểm tra SHA-256). Trích dẫn chính thức trên model card là **ParaDetox** (Logacheva et al., ACL 2022), xây dựng trên kiến trúc **RoBERTa** (Liu et al., 2019, `arXiv:1907.11692`).
+
+```bibtex
+@inproceedings{logacheva-etal-2022-paradetox,
+  title={{P}ara{D}etox: Detoxification with Parallel Data},
+  author={Logacheva, Varvara and Dementieva, Daryna and Ustyantsev, Sergey and Moskovskiy, Daniil and Dale, David and Krotova, Irina and Semenov, Nikita and Panchenko, Alexander},
+  booktitle={Proceedings of the 60th Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers)},
+  month=may,
+  year={2022},
+  address={Dublin, Ireland},
+  publisher={Association for Computational Linguistics},
+  pages={6804--6818},
+  url={https://aclanthology.org/2022.acl-long.469}
+}
+```
+
+### 7. Silero VAD (Phát hiện đoạn có tiếng nói)
+
+Tích hợp trong `faster-whisper` để lọc khoảng lặng trước khi nhận dạng: Silero Team, *Silero VAD: pre-trained enterprise-grade Voice Activity Detector (VAD)*, [snakers4/silero-vad](https://github.com/snakers4/silero-vad).
+
+### Danh sách lọc tĩnh (Tài nguyên phi ML)
+
+- **LDNOOBW:** [LDNOOBW/List-of-Dirty-Naughty-Obscene-and-Otherwise-Bad-Words](https://github.com/LDNOOBW/List-of-Dirty-Naughty-Obscene-and-Otherwise-Bad-Words) — nguồn từ điển cơ sở cho [src/childsafe_api/assets/ldnoobw_en.txt](src/childsafe_api/assets/ldnoobw_en.txt) và [src/childsafe_api/assets/ldnoobw_vi.txt](src/childsafe_api/assets/ldnoobw_vi.txt).
+- **StevenBlack/hosts:** [StevenBlack/hosts](https://github.com/StevenBlack/hosts) — nguồn hợp nhất `porn`, `gambling`, `malware` cho [scripts/build_blocklist.py](scripts/build_blocklist.py).
+
+### Bảng các mô hình mặc định (Audio-Visual & Transcript)
+
+| Luồng tín hiệu | Checkpoint ID | Chuẩn đầu vào | Đầu ra | Cờ / Biến tùy biến |
 |---|---|---|---|---|
-| Hình ảnh động | `MCG-NJU/videomae-base` | `16 × 3 × 224 × 224` | `768` | `--videomae-id` |
-| Hình ảnh tĩnh | `google/siglip-base-patch16-224` | `N_CLIP × 3 × 224 × 224` | `768` | `--clip-id` |
-| Âm thanh phi ngôn ngữ | `MIT/ast-finetuned-audioset-10-10-0.4593` | `16 kHz` mono PCM | `768` | `--ast-id` |
+| Hình ảnh động | `MCG-NJU/videomae-base` | `16 × 3 × 224 × 224` | `768`-d | `--videomae-id` |
+| Hình ảnh tĩnh | `google/siglip-base-patch16-224` | `N_CLIP × 3 × 224 × 224` | `768`-d | `--clip-id` |
+| Âm thanh phi ngôn ngữ | `MIT/ast-finetuned-audioset-10-10-0.4593` | `16 kHz` mono PCM | `768`-d | `--ast-id` |
+| VAD | `snakers4/silero-vad` | `16 kHz` mono PCM | Speech segments | tích hợp `faster-whisper` |
+| ASR (mốc thời gian từ) | `Systran/faster-whisper-small` | `16 kHz` mono PCM (chunk `8 s`) | Text + timestamps | `CHILDSAFE_WHISPER_MODEL` |
+| Phân loại độc hại | `s-nlp/roberta_toxicity_classifier` (ONNX INT8) | Câu văn bản | `toxic_prob` | `CHILDSAFE_ROBERTA_ONNX_PATH` |

@@ -237,10 +237,58 @@ Default checkpoint: `MIT/ast-finetuned-audioset-10-10-0.4593` (`16 kHz` Log-Mel 
 }
 ```
 
-### Default Frozen Backbones (Stage 1 Feature Extraction)
+### 5. Whisper & `faster-whisper` (ASR with Word-Level Timestamps)
 
-| Stream | Checkpoint ID | Input Contract | Output Dim | CLI Override |
+Default serving checkpoint: `Systran/faster-whisper-small` (`CTranslate2` runtime, CPU `int8` on Modal / CUDA `int8_float16` on Colab; repo: [SYSTRAN/faster-whisper](https://github.com/SYSTRAN/faster-whisper)).
+
+```bibtex
+@inproceedings{radford2023robust,
+  title={Robust Speech Recognition via Large-Scale Weak Supervision},
+  author={Radford, Alec and Kim, Jong Wook and Xu, Tao and Brockman, Greg and McLeavey, Christine and Sutskever, Ilya},
+  booktitle={Proceedings of the 40th International Conference on Machine Learning (ICML)},
+  pages={28492--28518},
+  year={2023},
+  volume={202},
+  series={Proceedings of Machine Learning Research},
+  publisher={PMLR},
+  url={https://proceedings.mlr.press/v202/radford23a.html}
+}
+```
+
+### 6. RoBERTa & `s-nlp/roberta_toxicity_classifier` (Toxicity Classification)
+
+Default serving checkpoint: `s-nlp/roberta_toxicity_classifier` (pinned SHA `048c25bb1e199b98802784f96325f4840f22145d`, dynamically quantized to ONNX INT8 with SHA-256 verification). The official citation on the model card is **ParaDetox** (Logacheva et al., ACL 2022), built on the **RoBERTa** architecture (Liu et al., 2019, `arXiv:1907.11692`).
+
+```bibtex
+@inproceedings{logacheva-etal-2022-paradetox,
+  title={{P}ara{D}etox: Detoxification with Parallel Data},
+  author={Logacheva, Varvara and Dementieva, Daryna and Ustyantsev, Sergey and Moskovskiy, Daniil and Dale, David and Krotova, Irina and Semenov, Nikita and Panchenko, Alexander},
+  booktitle={Proceedings of the 60th Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers)},
+  month=may,
+  year={2022},
+  address={Dublin, Ireland},
+  publisher={Association for Computational Linguistics},
+  pages={6804--6818},
+  url={https://aclanthology.org/2022.acl-long.469}
+}
+```
+
+### 7. Silero VAD (Voice Activity Detection)
+
+Integrated via `faster-whisper` to filter silence before ASR decoding: Silero Team, *Silero VAD: pre-trained enterprise-grade Voice Activity Detector (VAD)*, [snakers4/silero-vad](https://github.com/snakers4/silero-vad).
+
+### Static Filter Lists (Non-ML Resources)
+
+- **LDNOOBW:** [LDNOOBW/List-of-Dirty-Naughty-Obscene-and-Otherwise-Bad-Words](https://github.com/LDNOOBW/List-of-Dirty-Naughty-Obscene-and-Otherwise-Bad-Words) — base lexicon source for [src/childsafe_api/assets/ldnoobw_en.txt](src/childsafe_api/assets/ldnoobw_en.txt) and [src/childsafe_api/assets/ldnoobw_vi.txt](src/childsafe_api/assets/ldnoobw_vi.txt).
+- **StevenBlack/hosts:** [StevenBlack/hosts](https://github.com/StevenBlack/hosts) — unified `porn`, `gambling`, and `malware` source compiled by [scripts/build_blocklist.py](scripts/build_blocklist.py).
+
+### Default Frozen Backbones & Transcript Models
+
+| Stream | Checkpoint ID | Input Contract | Output | CLI / Env Override |
 |---|---|---|---|---|
-| Spatio-temporal | `MCG-NJU/videomae-base` | `16 × 3 × 224 × 224` | `768` | `--videomae-id` |
-| Static visual | `google/siglip-base-patch16-224` | `N_CLIP × 3 × 224 × 224` | `768` | `--clip-id` |
-| Audio (non-speech) | `MIT/ast-finetuned-audioset-10-10-0.4593` | `16 kHz` mono PCM | `768` | `--ast-id` |
+| Spatio-temporal | `MCG-NJU/videomae-base` | `16 × 3 × 224 × 224` | `768`-d | `--videomae-id` |
+| Static visual | `google/siglip-base-patch16-224` | `N_CLIP × 3 × 224 × 224` | `768`-d | `--clip-id` |
+| Audio (non-speech) | `MIT/ast-finetuned-audioset-10-10-0.4593` | `16 kHz` mono PCM | `768`-d | `--ast-id` |
+| VAD | `snakers4/silero-vad` | `16 kHz` mono PCM | Speech segments | built into `faster-whisper` |
+| ASR (word timestamps) | `Systran/faster-whisper-small` | `16 kHz` mono PCM (`8 s` chunk) | Text + timestamps | `CHILDSAFE_WHISPER_MODEL` |
+| Toxicity classifier | `s-nlp/roberta_toxicity_classifier` (ONNX INT8) | Sentence text | `toxic_prob` | `CHILDSAFE_ROBERTA_ONNX_PATH` |
