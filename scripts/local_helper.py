@@ -1095,7 +1095,15 @@ def _extract_ytdlp_info_sync(watch_url: str, timeout_sec: float) -> dict[str, An
         "noplaylist": True,
         "allowed_extractors": ["youtube"],
         "socket_timeout": timeout_sec,
-        "format": "best[height<=360][acodec!=none][vcodec!=none]/bestvideo[height<=240]+bestaudio/best[height<=480]/best",
+        "format": (
+            "best[height<=360][acodec!=none][vcodec!=none]/"
+            "bestvideo[height<=240]+bestaudio/"
+            "bestvideo[height<=360]+bestaudio/"
+            "bestvideo[height<=480]+bestaudio/"
+            "bestvideo+bestaudio/"
+            "best[height<=480]/"
+            "best"
+        ),
     }
     node_path = shutil.which("node")
     if node_path:
@@ -1156,16 +1164,22 @@ def _extract_stream_urls_from_info(
     if video_url is None or audio_url is None:
         formats = info.get("formats")
         if isinstance(formats, list):
-            video_candidates = [
+            all_video_candidates = [
                 f
                 for f in formats
                 if isinstance(f, dict)
                 and f.get("url")
                 and f.get("vcodec") not in (None, "none")
-                and (f.get("height") or 9999) <= 240
             ]
-            if video_url is None and video_candidates:
-                best_v = max(video_candidates, key=lambda f: f.get("height") or 0)
+            if video_url is None and all_video_candidates:
+                best_v = None
+                for max_h in (240, 360, 480):
+                    tier = [f for f in all_video_candidates if (f.get("height") or 9999) <= max_h]
+                    if tier:
+                        best_v = max(tier, key=lambda f: f.get("height") or 0)
+                        break
+                if best_v is None:
+                    best_v = min(all_video_candidates, key=lambda f: f.get("height") or 9999)
                 video_url = validate_media_stream_url(str(best_v["url"]), resolver=dns_resolver)
             audio_candidates = [
                 f
