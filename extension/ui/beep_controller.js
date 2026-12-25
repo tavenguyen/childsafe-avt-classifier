@@ -77,6 +77,7 @@
       this._globalMode = "beep"; // "beep" | "silent_mute"
 
       this._rafId = null;
+      this._adPaused = false;
       this._isActive = false;
       this._activeMode = null;
       this._userWasMuted = null;
@@ -159,9 +160,19 @@
       }
     }
 
+    setAdPaused(paused) {
+      this._adPaused = Boolean(paused);
+      if (this._adPaused) {
+        this.stopImmediate();
+      } else if (this._video && !this._video.paused && this._spans.length > 0) {
+        this._startLoop();
+      }
+    }
+
     clearSpans() {
       this._rawSpans = [];
       this._spans = [];
+      this._adPaused = false;
       this.stopImmediate();
     }
 
@@ -193,6 +204,7 @@
     }
 
     _startLoop() {
+      if (this._adPaused) return;
       if (this._rafId !== null) return;
       if (!this._video || this._video.paused || this._spans.length === 0) return;
       this._rafId = window.requestAnimationFrame(this._onTick);
@@ -221,6 +233,10 @@
 
     _tick() {
       this._rafId = null;
+      if (this._adPaused) {
+        this.stopImmediate();
+        return;
+      }
       if (!this._video || this._video.paused || this._video.ended || this._spans.length === 0) {
         this.stopImmediate();
         return;

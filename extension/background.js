@@ -12,7 +12,7 @@ const URL_CACHE_TTL_MS = 10 * 60 * 1000; // 10 min
 const URL_CACHE_PREFIX = "url_check:";
 
 const TIMEOUT_MS = Object.freeze({
-  WAKING_UP: 35_000,
+  WAKING_UP: 15_000,
   COLD_START: 15_000,
   STEADY_STATE: 8_000,
   URL_CHECK: 3_000,
@@ -738,7 +738,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             p.priority === "safe_start" ? TIMEOUT_MS.COLD_START : TIMEOUT_MS.STEADY_STATE
           ),
           tabId,
-          maxRetries: p.priority === "safe_start" ? 1 : 2,
+          maxRetries: p.priority === "safe_start" ? 0 : 2,
         });
       }
 

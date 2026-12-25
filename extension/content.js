@@ -93,6 +93,9 @@
       return;
     }
 
+    // Restore true video.muted before ShadowOverlay captures _savedUserMuted.
+    safeCall(beepController, "stopImmediate");
+
     if (state.phase === "notice") {
       const code = state.error_code || "";
       const mapped = Object.prototype.hasOwnProperty.call(SPECIAL_NOTICE_MAP, code)
@@ -102,7 +105,6 @@
       const subtitle = mapped
         ? mapped.subtitle
         : state.message || "Không thể phân tích video này lúc này.";
-      safeCall(beepController, "stopImmediate");
       if (overlay && typeof overlay.showNotice === "function") {
         safeCall(overlay, "showNotice", {
           key: mapped ? mapped.key : undefined,
@@ -183,6 +185,7 @@
     onSafeCurtain: handleSafeCurtain,
     onHudUpdate: handleHudUpdate,
     onReset: handleReset,
+    onAdStateChange: (isAd) => safeCall(beepController, "setAdPaused", Boolean(isAd)),
   });
 
   chrome.storage.local

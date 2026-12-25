@@ -249,7 +249,22 @@
           return;
         }
 
-        const resp = await sendReadyRequest(check.normalized);
+        let resp = null;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          if (statusLine && attempt > 1) {
+            statusLine.textContent = `Đang đánh thức server (${attempt}/3)...`;
+          }
+          resp = await sendReadyRequest(check.normalized);
+          const status = resp && resp.status;
+          if (
+            (resp && resp.ok) ||
+            status === 401 ||
+            status === 403 ||
+            status === 404
+          ) {
+            break;
+          }
+        }
         const formatted = formatReadyStatus(resp);
         setStatusIndicator(statusDot, formatted.dot);
         if (statusLine) statusLine.textContent = formatted.text;

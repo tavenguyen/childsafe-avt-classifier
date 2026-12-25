@@ -29,6 +29,8 @@
   const TRANSCRIPT_WARMUP_RETRY_MS = 2_000;
   const PLAYER_WAIT_TIMEOUT_MS = 5_000;
   const READY_CACHE_MS = 60_000;
+  const READY_MAX_ATTEMPTS = 3;
+  const BOUNDARY_PREFETCH_OFFSET_SEC = 1.2;
 
   class ChildSafeYouTubeAdapter extends BaseAdapter {
     constructor(callbacks = {}) {
@@ -53,10 +55,13 @@
       this.isHardBlocked = false;
       this.isSpecialNotice = false;
       this.isColdStart = true;
+      this.isSeeking = false;
+      this.wasAdShowing = false;
       this.serverReady = false;
       this.lastReadyAt = 0;
       this.consecutiveAvErrors = 0;
       this.navigationGen = 0;
+      this.seekGen = 0;
 
       /** @type {Set<number>} */
       this.inFlightWindows = new Set();
@@ -103,15 +108,37 @@
     }
 
     /**
-     * Finds #movie_player (watch) or #shorts-player (shorts).
+     * Checks whether a DOM element is connected and currently visible.
+     * @param {HTMLElement | null} el
+     * @returns {boolean}
+     */
+    _isVisible(el) {
+      return Boolean(el && el.isConnected && (el.offsetWidth > 0 || el.offsetHeight > 0));
+    }
+
+    /**
+     * Finds the route-appropriate visible player (#shorts-player on /shorts/,
+     * #movie_player on /watch), falling back to visible alternate or either DOM node.
      * @returns {HTMLElement | null}
      */
     getPlayerElement() {
       const watchPlayer = document.getElementById("movie_player");
-      if (watchPlayer) return watchPlayer;
       const shortsPlayer = document.getElementById("shorts-player");
-      if (shortsPlayer) return shortsPlayer;
-      return null;
+      const isShorts = Boolean(
+        globalThis.location &&
+          typeof globalThis.location.pathname === "string" &&
+          globalThis.location.pathname.startsWith("/shorts/")
+      );
+
+      if (isShorts) {
+        if (this._isVisible(shortsPlayer)) return shortsPlayer;
+        if (this._isVisible(watchPlayer)) return watchPlayer;
+        return shortsPlayer || watchPlayer || null;
+      }
+
+      if (this._isVisible(watchPlayer)) return watchPlayer;
+      if (this._isVisible(shortsPlayer)) return shortsPlayer;
+      return watchPlayer || shortsPlayer || null;
     }
 
     /**
@@ -282,7 +309,19 @@
       this.isHardBlocked = false;
       this.isSpecialNotice = false;
       this.isColdStart = true;
+      this.isSeeking = false;
+      this.wasAdShowing = false;
       this.consecutiveAvErrors = 0;
+    }
+
+    /**
+     * Notifies host callback when ad playback state transitions.
+     * @param {boolean} isAd
+     */
+    _notifyAdState(isAd) {
+      if (typeof this.callbacks.onAdStateChange === "function") {
+        this.callbacks.onAdStateChange(Boolean(isAd));
+      }
     }
 
     _handleNavigateFinish() {
@@ -293,6 +332,7 @@
     async _bootstrapCurrentUrl() {
       const nextVideoId = this.extractVideoId(globalThis.location.href);
       this.navigationGen += 1;
+      this.seekGen += 1;
       const gen = this.navigationGen;
 
       this._clearTimers();
@@ -323,41 +363,58 @@
       const found = await this._waitForPlayer(gen);
       if (!found || gen !== this.navigationGen || !this.mounted) return;
 
-      // 1. Auto-wake /readyz (handles Modal cold-start 503, timeout, or network wake cleanly).
-      if (!(this.serverReady && Date.now() - this.lastReadyAt < READY_CACHE_MS)) {
-        const readyRes = await this._sendMessage({
-          type: "GET_READY",
-          phase: "waking_up",
-        });
-        if (gen !== this.navigationGen || !this.mounted) return;
+      // Pre-roll ad detection: temporarily hide Safe Curtain so the ad can play
+      // through without deadlocking while backend warmup/prepare runs in background.
+      if (this.isAdShowing() && !this.isHardBlocked) {
+        this.wasAdShowing = true;
+        this._notifyAdState(true);
+        this.callbacks.onSafeCurtain({ active: false, phase: "ad_playing" });
+      }
 
-        if (!readyRes.ok) {
-          if (readyRes.aborted) return;
-          this.callbacks.onSafeCurtain({
-            active: true,
-            phase: "waking_up",
-            message: "Đang tự động đánh thức máy chủ GPU...",
-          });
-          const wakeRes = await this._sendMessage({
+      // 1. Auto-wake /readyz (MV3 3 x 15 s wake loop for Modal cold-start).
+      if (!(this.serverReady && Date.now() - this.lastReadyAt < READY_CACHE_MS)) {
+        let lastReadyRes = null;
+        let readyOk = false;
+
+        for (let attempt = 1; attempt <= READY_MAX_ATTEMPTS; attempt++) {
+          if (attempt > 1 && !this.wasAdShowing) {
+            this.callbacks.onSafeCurtain({
+              active: true,
+              phase: "waking_up",
+              message: "Đang tự động đánh thức máy chủ GPU...",
+            });
+          }
+
+          const readyRes = await this._sendMessage({
             type: "GET_READY",
             phase: "waking_up",
           });
           if (gen !== this.navigationGen || !this.mounted) return;
-          if (!wakeRes.ok) {
-            this._handleBackendError(wakeRes, "waking_up");
-            return;
+
+          if (readyRes.ok) {
+            readyOk = true;
+            break;
           }
+          if (readyRes.aborted) return;
+          lastReadyRes = readyRes;
+        }
+
+        if (!readyOk) {
+          this._handleBackendError(lastReadyRes, "waking_up");
+          return;
         }
         this.serverReady = true;
         this.lastReadyAt = Date.now();
       }
 
       // 2. Run GET_VIDEO_STATUS and PREPARE_VIDEO in parallel.
-      this.callbacks.onSafeCurtain({
-        active: true,
-        phase: "cold_start",
-        message: "Đang kiểm tra độ an toàn video...",
-      });
+      if (!this.isAdShowing()) {
+        this.callbacks.onSafeCurtain({
+          active: true,
+          phase: "cold_start",
+          message: "Đang kiểm tra độ an toàn video...",
+        });
+      }
 
       const [statusRes, prepRes] = await Promise.all([
         this._sendMessage({
@@ -466,6 +523,9 @@
 
     _handleSeeking() {
       if (!this.videoId || this.isHardBlocked || this.isSpecialNotice) return;
+      if (this.isAdShowing()) return;
+      this.isSeeking = true;
+      this.seekGen += 1;
       this.callbacks.onSafeCurtain({
         active: true,
         phase: "cold_start",
@@ -476,6 +536,7 @@
 
     _handleSeeked() {
       if (!this.videoId || this.isHardBlocked || this.isSpecialNotice) return;
+      if (this.isAdShowing()) return;
       this._scheduleSeekReset();
     }
 
@@ -495,17 +556,29 @@
         clearTimeout(this.seekDebounceTimer);
       }
       const gen = this.navigationGen;
+      const reqSeekGen = this.seekGen;
       this.seekDebounceTimer = setTimeout(async () => {
         this.seekDebounceTimer = null;
-        if (gen !== this.navigationGen || !this.mounted || !this.videoId) return;
+        if (
+          gen !== this.navigationGen ||
+          reqSeekGen !== this.seekGen ||
+          !this.mounted ||
+          !this.videoId
+        ) {
+          return;
+        }
         if (this.isHardBlocked || this.isSpecialNotice) return;
 
-        // Clear window/chunk dedup for the new playback position.
-        this.inFlightWindows.clear();
-        this.completedWindows.clear();
-        this.inFlightChunks.clear();
-        this.completedChunks.clear();
-        this.isColdStart = true;
+        await this._sendMessage({ type: "ABORT_TAB" });
+        if (
+          gen !== this.navigationGen ||
+          reqSeekGen !== this.seekGen ||
+          !this.mounted ||
+          this.isHardBlocked ||
+          this.isSpecialNotice
+        ) {
+          return;
+        }
 
         this.callbacks.onReset("seek", this.videoId);
         await this._sendMessage({
@@ -516,7 +589,24 @@
             reason: "seek",
           },
         });
-        if (gen !== this.navigationGen || !this.mounted) return;
+        if (
+          gen !== this.navigationGen ||
+          reqSeekGen !== this.seekGen ||
+          !this.mounted ||
+          this.isHardBlocked ||
+          this.isSpecialNotice
+        ) {
+          return;
+        }
+
+        this.isSeeking = false;
+        // Clear AV window and in-flight transcript state for the new position,
+        // preserving completedChunks so Whisper isn't re-run unnecessarily.
+        this.inFlightWindows.clear();
+        this.completedWindows.clear();
+        this.inFlightChunks.clear();
+        this.isColdStart = true;
+
         this._tickScheduler(gen, true);
       }, SEEK_DEBOUNCE_MS);
     }
@@ -571,7 +661,8 @@
         !this.mounted ||
         !this.videoId ||
         this.isHardBlocked ||
-        this.isSpecialNotice
+        this.isSpecialNotice ||
+        this.isSeeking
       ) {
         return;
       }
@@ -580,18 +671,65 @@
       if (!video) return;
       this._attachVideoListeners(video);
 
-      if (this.isAdShowing()) {
-        return;
-      }
-
       const currentTime = Number.isFinite(video.currentTime) ? Math.max(0, video.currentTime) : 0;
       const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : Infinity;
       const playbackRate = this.getPlaybackRate();
       const audioLang = this.getAudioLang();
 
+      // Ad state machine (pre-roll and mid-roll).
+      if (this.isAdShowing()) {
+        if (!this.wasAdShowing && !this.isHardBlocked) {
+          this.wasAdShowing = true;
+          this._notifyAdState(true);
+          this.callbacks.onSafeCurtain({ active: false, phase: "ad_playing" });
+        }
+        return;
+      }
+
+      let effectiveForceSafeStart = forceSafeStart;
+      if (this.wasAdShowing) {
+        this.wasAdShowing = false;
+        this._notifyAdState(false);
+        const resumeWinIdx = Math.floor(currentTime / AV_WINDOW_SEC);
+        if (!this.completedWindows.has(resumeWinIdx) && !this.isHardBlocked) {
+          this.isColdStart = true;
+          effectiveForceSafeStart = true;
+          this.callbacks.onSafeCurtain({
+            active: true,
+            phase: "cold_start",
+            message: "Đang kiểm tra video chính...",
+          });
+        }
+      }
+
       // 1. AV Windows (2.0 s)
       const currentWinIdx = Math.floor(currentTime / AV_WINDOW_SEC);
-      const maxWin = forceSafeStart ? 0 : AV_LOOKAHEAD_WINDOWS;
+
+      // End-of-video deadlock fix when cold-start/seek lands at or past duration.
+      if (
+        (this.isColdStart || effectiveForceSafeStart) &&
+        Number.isFinite(duration) &&
+        duration > 0 &&
+        currentWinIdx * AV_WINDOW_SEC >= duration
+      ) {
+        const lastWinIdx = Math.max(0, Math.floor((duration - 0.1) / AV_WINDOW_SEC));
+        if (video.ended || this.completedWindows.has(lastWinIdx)) {
+          this.isColdStart = false;
+          this.callbacks.onSafeCurtain({ active: false, phase: "playing_safe" });
+        } else if (!this.inFlightWindows.has(lastWinIdx)) {
+          this._dispatchAvWindow(
+            gen,
+            lastWinIdx,
+            lastWinIdx * AV_WINDOW_SEC,
+            playbackRate,
+            audioLang,
+            true
+          );
+        }
+        return;
+      }
+
+      const maxWin = effectiveForceSafeStart ? 0 : AV_LOOKAHEAD_WINDOWS;
 
       for (let offset = 0; offset <= maxWin; offset++) {
         const winIdx = currentWinIdx + offset;
@@ -599,14 +737,32 @@
         if (winStart >= duration) break;
         if (this.inFlightWindows.has(winIdx) || this.completedWindows.has(winIdx)) continue;
 
-        const isSafeStart = offset === 0 && (this.isColdStart || forceSafeStart);
+        const isSafeStart = offset === 0 && (this.isColdStart || effectiveForceSafeStart);
         if (!isSafeStart && this.inFlightWindows.size >= MAX_INFLIGHT_AV_WINDOWS) break;
         this._dispatchAvWindow(gen, winIdx, winStart, playbackRate, audioLang, isSafeStart);
+
+        // Window-boundary leak fix: when safe_start lands late in a 2.0 s window,
+        // prefetch winIdx + 1 in parallel so it is ready before playback crosses over.
+        if (
+          isSafeStart &&
+          currentTime > 0 &&
+          currentTime % AV_WINDOW_SEC >= BOUNDARY_PREFETCH_OFFSET_SEC
+        ) {
+          const nextWinIdx = winIdx + 1;
+          const nextWinStart = nextWinIdx * AV_WINDOW_SEC;
+          if (
+            nextWinStart < duration &&
+            !this.inFlightWindows.has(nextWinIdx) &&
+            !this.completedWindows.has(nextWinIdx)
+          ) {
+            this._dispatchAvWindow(gen, nextWinIdx, nextWinStart, playbackRate, audioLang, false);
+          }
+        }
       }
 
       // 2. Transcript Chunks (8.0 s, stride 6.0 s, overlap 2.0 s)
       // Defer Transcript until t=0 s safe_start completes so Safe Curtain lifts fast.
-      if (!this.isColdStart && !forceSafeStart) {
+      if (!this.isColdStart && !effectiveForceSafeStart) {
         const currentChunkIdx = Math.floor(currentTime / TRANSCRIPT_STRIDE_SEC);
         for (let offset = 0; offset <= 1; offset++) {
           const chunkIdx = currentChunkIdx + offset;
@@ -622,6 +778,7 @@
     }
 
     async _dispatchAvWindow(gen, winIdx, timestampSec, playbackRate, audioLang, isSafeStart) {
+      const reqSeekGen = this.seekGen;
       this.inFlightWindows.add(winIdx);
 
       const res = await this._sendMessage({
@@ -640,8 +797,18 @@
         },
       });
 
-      this.inFlightWindows.delete(winIdx);
-      if (gen !== this.navigationGen || !this.mounted || this.isHardBlocked) return;
+      if (reqSeekGen === this.seekGen) {
+        this.inFlightWindows.delete(winIdx);
+      }
+      if (
+        gen !== this.navigationGen ||
+        !this.mounted ||
+        this.isHardBlocked ||
+        this.isSeeking ||
+        reqSeekGen !== this.seekGen
+      ) {
+        return;
+      }
 
       if (!res.ok) {
         if (!res.aborted) {
@@ -700,6 +867,7 @@
     }
 
     async _dispatchTranscriptChunk(gen, chunkIdx, chunkStart, chunkEnd, audioLang) {
+      const reqSeekGen = this.seekGen;
       this.inFlightChunks.add(chunkIdx);
 
       const res = await this._sendMessage({
@@ -716,8 +884,18 @@
         },
       });
 
-      this.inFlightChunks.delete(chunkIdx);
-      if (gen !== this.navigationGen || !this.mounted || this.isHardBlocked) return;
+      if (reqSeekGen === this.seekGen) {
+        this.inFlightChunks.delete(chunkIdx);
+      }
+      if (
+        gen !== this.navigationGen ||
+        !this.mounted ||
+        this.isHardBlocked ||
+        this.isSeeking ||
+        reqSeekGen !== this.seekGen
+      ) {
+        return;
+      }
 
       if (!res.ok) {
         if (res.aborted) return;

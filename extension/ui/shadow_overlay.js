@@ -12,7 +12,13 @@
 
   const HOST_TAG = "childsafe-overlay-host";
   const HOME_URL = "https://www.youtube.com/";
-  const BLOCKED_KEYS = new Set([" ", "Spacebar", "k", "K", "m", "M"]);
+  const BLOCKED_KEYS = new Set([
+    " ", "Spacebar",
+    "k", "K", "m", "M", "i", "I", "f", "F", "j", "J", "l", "L",
+    "ArrowLeft", "ArrowRight", "Home", "End",
+    ",", ".",
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"
+  ]);
 
   const SAFE_MESSAGES = {
     checking: {
@@ -50,12 +56,19 @@
     return el;
   }
 
+  function isVisibleEl(el) {
+    return Boolean(el && el.isConnected && (el.offsetWidth > 0 || el.offsetHeight > 0));
+  }
+
   function findPlayerContainer() {
-    return (
-      document.querySelector("#movie_player") ||
-      document.querySelector("#shorts-player") ||
-      document.body
-    );
+    const shortsEl = document.querySelector("#shorts-player");
+    const movieEl = document.querySelector("#movie_player");
+    const isShorts = location.pathname.startsWith("/shorts/");
+    const first = isShorts ? shortsEl : movieEl;
+    const second = isShorts ? movieEl : shortsEl;
+    if (isVisibleEl(first)) return first;
+    if (isVisibleEl(second)) return second;
+    return first || second || document.body;
   }
 
   function findActiveVideo(container) {
@@ -355,10 +368,12 @@
       this._healing = false;
       this._guardsAttached = false;
       this._savedUserMuted = null;
+      this._savedDisablePip = null;
       this._pausedByOverlay = false;
 
       this._onPlayGuard = this._handlePlayGuard.bind(this);
       this._onVolumeGuard = this._handleVolumeGuard.bind(this);
+      this._onPipGuard = this._handlePipGuard.bind(this);
       this._onKeyGuard = this._handleKeyGuard.bind(this);
       this._onMutations = this._handleMutations.bind(this);
     }
@@ -531,6 +546,7 @@
         this._restoreVideoLock(false);
       } else {
         this._savedUserMuted = null;
+        this._savedDisablePip = null;
         this._pausedByOverlay = false;
       }
       this._detachObservers();
@@ -656,6 +672,8 @@
         s.setProperty("height", "100%", "important");
         s.setProperty("z-index", "2147483640", "important");
         s.setProperty("pointer-events", "none", "important");
+        s.setProperty("transform", "none", "important");
+        s.setProperty("clip-path", "none", "important");
       } finally {
         this._healing = false;
       }
@@ -753,10 +771,23 @@
         this._unbindVideoOnly();
         this._video = video;
         this._video.addEventListener("play", this._onPlayGuard, true);
+        this._video.addEventListener("playing", this._onPlayGuard, true);
         this._video.addEventListener("volumechange", this._onVolumeGuard, true);
+        this._video.addEventListener("enterpictureinpicture", this._onPipGuard, true);
       }
       if (this._savedUserMuted === null) {
         this._savedUserMuted = Boolean(video.muted);
+      }
+      if (this._savedDisablePip === null) {
+        this._savedDisablePip = Boolean(video.disablePictureInPicture);
+      }
+      video.disablePictureInPicture = true;
+      try {
+        if (document.pictureInPictureElement === video || document.pictureInPictureElement) {
+          document.exitPictureInPicture().catch(() => {});
+        }
+      } catch (_) {
+        // ignore PiP exit errors
       }
       if (!video.paused) {
         this._pausedByOverlay = true;
@@ -774,13 +805,18 @@
     _restoreVideoLock(shouldResumePlay) {
       const video = this._video || findActiveVideo(this._container);
       const savedMuted = this._savedUserMuted;
+      const savedDisablePip = this._savedDisablePip;
       const shouldPlay = Boolean(shouldResumePlay && this._pausedByOverlay);
       this._savedUserMuted = null;
+      this._savedDisablePip = null;
       this._pausedByOverlay = false;
 
       if (!video) return;
       if (savedMuted !== null) {
         video.muted = savedMuted;
+      }
+      if (savedDisablePip !== null) {
+        video.disablePictureInPicture = savedDisablePip;
       }
       if (shouldPlay && video.paused) {
         try {
@@ -800,7 +836,9 @@
         this._unbindVideoOnly();
         this._video = video;
         this._video.addEventListener("play", this._onPlayGuard, true);
+        this._video.addEventListener("playing", this._onPlayGuard, true);
         this._video.addEventListener("volumechange", this._onVolumeGuard, true);
+        this._video.addEventListener("enterpictureinpicture", this._onPipGuard, true);
       }
       if (!this._guardsAttached) {
         window.addEventListener("keydown", this._onKeyGuard, true);
@@ -811,7 +849,9 @@
     _unbindVideoOnly() {
       if (this._video) {
         this._video.removeEventListener("play", this._onPlayGuard, true);
+        this._video.removeEventListener("playing", this._onPlayGuard, true);
         this._video.removeEventListener("volumechange", this._onVolumeGuard, true);
+        this._video.removeEventListener("enterpictureinpicture", this._onPipGuard, true);
         this._video = null;
       }
     }
@@ -838,6 +878,14 @@
       if (video && !video.muted) {
         video.muted = true;
       }
+    }
+
+    _handlePipGuard(event) {
+      if (!this.isBlocking()) return;
+      if (event && typeof event.stopImmediatePropagation === "function") {
+        event.stopImmediatePropagation();
+      }
+      this._enforceVideoLock();
     }
 
     _handleKeyGuard(event) {
@@ -897,11 +945,18 @@
       let tampered = false;
       if (this._host) {
         const cs = window.getComputedStyle(this._host);
+        const containerLargeEnough =
+          container.offsetWidth >= 100 && container.offsetHeight >= 100;
+        const rect = this._host.getBoundingClientRect();
         if (
           this._host.hidden ||
           cs.display === "none" ||
           cs.visibility === "hidden" ||
-          Number(cs.opacity) === 0
+          Number(cs.opacity) === 0 ||
+          (containerLargeEnough &&
+            (rect.width < 100 ||
+              rect.height < 100 ||
+              !(Number(cs.zIndex) >= 2147483640)))
         ) {
           tampered = true;
         }
