@@ -31,7 +31,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 import uvicorn
@@ -71,6 +71,12 @@ _STREAM_CACHE_MAX_ENTRIES = 64
 _LOCAL_BUF_MAX_VIDEOS = 3
 _LOCAL_BUF_MAX_FILE_BYTES = 120 * 1024 * 1024  # 120 MB
 _LOCAL_BUF_SKIPPED_MAX_ENTRIES = 64
+_RESULT_CACHE_MAX_ENTRIES = 256
+_RESULT_CACHE_TTL_SEC = 600.0  # 10 minutes
+_AV_BUCKET_SEC = 2.0
+_TR_BUCKET_SEC = 6.0
+_REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
+_STREAM_CHUNK_BYTES = 64 * 1024  # 64 KB
 _YOUTUBE_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 _DEFAULT_AV_DURATION_SEC = 2.0
 _MAX_TR_DURATION_SEC = 10.0
@@ -249,6 +255,41 @@ def build_av_chunk_ffmpeg_cmd(
             ]
         )
         return cmd
+    if is_local:
+        cmd.extend(
+            [
+                "-t",
+                f"{safe_dur:.3f}",
+                "-vf",
+                "scale=224:224:flags=bilinear",
+                "-r",
+                "8",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "32",
+                "-threads",
+                "2",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-ar",
+                "16000",
+                "-ac",
+                "1",
+                "-b:a",
+                "32k",
+                "-movflags",
+                "+faststart",
+                "-f",
+                "mp4",
+                str(out_path),
+            ]
+        )
+        return cmd
     cmd.extend(
         [
             "-t",
@@ -345,6 +386,7 @@ class _CachedStream:
     duration_sec: float | None
     age_restricted: bool
     expires_at: float
+    user_agent: str | None = None
 
 
 class _StreamCache:
@@ -380,6 +422,7 @@ class _StreamCache:
         audio_url: str | None,
         duration_sec: float | None,
         age_restricted: bool,
+        user_agent: str | None = None,
     ) -> _CachedStream:
         now = time.monotonic()
         expired = [vid for vid, item in self._entries.items() if item.expires_at <= now]
@@ -394,6 +437,7 @@ class _StreamCache:
             duration_sec=duration_sec,
             age_restricted=age_restricted,
             expires_at=now + self._ttl_sec,
+            user_agent=user_agent,
         )
         self._entries[video_id] = entry
         if session_id:
@@ -407,6 +451,68 @@ class _StreamCache:
             vids = self._session_videos.pop(session_id, set())
             for vid in vids:
                 self._entries.pop(vid, None)
+
+
+class _LocalResultCache:
+    """Bounded LRU+TTL cache for quantized AV/transcript JSON responses."""
+
+    def __init__(
+        self,
+        *,
+        max_entries: int = _RESULT_CACHE_MAX_ENTRIES,
+        ttl_sec: float = _RESULT_CACHE_TTL_SEC,
+    ) -> None:
+        self._max_entries = max(1, max_entries)
+        self._ttl_sec = max(1.0, ttl_sec)
+        self._entries: OrderedDict[tuple[str, str, int], tuple[bytes, float]] = OrderedDict()
+
+    def get(self, key: tuple[str, str, int]) -> bytes | None:
+        item = self._entries.get(key)
+        if item is None:
+            return None
+        payload, expires_at = item
+        if time.monotonic() >= expires_at:
+            self._entries.pop(key, None)
+            return None
+        self._entries.move_to_end(key)
+        return payload
+
+    def put(self, key: tuple[str, str, int], payload: bytes) -> None:
+        now = time.monotonic()
+        expired = [k for k, (_, exp) in self._entries.items() if exp <= now]
+        for k in expired:
+            self._entries.pop(k, None)
+        self._entries.pop(key, None)
+        while len(self._entries) >= self._max_entries:
+            self._entries.popitem(last=False)
+        self._entries[key] = (payload, now + self._ttl_sec)
+
+
+def _build_cached_result_response(
+    raw_json: bytes,
+    t0: float,
+    *,
+    is_av: bool,
+) -> Response | None:
+    """Build a 200 JSONResponse from a cached response payload."""
+    try:
+        parsed = json.loads(raw_json)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    if is_av:
+        parsed["cache_hit"] = True
+    parsed["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
+    return JSONResponse(status_code=200, content=parsed)
+
+
+def _sanitize_user_agent(raw: object) -> str | None:
+    """Strip control characters from a User-Agent header value."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = "".join(ch for ch in raw if 0x20 <= ord(ch) <= 0x7E).strip()
+    return cleaned or None
 
 
 def _validate_buffer_video_id(video_id: str) -> str:
@@ -533,6 +639,127 @@ def _download_video_to_buffer_sync(
             return candidate
 
     _cleanup_video_files(out_dir, vid)
+    return None
+
+
+async def _download_muxed_stream_async(
+    url: str,
+    out_dir: Path,
+    video_id: str,
+    *,
+    max_bytes: int = _LOCAL_BUF_MAX_FILE_BYTES,
+    timeout_sec: float = 60.0,
+    user_agent: str | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    dns_resolver: DnsResolver | None = None,
+    max_redirects: int = 3,
+) -> Path | None:
+    """Stream a validated muxed MP4 stream to out_dir with SSRF-safe redirects."""
+    vid = _validate_buffer_video_id(video_id)
+    part_path = out_dir / f"{vid}.mp4.part"
+    final_path = out_dir / f"{vid}.mp4"
+    headers: dict[str, str] = {}
+    safe_ua = _sanitize_user_agent(user_agent)
+    if safe_ua is not None:
+        headers["User-Agent"] = safe_ua
+
+    current_url = url
+    max_hops = max(0, int(max_redirects))
+    timeout = httpx.Timeout(timeout_sec, connect=min(10.0, timeout_sec))
+
+    try:
+        async with httpx.AsyncClient(
+            timeout=timeout,
+            transport=transport,
+            follow_redirects=False,
+        ) as client:
+            for hop in range(max_hops + 1):
+                try:
+                    safe_url = validate_media_stream_url(current_url, resolver=dns_resolver)
+                except UnsafeUrlError:
+                    logger.debug(
+                        "Local buffer download aborted (unsafe URL) for video_id=%s hop=%d",
+                        vid,
+                        hop,
+                    )
+                    part_path.unlink(missing_ok=True)
+                    return None
+
+                async with client.stream("GET", safe_url, headers=headers) as resp:
+                    if resp.status_code in _REDIRECT_STATUS_CODES:
+                        location = resp.headers.get("location")
+                        if not location or hop >= max_hops:
+                            logger.debug(
+                                "Local buffer download aborted (redirect limit/missing Location) "
+                                "for video_id=%s status=%d hop=%d",
+                                vid,
+                                resp.status_code,
+                                hop,
+                            )
+                            part_path.unlink(missing_ok=True)
+                            return None
+                        current_url = urljoin(safe_url, location)
+                        continue
+
+                    if resp.status_code != 200:
+                        logger.debug(
+                            "Local buffer download aborted for video_id=%s status=%d",
+                            vid,
+                            resp.status_code,
+                        )
+                        part_path.unlink(missing_ok=True)
+                        return None
+
+                    raw_len = resp.headers.get("content-length")
+                    if raw_len is not None:
+                        try:
+                            declared_len = int(raw_len.strip())
+                        except ValueError:
+                            declared_len = -1
+                        if declared_len > max_bytes:
+                            logger.debug(
+                                "Local buffer download skipped (Content-Length=%d > cap=%d) "
+                                "for video_id=%s",
+                                declared_len,
+                                max_bytes,
+                                vid,
+                            )
+                            part_path.unlink(missing_ok=True)
+                            return None
+
+                    total = 0
+                    with part_path.open("wb") as fh:
+                        async for chunk in resp.aiter_bytes(_STREAM_CHUNK_BYTES):
+                            if not chunk:
+                                continue
+                            total += len(chunk)
+                            if total > max_bytes:
+                                logger.debug(
+                                    "Local buffer download aborted (stream exceeded cap=%d) "
+                                    "for video_id=%s",
+                                    max_bytes,
+                                    vid,
+                                )
+                                break
+                            fh.write(chunk)
+                    if total <= 0 or total > max_bytes:
+                        part_path.unlink(missing_ok=True)
+                        return None
+                    os.replace(part_path, final_path)
+                    return final_path
+    except asyncio.CancelledError:
+        part_path.unlink(missing_ok=True)
+        raise
+    except (TimeoutError, httpx.HTTPError, OSError) as exc:
+        logger.debug(
+            "Local buffer download failed for video_id=%s (%s)",
+            vid,
+            type(exc).__name__,
+        )
+        part_path.unlink(missing_ok=True)
+        return None
+
+    part_path.unlink(missing_ok=True)
     return None
 
 
@@ -766,10 +993,11 @@ def create_helper_app(
         raise ValueError("allowed_extension_id must be a 32-char Chrome extension ID (a-p)")
 
     cache = _StreamCache()
+    result_cache = _LocalResultCache()
     local_buffer = _LocalMediaBuffer()
     video_locks: dict[str, asyncio.Lock] = {}
     skipped_buffer_videos: OrderedDict[str, None] = OrderedDict()
-    prefetch_tasks: set[asyncio.Task[Path | None]] = set()
+    prefetch_tasks: dict[str, asyncio.Task[Path | None]] = {}
     executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="helper_ytdlp")
     client_holder: dict[str, httpx.AsyncClient] = {}
 
@@ -784,7 +1012,7 @@ def create_helper_app(
         try:
             yield
         finally:
-            pending = list(prefetch_tasks)
+            pending = list(prefetch_tasks.values())
             for task in pending:
                 task.cancel()
             if pending:
@@ -827,13 +1055,10 @@ def create_helper_app(
             skipped_buffer_videos.popitem(last=False)
         skipped_buffer_videos[video_id] = None
 
-    async def _ensure_local_file(video_id: str) -> Path | None:
-        if not isinstance(video_id, str) or not _YOUTUBE_VIDEO_ID_RE.fullmatch(video_id):
+    async def _prefetch_muxed_stream(video_id: str, stream: _CachedStream) -> Path | None:
+        if not stream.video_url or stream.video_url != stream.audio_url:
             return None
-        cached_path = local_buffer.get(video_id)
-        if cached_path is not None:
-            return cached_path
-        if video_id in skipped_buffer_videos:
+        if local_buffer.get(video_id) is not None or video_id in skipped_buffer_videos:
             return None
 
         lock = _get_video_lock(video_id)
@@ -844,31 +1069,27 @@ def create_helper_app(
             if video_id in skipped_buffer_videos:
                 return None
 
-            watch_url = build_youtube_watch_url(video_id)
             download_timeout = max(ytdlp_timeout_sec * 4.0, 60.0)
-            loop = asyncio.get_running_loop()
             try:
                 downloaded = await asyncio.wait_for(
-                    loop.run_in_executor(
-                        executor,
-                        lambda: _download_video_to_buffer_sync(
-                            watch_url,
-                            local_buffer.directory,
-                            video_id,
-                            max_bytes=_LOCAL_BUF_MAX_FILE_BYTES,
-                            timeout_sec=ytdlp_timeout_sec,
-                        ),
+                    _download_muxed_stream_async(
+                        stream.video_url,
+                        local_buffer.directory,
+                        video_id,
+                        max_bytes=_LOCAL_BUF_MAX_FILE_BYTES,
+                        timeout_sec=download_timeout,
+                        user_agent=stream.user_agent,
+                        dns_resolver=dns_resolver,
                     ),
                     timeout=download_timeout,
                 )
             except asyncio.CancelledError:
                 _cleanup_video_files(local_buffer.directory, video_id)
                 raise
-            except (TimeoutError, Exception) as exc:  # noqa: BLE001
+            except TimeoutError:
                 logger.info(
-                    "Local buffer download skipped for video_id=%s (%s)",
+                    "Local buffer prefetch timed out for video_id=%s",
                     video_id,
-                    type(exc).__name__,
                 )
                 _cleanup_video_files(local_buffer.directory, video_id)
                 _mark_buffer_skipped(video_id)
@@ -880,14 +1101,29 @@ def create_helper_app(
 
             return local_buffer.put(video_id, downloaded)
 
-    def _schedule_prefetch(video_id: str) -> None:
+    def _schedule_prefetch(video_id: str, stream: _CachedStream | None = None) -> None:
+        if not isinstance(video_id, str) or not _YOUTUBE_VIDEO_ID_RE.fullmatch(video_id):
+            return
+        if stream is None or not stream.video_url or stream.video_url != stream.audio_url:
+            return
         if local_buffer.get(video_id) is not None or video_id in skipped_buffer_videos:
             return
-        task = asyncio.create_task(_ensure_local_file(video_id))
-        prefetch_tasks.add(task)
+
+        # Cancel any running prefetch for an older video when tab-surfing.
+        for other_vid, other_task in list(prefetch_tasks.items()):
+            if other_vid != video_id and not other_task.done():
+                other_task.cancel()
+
+        existing = prefetch_tasks.get(video_id)
+        if existing is not None and not existing.done():
+            return
+
+        task = asyncio.create_task(_prefetch_muxed_stream(video_id, stream))
+        prefetch_tasks[video_id] = task
 
         def _on_done(t: asyncio.Task[Path | None]) -> None:
-            prefetch_tasks.discard(t)
+            if prefetch_tasks.get(video_id) is t:
+                prefetch_tasks.pop(video_id, None)
             if not t.cancelled():
                 exc = t.exception()
                 if exc is not None:
@@ -936,6 +1172,12 @@ def create_helper_app(
         video_url, audio_url = _extract_stream_urls_from_info(info, dns_resolver=dns_resolver)
         duration_raw = info.get("duration")
         duration_sec = float(duration_raw) if isinstance(duration_raw, (int, float)) else None
+        http_headers = info.get("http_headers")
+        user_agent = (
+            _sanitize_user_agent(http_headers.get("User-Agent"))
+            if isinstance(http_headers, dict)
+            else None
+        )
         return cache.put(
             video_id,
             session_id=session_id,
@@ -943,6 +1185,7 @@ def create_helper_app(
             audio_url=audio_url,
             duration_sec=duration_sec,
             age_restricted=False,
+            user_agent=user_agent,
         )
 
     @app.get("/healthz")
@@ -1060,7 +1303,6 @@ def create_helper_app(
             )
             return JSONResponse(content=resp_model.model_dump())
 
-        _schedule_prefetch(req.video_id)
         resp_model = VideoPrepareResponse(
             status="ready",
             verdict=VerdictType.UNKNOWN,
@@ -1070,59 +1312,57 @@ def create_helper_app(
 
     @app.post("/api/v1/infer/av")
     async def infer_av(req: AVInferRequest, request: Request) -> Response:
+        t0 = time.perf_counter()
         if req.source == "youtube":
             try:
                 build_youtube_watch_url(req.video_id)
             except InvalidVideoError as exc:
                 return _error_response(400, exc.error_code, exc.detail)
 
+        cache_key = ("av", req.video_id, int(req.timestamp_sec // _AV_BUCKET_SEC))
+        if not req.is_ad:
+            cached_json = result_cache.get(cache_key)
+            if cached_json is not None:
+                hit_resp = _build_cached_result_response(cached_json, t0, is_av=True)
+                if hit_resp is not None:
+                    return hit_resp
+
         chunk_bytes = b""
-        local_path = await _ensure_local_file(req.video_id) if req.source == "youtube" else None
+        resolved_stream: _CachedStream | None = None
+        local_path = local_buffer.get(req.video_id) if req.source == "youtube" else None
         if local_path is not None:
             with tempfile.TemporaryDirectory(prefix="childsafe_av_") as tmpdir:
                 out_path = Path(tmpdir) / "chunk.mp4"
-                for stream_copy in (True, False):
-                    if stream_copy is False:
-                        out_path.unlink(missing_ok=True)
-                    cmd = build_av_chunk_ffmpeg_cmd(
-                        str(local_path),
-                        req.timestamp_sec,
+                cmd = build_av_chunk_ffmpeg_cmd(
+                    str(local_path),
+                    req.timestamp_sec,
+                    out_path,
+                    duration_sec=req.window_sec,
+                    is_local=True,
+                    stream_copy=False,
+                )
+                try:
+                    chunk_bytes = await _run_ffmpeg_to_bytes(
+                        cmd,
                         out_path,
-                        duration_sec=req.window_sec,
-                        is_local=True,
-                        stream_copy=stream_copy,
+                        max_bytes=_MAX_AV_CHUNK_BYTES,
+                        timeout_sec=ffmpeg_timeout_sec,
                     )
-                    try:
-                        chunk_bytes = await _run_ffmpeg_to_bytes(
-                            cmd,
-                            out_path,
-                            max_bytes=_MAX_AV_CHUNK_BYTES,
-                            timeout_sec=ffmpeg_timeout_sec,
-                        )
-                        break
-                    except TimeoutError:
-                        return _error_response(
-                            504, "FFMPEG_TIMEOUT", "AV chunk extraction timed out"
-                        )
-                    except FileNotFoundError:
-                        return _error_response(
-                            503, "FFMPEG_MISSING", "ffmpeg is not installed locally"
-                        )
-                    except ValueError as exc:
-                        if stream_copy:
-                            continue
-                        return _error_response(413, "CHUNK_TOO_LARGE", str(exc))
-                    except RuntimeError as exc:
-                        if stream_copy:
-                            logger.debug(
-                                "AV local stream copy failed for video_id=%s; retrying ultrafast encode",
-                                req.video_id,
-                            )
-                            continue
-                        logger.warning(
-                            "AV local ffmpeg failed for video_id=%s: %s", req.video_id, exc
-                        )
-                        return _error_response(502, "FFMPEG_ERROR", "Failed to extract AV chunk")
+                except TimeoutError:
+                    return _error_response(
+                        504, "FFMPEG_TIMEOUT", "AV chunk extraction timed out"
+                    )
+                except FileNotFoundError:
+                    return _error_response(
+                        503, "FFMPEG_MISSING", "ffmpeg is not installed locally"
+                    )
+                except ValueError as exc:
+                    return _error_response(413, "CHUNK_TOO_LARGE", str(exc))
+                except RuntimeError as exc:
+                    logger.warning(
+                        "AV local ffmpeg failed for video_id=%s: %s", req.video_id, exc
+                    )
+                    return _error_response(502, "FFMPEG_ERROR", "Failed to extract AV chunk")
         else:
             for attempt in range(2):
                 try:
@@ -1131,6 +1371,7 @@ def create_helper_app(
                         session_id=str(req.session_id),
                         force_refresh=(attempt > 0),
                     )
+                    resolved_stream = stream
                 except UnsafeUrlError as exc:
                     return _error_response(400, exc.error_code, exc.detail)
                 except ValueError as exc:
@@ -1214,20 +1455,41 @@ def create_helper_app(
                     content_type="application/octet-stream",
                 ),
             )
+            if not req.is_ad and resp.status_code == 200:
+                content_type = resp.headers.get("content-type", "")
+                if "json" in content_type.lower():
+                    result_cache.put(cache_key, resp.content)
+            if (
+                resp.status_code == 200
+                and req.source == "youtube"
+                and resolved_stream is not None
+                and resolved_stream.video_url is not None
+                and resolved_stream.video_url == resolved_stream.audio_url
+            ):
+                _schedule_prefetch(req.video_id, resolved_stream)
             return _relay_httpx_response(resp)
         except httpx.HTTPError:
             return _error_response(502, "UPSTREAM_UNREACHABLE", "Backend is unreachable")
 
     @app.post("/api/v1/infer/transcript")
     async def infer_transcript(req: TranscriptInferRequest, request: Request) -> Response:
+        t0 = time.perf_counter()
         if req.source == "youtube":
             try:
                 build_youtube_watch_url(req.video_id)
             except InvalidVideoError as exc:
                 return _error_response(400, exc.error_code, exc.detail)
 
+        cache_key = ("tr", req.video_id, int(req.chunk_start_sec // _TR_BUCKET_SEC))
+        if not req.is_ad:
+            cached_json = result_cache.get(cache_key)
+            if cached_json is not None:
+                hit_resp = _build_cached_result_response(cached_json, t0, is_av=False)
+                if hit_resp is not None:
+                    return hit_resp
+
         chunk_bytes = b""
-        local_path = await _ensure_local_file(req.video_id) if req.source == "youtube" else None
+        local_path = local_buffer.get(req.video_id) if req.source == "youtube" else None
         if local_path is not None:
             with tempfile.TemporaryDirectory(prefix="childsafe_tr_") as tmpdir:
                 out_path = Path(tmpdir) / "chunk.wav"
@@ -1344,6 +1606,10 @@ def create_helper_app(
                     content_type="application/octet-stream",
                 ),
             )
+            if not req.is_ad and resp.status_code == 200:
+                content_type = resp.headers.get("content-type", "")
+                if "json" in content_type.lower():
+                    result_cache.put(cache_key, resp.content)
             return _relay_httpx_response(resp)
         except httpx.HTTPError:
             return _error_response(502, "UPSTREAM_UNREACHABLE", "Backend is unreachable")

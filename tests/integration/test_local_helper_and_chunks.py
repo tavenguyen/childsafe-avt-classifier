@@ -843,7 +843,9 @@ async def test_session_reset_proxies_and_preserves_stream_cache(
         assert reset_resp.status_code == 200
         assert reset_resp.json() == {"reset": True}
 
-        assert (await client.post("/api/v1/infer/av", json=payload)).status_code == 200
+        assert (
+            await client.post("/api/v1/infer/av", json={**payload, "timestamp_sec": 6.0})
+        ).status_code == 200
         assert ytdlp_calls == 1
 
     assert seen_paths == [
@@ -1031,10 +1033,168 @@ async def test_local_helper_av_falls_back_to_remote_when_buffer_download_returns
         assert resp.status_code == 200
         assert resp.json() == {"ok": True}
 
-    assert download_calls == 1
+    assert download_calls == 0
     assert ytdlp_calls == 1
     assert len(seen_ffmpeg_cmds) == 1
     cmd = seen_ffmpeg_cmds[0]
     assert cmd[cmd.index("-protocol_whitelist") + 1] == "https,tls,tcp"
     assert cmd[cmd.index("-tls_verify") + 1] == "1"
     assert _FAKE_CDN_URL in cmd
+
+
+@pytest.mark.asyncio
+async def test_download_muxed_stream_async_rejects_oversized_content_length(
+    tmp_path: Path,
+) -> None:
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"Content-Length": "4096"},
+            content=b"\x00" * 16,
+        )
+
+    result = await local_helper._download_muxed_stream_async(
+        _FAKE_CDN_URL,
+        tmp_path,
+        "dQw4w9WgXcQ",
+        max_bytes=1024,
+        transport=httpx.MockTransport(_handler),
+        dns_resolver=_fake_public_dns,
+    )
+    assert result is None
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_download_muxed_stream_async_blocks_ssrf_redirect(
+    tmp_path: Path,
+) -> None:
+    def _ssrf_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            302,
+            headers={"Location": "https://127.0.0.1/secret"},
+        )
+
+    blocked = await local_helper._download_muxed_stream_async(
+        _FAKE_CDN_URL,
+        tmp_path,
+        "dQw4w9WgXcQ",
+        max_bytes=1024,
+        transport=httpx.MockTransport(_ssrf_handler),
+        dns_resolver=_fake_public_dns,
+    )
+    assert blocked is None
+    assert list(tmp_path.iterdir()) == []
+
+    redirected_url = "https://rr2---sn-test.googlevideo.com/videoplayback?id=ok"
+    seen_urls: list[str] = []
+
+    def _valid_redirect_handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        if len(seen_urls) == 1:
+            return httpx.Response(302, headers={"Location": redirected_url})
+        return httpx.Response(200, content=_VALID_MP4_BYTES)
+
+    ok_path = await local_helper._download_muxed_stream_async(
+        _FAKE_CDN_URL,
+        tmp_path,
+        "dQw4w9WgXcQ",
+        max_bytes=1024,
+        transport=httpx.MockTransport(_valid_redirect_handler),
+        dns_resolver=_fake_public_dns,
+    )
+    assert seen_urls == [_FAKE_CDN_URL, redirected_url]
+    assert ok_path == tmp_path / "dQw4w9WgXcQ.mp4"
+    assert ok_path.read_bytes() == _VALID_MP4_BYTES
+    assert not (tmp_path / "dQw4w9WgXcQ.mp4.part").exists()
+
+
+@pytest.mark.asyncio
+async def test_local_result_cache_hits_with_quantized_key_and_skips_ads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ffmpeg_calls = 0
+    modal_calls = 0
+
+    def _fake_ytdlp(watch_url: str, timeout_sec: float) -> dict[str, Any]:
+        _ = (watch_url, timeout_sec)
+        return {"is_live": False, "age_limit": 0, "duration": 120, "url": _FAKE_CDN_URL}
+
+    async def _fake_ffmpeg(
+        cmd: list[str],
+        out_path: Path,
+        *,
+        max_bytes: int,
+        timeout_sec: float,
+    ) -> bytes:
+        nonlocal ffmpeg_calls
+        _ = (cmd, out_path, max_bytes, timeout_sec)
+        ffmpeg_calls += 1
+        return _VALID_MP4_BYTES
+
+    def _mock_modal(request: httpx.Request) -> httpx.Response:
+        nonlocal modal_calls
+        if request.url.path == "/api/v1/infer/av-chunk":
+            modal_calls += 1
+            return httpx.Response(200, json={"ok": True, "cache_hit": False})
+        return httpx.Response(404)
+
+    monkeypatch.setattr(local_helper, "_extract_ytdlp_info_sync", _fake_ytdlp)
+    monkeypatch.setattr(local_helper, "_run_ffmpeg_to_bytes", _fake_ffmpeg)
+
+    app = local_helper.create_helper_app(
+        "https://demo.modal.run",
+        transport=httpx.MockTransport(_mock_modal),
+        dns_resolver=_fake_public_dns,
+    )
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8000",
+        ) as client,
+    ):
+        r1 = await client.post("/api/v1/infer/av", json=_av_meta(timestamp_sec=0.1))
+        assert r1.status_code == 200
+        assert r1.json()["cache_hit"] is False
+        assert (ffmpeg_calls, modal_calls) == (1, 1)
+
+        r2 = await client.post("/api/v1/infer/av", json=_av_meta(timestamp_sec=1.9))
+        assert r2.status_code == 200
+        assert r2.json()["cache_hit"] is True
+        assert (ffmpeg_calls, modal_calls) == (1, 1)
+
+        # is_ad=True must bypass existing cache and must not populate cache.
+        r_ad_bypass = await client.post(
+            "/api/v1/infer/av", json=_av_meta(timestamp_sec=0.1, is_ad=True)
+        )
+        assert r_ad_bypass.status_code == 200
+        assert (ffmpeg_calls, modal_calls) == (2, 2)
+
+        r_ad_new = await client.post(
+            "/api/v1/infer/av", json=_av_meta(timestamp_sec=4.0, is_ad=True)
+        )
+        assert r_ad_new.status_code == 200
+        assert (ffmpeg_calls, modal_calls) == (3, 3)
+
+        r_after_ad = await client.post(
+            "/api/v1/infer/av", json=_av_meta(timestamp_sec=4.5, is_ad=False)
+        )
+        assert r_after_ad.status_code == 200
+        assert r_after_ad.json()["cache_hit"] is False
+        assert (ffmpeg_calls, modal_calls) == (4, 4)
+
+
+def test_build_av_chunk_ffmpeg_cmd_local_fast_bilinear() -> None:
+    cmd = local_helper.build_av_chunk_ffmpeg_cmd(
+        "local_video.mp4",
+        start_sec=4.0,
+        out_path="out.mp4",
+        duration_sec=2.0,
+        is_local=True,
+        stream_copy=False,
+    )
+    assert cmd[cmd.index("-protocol_whitelist") + 1] == "file"
+    assert "scale=224:224:flags=bilinear" in cmd
+    assert cmd[cmd.index("-threads") + 1] == "2"
