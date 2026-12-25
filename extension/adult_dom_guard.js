@@ -83,6 +83,14 @@
     "spankbang",
     "chaturbate",
     "stripchat",
+    "rule34",
+    "nhentai",
+    "hanime",
+    "hentaihaven",
+    "e-hentai",
+    "exhentai",
+    "gelbooru",
+    "danbooru",
   ];
 
   const T2_MEDIUM_HOST_PATTERNS = [
@@ -115,6 +123,13 @@
     "hentai videos",
     "vlxx",
     "xxvn",
+    "rule 34",
+    "rule34",
+    "ai porn",
+    "ai hentai",
+    "nsfw ai",
+    "hentai ai",
+    "porn ai",
   ];
 
   const T4_NAV_LABELS = [

@@ -1,6 +1,6 @@
 # ChildSafe long-tail overflow domain blocklist (domains beyond MV3 static rule cap)
 # Sources: StevenBlack/hosts (malware, porn, gambling)
-# Static cap: 29500 | Overflow count: 52969
+# Static cap: 29500 | Overflow count: 52972
 00000.uno
 00045040492.surf
 000free.us
@@ -24955,6 +24955,12 @@ porironoloru.net
 porirozekiru.net
 porngraph.com
 porno-tv.com
+pornsexer.com
+pornsexerotica.com
+pornsexfree.net
+pornsexhot.com
+pornsexload.com
+pornsexnxx.com
 pornsexphoto.net
 pornsexphotos.com
 pornsexspiele.com
@@ -29687,13 +29693,11 @@ rule34.lol
 rule34.si
 rule34.top
 rule34.us
-rule34.world
 rule34.xyz
 rule34collection.com
 rule34comic.party
 rule34gifs.com
 rule34hentai.com
-rule34hentai.net
 rule34hq.com
 rule34porn.net
 rule34pornvideo.com
@@ -29701,7 +29705,6 @@ rule34sfm.com
 rule34tube.net
 rule34vault.com
 rule34video.co
-rule34video.com
 rule34video.party
 rule34xxx.bond
 rulefirm.com.sa
