@@ -32,6 +32,11 @@
   const READY_MAX_ATTEMPTS = 3;
   const BOUNDARY_PREFETCH_OFFSET_SEC = 1.2;
 
+  const SAFE_CACHE_KEY = "localSafeSeenCache";
+  const SAFE_CACHE_VERSION = "av_v3+tr_v2:causal_fusion_v3";
+  const SAFE_CACHE_TTL_MS = 72 * 60 * 60 * 1000; // 72 giờ
+  const SAFE_CACHE_MAX_ENTRIES = 200;
+
   class ChildSafeYouTubeAdapter extends BaseAdapter {
     constructor(callbacks = {}) {
       super(callbacks);
@@ -57,6 +62,9 @@
       this.isColdStart = true;
       this.isSeeking = false;
       this.wasAdShowing = false;
+      this.isLivestream = false;
+      this.usingLocalSafeCache = false;
+      this.safeCachePromoted = false;
       this.serverReady = false;
       this.lastReadyAt = 0;
       this.consecutiveAvErrors = 0;
@@ -72,10 +80,22 @@
       /** @type {Set<number>} */
       this.completedChunks = new Set();
 
+      // Session-lifetime coverage tracking for Tier-1 Local SAFE_SEEN cache.
+      /** @type {Set<number>} */
+      this.completedAvWindows = new Set();
+      /** @type {Set<number>} */
+      this.realGpuAvWindows = new Set();
+      /** @type {Set<number>} */
+      this.completedTrChunks = new Set();
+      this.sawHardBlock = false;
+      this.sawBeepOrMute = false;
+      this.maxProbSeen = 0;
+
       this._onNavigateFinish = this._handleNavigateFinish.bind(this);
       this._onSeeking = this._handleSeeking.bind(this);
       this._onSeeked = this._handleSeeked.bind(this);
       this._onPlay = this._handlePlay.bind(this);
+      this._onEnded = this._handleEnded.bind(this);
     }
 
     /**
@@ -286,6 +306,8 @@
         this.videoEl.removeEventListener("seeking", this._onSeeking);
         this.videoEl.removeEventListener("seeked", this._onSeeked);
         this.videoEl.removeEventListener("play", this._onPlay);
+        this.videoEl.removeEventListener("playing", this._onPlay);
+        this.videoEl.removeEventListener("ended", this._onEnded);
         this.videoEl = null;
       }
     }
@@ -298,6 +320,8 @@
         this.videoEl.addEventListener("seeking", this._onSeeking);
         this.videoEl.addEventListener("seeked", this._onSeeked);
         this.videoEl.addEventListener("play", this._onPlay);
+        this.videoEl.addEventListener("playing", this._onPlay);
+        this.videoEl.addEventListener("ended", this._onEnded);
       }
     }
 
@@ -306,12 +330,216 @@
       this.completedWindows.clear();
       this.inFlightChunks.clear();
       this.completedChunks.clear();
+      this.completedAvWindows.clear();
+      this.realGpuAvWindows.clear();
+      this.completedTrChunks.clear();
+      this.sawHardBlock = false;
+      this.sawBeepOrMute = false;
+      this.maxProbSeen = 0;
       this.isHardBlocked = false;
       this.isSpecialNotice = false;
       this.isColdStart = true;
       this.isSeeking = false;
       this.wasAdShowing = false;
+      this.isLivestream = false;
+      this.usingLocalSafeCache = false;
+      this.safeCachePromoted = false;
       this.consecutiveAvErrors = 0;
+    }
+
+    /**
+     * Reads protectionEnabled from chrome.storage.local safely (defaults to true).
+     * @returns {Promise<boolean>}
+     */
+    _isProtectionEnabled() {
+      return new Promise((resolve) => {
+        if (!globalThis.chrome || !chrome.storage || !chrome.storage.local) {
+          resolve(true);
+          return;
+        }
+        try {
+          chrome.storage.local.get({ protectionEnabled: true }, (result) => {
+            if (chrome.runtime && chrome.runtime.lastError) {
+              resolve(true);
+              return;
+            }
+            resolve(!result || result.protectionEnabled !== false);
+          });
+        } catch {
+          resolve(true);
+        }
+      });
+    }
+
+    /**
+     * Reads the Tier-1 Local SAFE_SEEN cache object from chrome.storage.local safely.
+     * @returns {Promise<Record<string, {version: string, expiresAt: number, lastUsedAt: number}>>}
+     */
+    _readSafeCache() {
+      return new Promise((resolve) => {
+        if (!globalThis.chrome || !chrome.storage || !chrome.storage.local) {
+          resolve({});
+          return;
+        }
+        try {
+          chrome.storage.local.get({ [SAFE_CACHE_KEY]: {} }, (result) => {
+            if (chrome.runtime && chrome.runtime.lastError) {
+              resolve({});
+              return;
+            }
+            const raw = result && result[SAFE_CACHE_KEY];
+            resolve(raw && typeof raw === "object" && !Array.isArray(raw) ? { ...raw } : {});
+          });
+        } catch {
+          resolve({});
+        }
+      });
+    }
+
+    /**
+     * Evicts expired/mismatched entries, enforces LRU max 200 entries, and persists safely.
+     * @param {Record<string, any>} cacheMap
+     * @returns {Promise<void>}
+     */
+    _writeSafeCache(cacheMap) {
+      return new Promise((resolve) => {
+        if (!globalThis.chrome || !chrome.storage || !chrome.storage.local) {
+          resolve();
+          return;
+        }
+        const now = Date.now();
+        const validEntries = Object.entries(cacheMap || {}).filter(
+          ([, entry]) =>
+            entry &&
+            typeof entry === "object" &&
+            entry.version === SAFE_CACHE_VERSION &&
+            typeof entry.expiresAt === "number" &&
+            entry.expiresAt > now
+        );
+
+        validEntries.sort((a, b) => {
+          const tA = typeof a[1].lastUsedAt === "number" ? a[1].lastUsedAt : 0;
+          const tB = typeof b[1].lastUsedAt === "number" ? b[1].lastUsedAt : 0;
+          return tB - tA; // newest first
+        });
+
+        const pruned = {};
+        for (const [id, entry] of validEntries.slice(0, SAFE_CACHE_MAX_ENTRIES)) {
+          pruned[id] = entry;
+        }
+
+        try {
+          chrome.storage.local.set({ [SAFE_CACHE_KEY]: pruned }, () => {
+            if (chrome.runtime && chrome.runtime.lastError) {
+              // Ignore quota/storage errors safely.
+            }
+            resolve();
+          });
+        } catch {
+          resolve();
+        }
+      });
+    }
+
+    /**
+     * Checks Tier-1 Local SAFE_SEEN cache for videoId; refreshes lastUsedAt lazily on hit.
+     * @param {string} videoId
+     * @returns {Promise<boolean>}
+     */
+    async _lookupSafeCache(videoId) {
+      if (!videoId) return false;
+      const cache = await this._readSafeCache();
+      const entry = cache[videoId];
+      const now = Date.now();
+      if (
+        !entry ||
+        typeof entry !== "object" ||
+        entry.version !== SAFE_CACHE_VERSION ||
+        typeof entry.expiresAt !== "number" ||
+        entry.expiresAt <= now
+      ) {
+        return false;
+      }
+
+      entry.lastUsedAt = now;
+      this._writeSafeCache(cache).catch(() => {});
+      return true;
+    }
+
+    /**
+     * Promotes the current video into Tier-1 Local SAFE_SEEN cache if all 6 strict criteria pass.
+     * @param {HTMLVideoElement | null} video
+     */
+    _maybePromoteToSafeCache(video) {
+      if (
+        !this.videoId ||
+        this.safeCachePromoted ||
+        this.usingLocalSafeCache ||
+        this.isLivestream ||
+        this.isHardBlocked
+      ) {
+        return;
+      }
+
+      const v = video || this.videoEl;
+      if (!v) return;
+
+      // Criterion 1: duration is finite, >= 4 seconds, not a livestream.
+      const duration = v.duration;
+      if (!Number.isFinite(duration) || duration < 4) {
+        return;
+      }
+
+      const totalWindows = Math.max(1, Math.ceil(duration / AV_WINDOW_SEC));
+      const totalChunks = Math.max(1, Math.ceil(duration / TRANSCRIPT_STRIDE_SEC));
+
+      // Criterion 2: AV coverage >= 0.90, includes window 0 and last window (>= totalWindows - 2),
+      //              and realGpuAvWindows / totalWindows >= 0.30.
+      const avCoverage = this.completedAvWindows.size / totalWindows;
+      const hasFirstWindow = this.completedAvWindows.has(0);
+      const lastThreshold = Math.max(0, totalWindows - 2);
+      let hasLastWindow = false;
+      for (const idx of this.completedAvWindows) {
+        if (idx >= lastThreshold) {
+          hasLastWindow = true;
+          break;
+        }
+      }
+      const realGpuRatio = this.realGpuAvWindows.size / totalWindows;
+      if (avCoverage < 0.9 || !hasFirstWindow || !hasLastWindow || realGpuRatio < 0.3) {
+        return;
+      }
+
+      // Criterion 3: Transcript coverage >= 0.80.
+      const trCoverage = this.completedTrChunks.size / totalChunks;
+      if (trCoverage < 0.8) {
+        return;
+      }
+
+      // Criterion 4: !sawHardBlock && !sawBeepOrMute.
+      if (this.sawHardBlock || this.sawBeepOrMute) {
+        return;
+      }
+
+      // Criterion 5: maxProbSeen < 0.30.
+      if (this.maxProbSeen >= 0.3) {
+        return;
+      }
+
+      // Criterion 6: Store with version, expiresAt, lastUsedAt.
+      this.safeCachePromoted = true;
+      const videoId = this.videoId;
+      const now = Date.now();
+      this._readSafeCache()
+        .then((cache) => {
+          cache[videoId] = {
+            version: SAFE_CACHE_VERSION,
+            expiresAt: now + SAFE_CACHE_TTL_MS,
+            lastUsedAt: now,
+          };
+          return this._writeSafeCache(cache);
+        })
+        .catch(() => {});
     }
 
     /**
@@ -350,6 +578,33 @@
 
       if (!nextVideoId) {
         this.callbacks.onSafeCurtain({ active: false, phase: "idle" });
+        return;
+      }
+
+      const protectionEnabled = await this._isProtectionEnabled();
+      if (gen !== this.navigationGen || !this.mounted) return;
+      if (!protectionEnabled) {
+        this.callbacks.onSafeCurtain({ active: false, phase: "idle" });
+        return;
+      }
+
+      const cacheHit = await this._lookupSafeCache(nextVideoId);
+      if (gen !== this.navigationGen || !this.mounted) return;
+      if (cacheHit) {
+        this.usingLocalSafeCache = true;
+        this.isColdStart = false;
+        this.callbacks.onSafeCurtain({ active: false, phase: "playing_safe" });
+        this.callbacks.onHudUpdate({
+          kind: "av",
+          window_idx: 0,
+          action: "ALLOW",
+          domain: null,
+          probs: null,
+          cache_hit: true,
+          source_mode: "local_safe_cache",
+          latency_ms: 0,
+          model_version: SAFE_CACHE_VERSION,
+        });
         return;
       }
 
@@ -522,7 +777,9 @@
     }
 
     _handleSeeking() {
-      if (!this.videoId || this.isHardBlocked || this.isSpecialNotice) return;
+      if (!this.videoId || this.isHardBlocked || this.isSpecialNotice || this.usingLocalSafeCache) {
+        return;
+      }
       if (this.isAdShowing()) return;
       this.isSeeking = true;
       this.seekGen += 1;
@@ -535,20 +792,30 @@
     }
 
     _handleSeeked() {
-      if (!this.videoId || this.isHardBlocked || this.isSpecialNotice) return;
+      if (!this.videoId || this.isHardBlocked || this.isSpecialNotice || this.usingLocalSafeCache) {
+        return;
+      }
       if (this.isAdShowing()) return;
       this._scheduleSeekReset();
     }
 
     _handlePlay() {
-      if (!this.videoId || this.isHardBlocked || this.isSpecialNotice) return;
-      if (this.schedulerTimer === null && this.serverReady) {
+      if (!this.videoId || this.isHardBlocked || this.isSpecialNotice || this.usingLocalSafeCache) {
+        return;
+      }
+      if (this.serverReady) {
         const gen = this.navigationGen;
         this._tickScheduler(gen, this.isColdStart);
-        this.schedulerTimer = setInterval(() => {
-          this._tickScheduler(gen, false);
-        }, SCHEDULER_INTERVAL_MS);
+        if (this.schedulerTimer === null) {
+          this.schedulerTimer = setInterval(() => {
+            this._tickScheduler(gen, false);
+          }, SCHEDULER_INTERVAL_MS);
+        }
       }
+    }
+
+    _handleEnded() {
+      this._maybePromoteToSafeCache(this.videoEl);
     }
 
     _scheduleSeekReset() {
@@ -612,6 +879,7 @@
     }
 
     _triggerHardBlock(reason, source) {
+      this.sawHardBlock = true;
       this.isHardBlocked = true;
       this._clearTimers();
       this.callbacks.onAction({
@@ -626,6 +894,9 @@
       if (!res || res.aborted) return;
 
       const code = res.error_code;
+      if (code === "UNSUPPORTED_LIVESTREAM") {
+        this.isLivestream = true;
+      }
       if (
         code === "YOUTUBE_BOT_BLOCKED" ||
         code === "UNSUPPORTED_LIVESTREAM" ||
@@ -662,7 +933,8 @@
         !this.videoId ||
         this.isHardBlocked ||
         this.isSpecialNotice ||
-        this.isSeeking
+        this.isSeeking ||
+        this.usingLocalSafeCache
       ) {
         return;
       }
@@ -700,6 +972,16 @@
             message: "Đang kiểm tra video chính...",
           });
         }
+      }
+
+      // Pause/ended look-ahead stop (§7.3): once initial safe start (t=0 s) has finished,
+      // stop scheduling new AV & Transcript requests while paused or ended.
+      // Do NOT stop when document.hidden && !video.paused (background audio stays protected).
+      if (!this.isColdStart && !effectiveForceSafeStart && (video.paused || video.ended)) {
+        if (video.ended) {
+          this._maybePromoteToSafeCache(video);
+        }
+        return;
       }
 
       // 1. AV Windows (2.0 s)
@@ -836,7 +1118,29 @@
 
       this.consecutiveAvErrors = 0;
       this.completedWindows.add(winIdx);
+      this.completedAvWindows.add(winIdx);
       const data = res.data || {};
+      const sourceMode = data.source_mode || "live";
+      if (sourceMode !== "static_scene_skip" && !data.static_scene_skip) {
+        this.realGpuAvWindows.add(winIdx);
+      }
+      if (data.probs && typeof data.probs === "object") {
+        for (const label of ["violence", "disturbing", "nsfw"]) {
+          const prob = Number(data.probs[label]);
+          if (Number.isFinite(prob) && prob > this.maxProbSeen) {
+            this.maxProbSeen = prob;
+          }
+        }
+      }
+      if (data.action === "HARD_BLOCK") {
+        this.sawHardBlock = true;
+      } else if (
+        data.action === "BEEP" ||
+        data.action === "MUTE" ||
+        data.action === "SILENT_MUTE"
+      ) {
+        this.sawBeepOrMute = true;
+      }
 
       this.callbacks.onHudUpdate({
         kind: "av",
@@ -845,7 +1149,7 @@
         domain: data.domain || null,
         probs: data.probs || null,
         cache_hit: Boolean(data.cache_hit),
-        source_mode: data.source_mode || "live",
+        source_mode: sourceMode,
         latency_ms: data.latency_ms ?? null,
         model_version: data.model_version || null,
       });
@@ -864,6 +1168,7 @@
         window_idx: data.window_idx ?? winIdx,
         probs: data.probs || null,
       });
+      this._maybePromoteToSafeCache(this.videoEl);
     }
 
     async _dispatchTranscriptChunk(gen, chunkIdx, chunkStart, chunkEnd, audioLang) {
@@ -916,7 +1221,18 @@
       }
 
       this.completedChunks.add(chunkIdx);
+      this.completedTrChunks.add(chunkIdx);
       const data = res.data || {};
+      if (data.action === "HARD_BLOCK") {
+        this.sawHardBlock = true;
+      } else if (
+        data.action === "BEEP" ||
+        data.action === "MUTE" ||
+        data.action === "SILENT_MUTE" ||
+        (Array.isArray(data.beep_spans) && data.beep_spans.length > 0)
+      ) {
+        this.sawBeepOrMute = true;
+      }
 
       this.callbacks.onHudUpdate({
         kind: "transcript",
@@ -934,6 +1250,7 @@
           toxic_prob: data.toxic_prob ?? null,
         });
       }
+      this._maybePromoteToSafeCache(this.videoEl);
     }
   }
 

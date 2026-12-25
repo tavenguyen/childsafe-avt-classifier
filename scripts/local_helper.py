@@ -12,9 +12,11 @@ Run:
 from __future__ import annotations
 
 import argparse
+import array
 import asyncio
 import base64
 import contextlib
+import io
 import json
 import logging
 import os
@@ -23,7 +25,9 @@ import shutil
 import signal
 import sys
 import tempfile
+import threading
 import time
+import wave
 from collections import OrderedDict
 from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
@@ -47,10 +51,11 @@ if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
 from childsafe_api.core.errors import InvalidVideoError, UnsafeUrlError  # noqa: E402
 from childsafe_api.core.net_guard import DnsResolver, validate_media_stream_url  # noqa: E402
 from childsafe_api.core.security import build_youtube_watch_url  # noqa: E402
-from childsafe_api.domain.models import VerdictType  # noqa: E402
+from childsafe_api.domain.models import ActionType, PriorityType, VerdictType  # noqa: E402
 from childsafe_api.schemas.av import AVInferRequest  # noqa: E402
 from childsafe_api.schemas.prepare import VideoPrepareRequest, VideoPrepareResponse  # noqa: E402
 from childsafe_api.schemas.transcript import TranscriptInferRequest  # noqa: E402
+from childsafe_api.schemas.url_check import URLCheckRequest, URLCheckResponse  # noqa: E402
 from childsafe_api.services.single_flight import SingleFlight  # noqa: E402
 
 logger = logging.getLogger("childsafe.local_helper")
@@ -70,8 +75,26 @@ _MAX_TR_CHUNK_BYTES = 1 * 1024 * 1024  # 1 MB
 _STREAM_CACHE_TTL_SEC = 15 * 60.0  # 15 minutes
 _STREAM_CACHE_MAX_ENTRIES = 64
 _LOCAL_BUF_MAX_VIDEOS = 3
-_LOCAL_BUF_MAX_FILE_BYTES = 120 * 1024 * 1024  # 120 MB
+_LOCAL_BUF_MAX_FILE_BYTES = 45 * 1024 * 1024  # 45 MB
+_LOCAL_BUF_MAX_BYTES_PER_SEC = 1.2 * 1024 * 1024  # ~1.2 MB/s gentle pacing
 _LOCAL_BUF_SKIPPED_MAX_ENTRIES = 64
+_ORPHAN_TEMP_PREFIXES = ("childsafe_buf_", "childsafe_av_", "childsafe_tr_")
+_ORPHAN_TEMP_MAX_AGE_SEC = 1800.0  # 30 minutes
+_READYZ_CACHE_TTL_SEC = 10.0
+_SILENT_WAV_PEAK_THRESHOLD = 0.002
+_ACTIVE_VIDEOS_MAX_ENTRIES = 200
+_SCENE_TRACKER_MAX_ENTRIES = 64
+_SCENE_THUMB_SIZE = 16
+_SCENE_THUMB_BYTES = _SCENE_THUMB_SIZE * _SCENE_THUMB_SIZE
+_SCENE_VISUAL_DIFF_THRESHOLD = 3.0
+_SCENE_AUDIO_PEAK_THRESHOLD = 0.15
+_SCENE_MAX_SAFE_PROB = 0.05
+_SCENE_MAX_CONSECUTIVE_SKIPS = 2
+_BLOCKLIST_RELATIVE_PATH = (
+    Path("src") / "childsafe_api" / "assets" / "blocklist_longtail.txt"
+)
+_BLOCKLIST_LOCK = threading.Lock()
+_BLOCKLIST_CACHE: frozenset[str] | None = None
 _RESULT_CACHE_MAX_ENTRIES = 256
 _RESULT_CACHE_TTL_SEC = 600.0  # 10 minutes
 _AV_BUCKET_SEC = 2.0
@@ -110,6 +133,273 @@ def _is_retryable_stream_error(err_msg: str) -> bool:
     """Return True when an ffmpeg error indicates a stale or expired stream URL."""
     lowered = err_msg.lower()
     return any(marker in lowered for marker in _RETRYABLE_STREAM_ERROR_MARKERS)
+
+
+def load_local_blocklist(path: Path | None = None) -> frozenset[str]:
+    """Load normalized lowercase domains from the long-tail blocklist (thread-safe cache)."""
+    global _BLOCKLIST_CACHE
+    target = (
+        path
+        if path is not None
+        else Path(__file__).resolve().parent.parent / _BLOCKLIST_RELATIVE_PATH
+    )
+    if path is None:
+        with _BLOCKLIST_LOCK:
+            if _BLOCKLIST_CACHE is not None:
+                return _BLOCKLIST_CACHE
+    entries: set[str] = set()
+    if target.is_file():
+        try:
+            for line in target.read_text(encoding="utf-8").splitlines():
+                cleaned = line.strip().lower().rstrip(".")
+                if not cleaned or cleaned.startswith("#"):
+                    continue
+                entries.add(cleaned)
+        except OSError:
+            logger.warning("Failed to read local blocklist file: %s", target)
+    frozen = frozenset(entries)
+    if path is None:
+        with _BLOCKLIST_LOCK:
+            _BLOCKLIST_CACHE = frozen
+    return frozen
+
+
+def _match_blocklist_domain(hostname: str, blocklist: frozenset[str]) -> bool:
+    """Suffix-match a normalized hostname against the local domain blocklist."""
+    normalized = hostname.strip().lower().rstrip(".")
+    if not normalized:
+        return False
+    if normalized in blocklist:
+        return True
+    parts = normalized.split(".")
+    return any(".".join(parts[idx:]) in blocklist for idx in range(1, len(parts) - 1))
+
+
+def cleanup_orphan_temp_dirs(max_age_sec: float = _ORPHAN_TEMP_MAX_AGE_SEC) -> int:
+    """Safely remove stale ChildSafe temp directories older than max_age_sec."""
+    removed = 0
+    temp_root = Path(tempfile.gettempdir()).resolve()
+    now = time.time()
+    try:
+        entries = list(temp_root.iterdir())
+    except OSError:
+        return 0
+
+    for entry in entries:
+        if not entry.name.startswith(_ORPHAN_TEMP_PREFIXES):
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            resolved = entry.resolve()
+            if resolved == temp_root or not resolved.is_relative_to(temp_root):
+                continue
+            st = entry.stat(follow_symlinks=False)
+            if (now - st.st_mtime) < max_age_sec:
+                continue
+            shutil.rmtree(resolved, ignore_errors=True)
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def _pcm_s16le_peak(pcm_bytes: bytes) -> float:
+    """Return normalized peak amplitude in [0.0, 1.0] for raw 16-bit LE PCM bytes."""
+    usable_len = len(pcm_bytes) - (len(pcm_bytes) % 2)
+    if usable_len <= 0:
+        return 0.0
+    samples = array.array("h")
+    samples.frombytes(pcm_bytes[:usable_len])
+    if sys.byteorder != "little":
+        samples.byteswap()
+    if not samples:
+        return 0.0
+    max_abs = max(abs(min(samples)), abs(max(samples)))
+    return min(1.0, max_abs / 32768.0)
+
+
+def is_silent_wav_bytes(
+    wav_bytes: bytes,
+    *,
+    peak_threshold: float = _SILENT_WAV_PEAK_THRESHOLD,
+) -> bool:
+    """Return True when a pcm_s16le WAV chunk is completely silent (below peak_threshold)."""
+    if not wav_bytes:
+        return False
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            if wf.getsampwidth() != 2:
+                return False
+            frames = wf.readframes(wf.getnframes())
+    except (wave.Error, EOFError, ValueError, OSError):
+        return False
+    if not frames:
+        return False
+    return _pcm_s16le_peak(frames) < peak_threshold
+
+
+def _mean_abs_diff(frame_a: bytes, frame_b: bytes) -> float:
+    """Compute mean absolute byte difference in [0, 255] between two equal-sized frames."""
+    if not frame_a or len(frame_a) != len(frame_b):
+        return 255.0
+    return sum(abs(a - b) for a, b in zip(frame_a, frame_b, strict=True)) / len(frame_a)
+
+
+def _max_av_prob(payload: dict[str, Any]) -> float:
+    """Return max(violence, disturbing, nsfw) from a parsed AV response payload."""
+    probs = payload.get("probs")
+    if not isinstance(probs, dict):
+        return 1.0
+    values: list[float] = []
+    for key in ("violence", "disturbing", "nsfw"):
+        raw = probs.get(key)
+        if isinstance(raw, (int, float)):
+            values.append(float(raw))
+        else:
+            return 1.0
+    return max(values) if values else 1.0
+
+
+@dataclass
+class _SceneWindowState:
+    last_real_window_idx: int
+    last_action: str
+    last_max_prob: float
+    last_thumbs: tuple[bytes, bytes]
+    last_payload: dict[str, Any]
+    consecutive_skips: int = 0
+
+
+class _StaticSceneTracker:
+    """Bounded LRU tracker for per-video static-scene visual + audio diff skipping."""
+
+    def __init__(self, *, max_entries: int = _SCENE_TRACKER_MAX_ENTRIES) -> None:
+        self._max_entries = max(1, max_entries)
+        self._entries: OrderedDict[str, _SceneWindowState] = OrderedDict()
+
+    def get(self, video_id: str) -> _SceneWindowState | None:
+        state = self._entries.get(video_id)
+        if state is not None:
+            self._entries.move_to_end(video_id)
+        return state
+
+    def put(self, video_id: str, state: _SceneWindowState) -> None:
+        self._entries.pop(video_id, None)
+        while len(self._entries) >= self._max_entries:
+            self._entries.popitem(last=False)
+        self._entries[video_id] = state
+
+    def clear(self, video_id: str) -> None:
+        self._entries.pop(video_id, None)
+
+
+async def _run_ffmpeg_to_stdout(
+    cmd: list[str],
+    *,
+    timeout_sec: float,
+) -> tuple[int | None, bytes]:
+    """Run ffmpeg argv safely (no shell) and return (returncode, stdout_bytes)."""
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        start_new_session=(os.name != "nt"),
+    )
+    try:
+        stdout_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+    except (TimeoutError, asyncio.CancelledError):
+        _kill_process_group(proc)
+        with contextlib.suppress(TimeoutError, OSError, ProcessLookupError):
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+        raise
+    return proc.returncode, stdout_bytes or b""
+
+
+async def _extract_local_thumb_pair(
+    local_path: Path,
+    start_sec: float,
+    duration_sec: float,
+    *,
+    ffmpeg_bin: str = "ffmpeg",
+    timeout_sec: float = 5.0,
+) -> tuple[bytes, bytes] | None:
+    """Extract two 16x16 grayscale raw frames (start & end of window) from a local file."""
+    safe_start = max(0.0, float(start_sec))
+    end_seek = max(safe_start, safe_start + max(0.0, float(duration_sec) - 0.15))
+    frames: list[bytes] = []
+    for seek_sec in (safe_start, end_seek):
+        cmd = [
+            ffmpeg_bin,
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-ss",
+            f"{seek_sec:.3f}",
+            "-i",
+            str(local_path),
+            "-vf",
+            f"scale={_SCENE_THUMB_SIZE}:{_SCENE_THUMB_SIZE}:flags=bilinear",
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "gray",
+            "pipe:1",
+        ]
+        rc, data = await _run_ffmpeg_to_stdout(cmd, timeout_sec=timeout_sec)
+        if rc != 0 or len(data) != _SCENE_THUMB_BYTES:
+            return None
+        frames.append(data)
+    return frames[0], frames[1]
+
+
+async def _extract_local_audio_peak(
+    local_path: Path,
+    start_sec: float,
+    duration_sec: float,
+    *,
+    ffmpeg_bin: str = "ffmpeg",
+    timeout_sec: float = 5.0,
+) -> float:
+    """Extract normalized audio peak in [0.0, 1.0]; returns 1.0 on decode failure (fail-closed)."""
+    safe_start = max(0.0, float(start_sec))
+    safe_dur = max(0.1, min(float(duration_sec), _DEFAULT_AV_DURATION_SEC))
+    cmd = [
+        ffmpeg_bin,
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-protocol_whitelist",
+        "file",
+        "-ss",
+        f"{safe_start:.3f}",
+        "-i",
+        str(local_path),
+        "-t",
+        f"{safe_dur:.3f}",
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-f",
+        "s16le",
+        "pipe:1",
+    ]
+    try:
+        rc, data = await _run_ffmpeg_to_stdout(cmd, timeout_sec=timeout_sec)
+    except Exception:  # noqa: BLE001
+        return 1.0
+    if rc != 0 or not data:
+        return 1.0
+    return _pcm_s16le_peak(data)
 
 
 def validate_loopback_host(host: str) -> str:
@@ -739,6 +1029,7 @@ async def _download_muxed_stream_async(
                             return None
 
                     total = 0
+                    dl_start = time.monotonic()
                     with part_path.open("wb") as fh:
                         async for chunk in resp.aiter_bytes(_STREAM_CHUNK_BYTES):
                             if not chunk:
@@ -753,6 +1044,11 @@ async def _download_muxed_stream_async(
                                 )
                                 break
                             fh.write(chunk)
+                            if _LOCAL_BUF_MAX_BYTES_PER_SEC > 0:
+                                expected_elapsed = total / _LOCAL_BUF_MAX_BYTES_PER_SEC
+                                actual_elapsed = time.monotonic() - dl_start
+                                if expected_elapsed > actual_elapsed:
+                                    await asyncio.sleep(expected_elapsed - actual_elapsed)
                     if total <= 0 or total > max_bytes:
                         part_path.unlink(missing_ok=True)
                         return None
@@ -1021,16 +1317,23 @@ def create_helper_app(
     cache = _StreamCache()
     result_cache = _LocalResultCache()
     local_buffer = _LocalMediaBuffer()
+    scene_tracker = _StaticSceneTracker()
+    local_blocklist = load_local_blocklist()
     single_flight = SingleFlight()
     ffmpeg_sem = asyncio.Semaphore(2)
     video_locks: dict[str, asyncio.Lock] = {}
     skipped_buffer_videos: OrderedDict[str, None] = OrderedDict()
+    active_av_videos: OrderedDict[str, None] = OrderedDict()
+    readyz_cache: dict[str, tuple[float, int, bytes, str]] = {}
     prefetch_tasks: dict[str, asyncio.Task[Path | None]] = {}
     executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="helper_ytdlp")
     client_holder: dict[str, httpx.AsyncClient] = {}
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        cleaned = cleanup_orphan_temp_dirs()
+        if cleaned > 0:
+            logger.info("Cleaned up %d orphan ChildSafe temp director(ies)", cleaned)
         client_holder["client"] = httpx.AsyncClient(
             base_url=validated_modal_url,
             timeout=httpx.Timeout(30.0, connect=10.0),
@@ -1082,6 +1385,12 @@ def create_helper_app(
         while len(skipped_buffer_videos) >= _LOCAL_BUF_SKIPPED_MAX_ENTRIES:
             skipped_buffer_videos.popitem(last=False)
         skipped_buffer_videos[video_id] = None
+
+    def _mark_av_video_active(video_id: str) -> None:
+        active_av_videos.pop(video_id, None)
+        while len(active_av_videos) >= _ACTIVE_VIDEOS_MAX_ENTRIES:
+            active_av_videos.popitem(last=False)
+        active_av_videos[video_id] = None
 
     async def _prefetch_muxed_stream(video_id: str, stream: _CachedStream) -> Path | None:
         if not stream.video_url or stream.video_url != stream.audio_url:
@@ -1234,17 +1543,51 @@ def create_helper_app(
 
     @app.get("/readyz")
     async def readyz(request: Request) -> Response:
-        try:
-            resp = await _get_client().get(
-                "/readyz",
-                headers=_upstream_headers(
-                    demo_code=demo_code,
-                    incoming_demo_code=request.headers.get("X-Demo-Code"),
-                ),
-            )
-            return _relay_httpx_response(resp)
-        except httpx.HTTPError:
-            return _error_response(502, "UPSTREAM_UNREACHABLE", "Backend is unreachable")
+        now = time.monotonic()
+        cached = readyz_cache.get("readyz")
+        if cached is not None and now < cached[0]:
+            _, status_code, body, media_type = cached
+            return Response(content=body, status_code=status_code, media_type=media_type)
+
+        incoming_demo_code = request.headers.get("X-Demo-Code")
+
+        async def _fetch_readyz() -> tuple[int, bytes, str]:
+            cached_inner = readyz_cache.get("readyz")
+            if cached_inner is not None and time.monotonic() < cached_inner[0]:
+                _, sc, body_bytes, mt = cached_inner
+                return sc, body_bytes, mt
+            try:
+                resp = await _get_client().get(
+                    "/readyz",
+                    headers=_upstream_headers(
+                        demo_code=demo_code,
+                        incoming_demo_code=incoming_demo_code,
+                    ),
+                )
+            except httpx.HTTPError:
+                return _error_payload(502, "UPSTREAM_UNREACHABLE", "Backend is unreachable")
+
+            status_code, body_bytes, media_type = _httpx_response_payload(resp)
+            if status_code == 200:
+                try:
+                    parsed = json.loads(body_bytes)
+                except (ValueError, TypeError):
+                    parsed = None
+                if (
+                    isinstance(parsed, dict)
+                    and parsed.get("av_ready") is True
+                    and parsed.get("transcript_ready") is True
+                ):
+                    readyz_cache["readyz"] = (
+                        time.monotonic() + _READYZ_CACHE_TTL_SEC,
+                        status_code,
+                        body_bytes,
+                        media_type,
+                    )
+            return status_code, body_bytes, media_type
+
+        status_code, content, media_type = await single_flight.run("readyz", _fetch_readyz)
+        return Response(content=content, status_code=status_code, media_type=media_type)
 
     @app.get("/api/v1/video/{video_id}/status")
     async def video_status(video_id: str, request: Request) -> Response:
@@ -1264,27 +1607,30 @@ def create_helper_app(
         except httpx.HTTPError:
             return _error_response(502, "UPSTREAM_UNREACHABLE", "Backend is unreachable")
 
-    @app.post("/api/v1/url/check")
-    async def url_check(request: Request) -> Response:
-        body = await request.body()
-        try:
-            resp = await _get_client().post(
-                "/api/v1/url/check",
-                content=body,
-                headers=_upstream_headers(
-                    demo_code=demo_code,
-                    incoming_demo_code=request.headers.get("X-Demo-Code"),
-                    content_type="application/json",
-                ),
-            )
-            return _relay_httpx_response(resp)
-        except httpx.HTTPError:
-            return _error_response(502, "UPSTREAM_UNREACHABLE", "Backend is unreachable")
+    @app.post("/api/v1/url/check", response_model=URLCheckResponse)
+    async def url_check(req: URLCheckRequest) -> URLCheckResponse:
+        blocked = _match_blocklist_domain(req.hostname, local_blocklist)
+        return URLCheckResponse(
+            hostname=req.hostname,
+            blocked=blocked,
+            category="blocklist_longtail" if blocked else None,
+            cache_hit=True,
+        )
 
     @app.post("/api/v1/session/reset")
     async def session_reset(request: Request) -> Response:
         body = await request.body()
-        # Keep _StreamCache across seeks so scrubbing does not re-run yt-dlp.
+        video_id: str | None = None
+        try:
+            parsed = json.loads(body) if body else None
+        except (ValueError, TypeError):
+            parsed = None
+        if isinstance(parsed, dict) and isinstance(parsed.get("video_id"), str):
+            video_id = parsed["video_id"]
+            scene_tracker.clear(video_id)
+            # Keep _StreamCache across seeks so scrubbing does not re-run yt-dlp.
+            if video_id not in active_av_videos:
+                return JSONResponse(status_code=200, content={"status": "reset_ok"})
         try:
             resp = await _get_client().post(
                 "/api/v1/session/reset",
@@ -1384,8 +1730,79 @@ def create_helper_app(
 
             chunk_bytes = b""
             resolved_stream: _CachedStream | None = None
+            current_thumbs: tuple[bytes, bytes] | None = None
             local_path = local_buffer.get(req.video_id) if req.source == "youtube" else None
             if local_path is not None:
+                is_static_eligible = (
+                    not req.is_ad
+                    and not req.is_seek
+                    and req.priority != PriorityType.SAFE_START
+                    and av_win_idx > 0
+                )
+                prev_state = scene_tracker.get(req.video_id) if is_static_eligible else None
+                if (
+                    prev_state is not None
+                    and (prev_state.last_real_window_idx + prev_state.consecutive_skips)
+                    == (av_win_idx - 1)
+                    and prev_state.last_action == ActionType.ALLOW.value
+                    and prev_state.last_max_prob < _SCENE_MAX_SAFE_PROB
+                    and prev_state.consecutive_skips < _SCENE_MAX_CONSECUTIVE_SKIPS
+                ):
+                    try:
+                        async with ffmpeg_sem:
+                            current_thumbs = await _extract_local_thumb_pair(
+                                local_path,
+                                req.timestamp_sec,
+                                req.window_sec,
+                                timeout_sec=min(5.0, ffmpeg_timeout_sec),
+                            )
+                            if current_thumbs is not None:
+                                diff_start = _mean_abs_diff(
+                                    current_thumbs[0], prev_state.last_thumbs[0]
+                                )
+                                diff_end = _mean_abs_diff(
+                                    current_thumbs[1], prev_state.last_thumbs[1]
+                                )
+                                if (
+                                    diff_start < _SCENE_VISUAL_DIFF_THRESHOLD
+                                    and diff_end < _SCENE_VISUAL_DIFF_THRESHOLD
+                                ):
+                                    audio_peak = await _extract_local_audio_peak(
+                                        local_path,
+                                        req.timestamp_sec,
+                                        req.window_sec,
+                                        timeout_sec=min(5.0, ffmpeg_timeout_sec),
+                                    )
+                                    if audio_peak < _SCENE_AUDIO_PEAK_THRESHOLD:
+                                        prev_state.consecutive_skips += 1
+                                        skip_payload = dict(prev_state.last_payload)
+                                        skip_payload["window_idx"] = av_win_idx
+                                        skip_payload["window_start_sec"] = round(
+                                            av_win_idx * _AV_BUCKET_SEC, 3
+                                        )
+                                        skip_payload["window_end_sec"] = round(
+                                            (av_win_idx + 1) * _AV_BUCKET_SEC, 3
+                                        )
+                                        skip_payload["cache_hit"] = True
+                                        skip_payload["source_mode"] = "static_scene_skip"
+                                        skip_payload["latency_ms"] = round(
+                                            (time.perf_counter() - t0) * 1000.0, 3
+                                        )
+                                        skip_bytes = json.dumps(
+                                            skip_payload,
+                                            separators=(",", ":"),
+                                            ensure_ascii=False,
+                                        ).encode("utf-8")
+                                        result_cache.put(cache_key, skip_bytes)
+                                        return 200, skip_bytes, "application/json"
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug(
+                            "Static-scene check failed for video_id=%s (%s); falling back",
+                            req.video_id,
+                            type(exc).__name__,
+                        )
+                        current_thumbs = None
+
                 with tempfile.TemporaryDirectory(prefix="childsafe_av_") as tmpdir:
                     out_path = Path(tmpdir) / "chunk.mp4"
                     cmd = build_av_chunk_ffmpeg_cmd(
@@ -1508,6 +1925,7 @@ def create_helper_app(
                             return _error_payload(502, "FFMPEG_ERROR", "Failed to extract AV chunk")
 
             meta = req.model_dump(mode="json")
+            _mark_av_video_active(req.video_id)
             try:
                 resp = await _get_client().post(
                     "/api/v1/infer/av-chunk",
@@ -1523,6 +1941,46 @@ def create_helper_app(
                     content_type = resp.headers.get("content-type", "")
                     if "json" in content_type.lower():
                         result_cache.put(cache_key, resp.content)
+                        if local_path is not None:
+                            try:
+                                parsed_av = json.loads(resp.content)
+                            except (ValueError, TypeError):
+                                parsed_av = None
+                            if isinstance(parsed_av, dict):
+                                action_val = str(parsed_av.get("action", ""))
+                                max_prob = _max_av_prob(parsed_av)
+                                if (
+                                    action_val == ActionType.ALLOW.value
+                                    and max_prob < _SCENE_MAX_SAFE_PROB
+                                ):
+                                    thumbs_to_store = current_thumbs
+                                    if thumbs_to_store is None:
+                                        try:
+                                            async with ffmpeg_sem:
+                                                thumbs_to_store = await _extract_local_thumb_pair(
+                                                    local_path,
+                                                    req.timestamp_sec,
+                                                    req.window_sec,
+                                                    timeout_sec=min(5.0, ffmpeg_timeout_sec),
+                                                )
+                                        except Exception:  # noqa: BLE001
+                                            thumbs_to_store = None
+                                    if thumbs_to_store is not None:
+                                        scene_tracker.put(
+                                            req.video_id,
+                                            _SceneWindowState(
+                                                last_real_window_idx=av_win_idx,
+                                                last_action=action_val,
+                                                last_max_prob=max_prob,
+                                                last_thumbs=thumbs_to_store,
+                                                last_payload=parsed_av,
+                                                consecutive_skips=0,
+                                            ),
+                                        )
+                                    else:
+                                        scene_tracker.clear(req.video_id)
+                                else:
+                                    scene_tracker.clear(req.video_id)
                 if (
                     resp.status_code == 200
                     and req.source == "youtube"
@@ -1696,6 +2154,23 @@ def create_helper_app(
                             return _error_payload(
                                 502, "FFMPEG_ERROR", "Failed to extract audio chunk"
                             )
+
+            if is_silent_wav_bytes(chunk_bytes):
+                silent_payload = {
+                    "source": req.source,
+                    "video_id": req.video_id,
+                    "chunk_start_sec": req.chunk_start_sec,
+                    "chunk_end_sec": req.chunk_end_sec,
+                    "language": req.audio_lang or "unknown",
+                    "action": ActionType.ALLOW.value,
+                    "toxic_prob": 0.0,
+                    "beep_spans": [],
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                }
+                silent_bytes = json.dumps(
+                    silent_payload, separators=(",", ":"), ensure_ascii=False
+                ).encode("utf-8")
+                return 200, silent_bytes, "application/json"
 
             meta = req.model_dump(mode="json")
             try:

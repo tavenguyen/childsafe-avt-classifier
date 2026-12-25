@@ -47,7 +47,11 @@ async def reset_session(
     return SessionResetResponse(status="reset_ok")
 
 
-@router.get("/video/{video_id}/status", response_model=VideoStatusResponse)
+@router.get(
+    "/video/{video_id}/status",
+    response_model=VideoStatusResponse,
+    dependencies=[Depends(rate_limit_dependency("video_status"))],
+)
 async def get_video_status(
     video_id: str,
     state_store: StateStoreDep,

@@ -57,6 +57,24 @@ ESSENTIAL_ALLOWLIST: frozenset[str] = frozenset(
     }
 )
 
+# Shared multi-tenant CDNs / asset hosts that must never be blocked wholesale in MV3 rules.
+SHARED_CDN_SAFE_LIST: frozenset[str] = frozenset(
+    {
+        "b-cdn.net",
+        "bunnycdn.com",
+        "cloudfront.net",
+        "fastly.net",
+        "akamaihd.net",
+        "cloudflare.com",
+        "jsdelivr.net",
+        "unpkg.com",
+        "githubusercontent.com",
+        "githubassets.com",
+        "ytimg.com",
+        "ggpht.com",
+    }
+)
+
 # Common multi-label public suffixes handled without adding an external dependency.
 TWO_LABEL_PUBLIC_SUFFIXES: frozenset[str] = frozenset(
     {
@@ -187,10 +205,9 @@ def to_etld_plus_one(hostname: str) -> str | None:
 
 
 def is_essential_domain(domain: str) -> bool:
-    """Return True if domain matches or is a subdomain of an essential allowlisted domain."""
-    return any(
-        domain == allowed or domain.endswith(f".{allowed}") for allowed in ESSENTIAL_ALLOWLIST
-    )
+    """Return True if domain matches or is a subdomain of an allowlisted or shared-CDN domain."""
+    allowlist = ESSENTIAL_ALLOWLIST | SHARED_CDN_SAFE_LIST
+    return any(domain == allowed or domain.endswith(f".{allowed}") for allowed in allowlist)
 
 
 def parse_hosts_text(text: str) -> list[str]:

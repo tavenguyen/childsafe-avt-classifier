@@ -195,6 +195,11 @@
 
   <section class="section">
     <div class="toggle-row">
+      <label for="toggle-protection" class="toggle-label">Bảo vệ chủ động</label>
+      <input id="toggle-protection" type="checkbox" class="switch" checked>
+    </div>
+
+    <div class="toggle-row">
       <label for="toggle-demo-hud" class="toggle-label">Demo HUD</label>
       <input id="toggle-demo-hud" type="checkbox" class="switch">
     </div>
@@ -206,6 +211,11 @@
         <option value="silent_mute">Chỉ tắt tiếng (Silent Mute)</option>
       </select>
     </div>
+
+    <div class="btn-row" style="margin-top: 10px;">
+      <button id="btn-clear-safe-cache" type="button" class="btn-secondary">Xóa cache video an toàn</button>
+    </div>
+    <div id="cache-feedback" class="feedback"></div>
   </section>
 
   <script src="popup.js"></script>

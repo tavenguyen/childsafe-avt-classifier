@@ -15,8 +15,11 @@
     backendUrl: "backendUrl",
     demoAccessCode: "demoAccessCode",
     demoHudEnabled: "demoHudEnabled",
-    beepMode: "beepMode"
+    beepMode: "beepMode",
+    protectionEnabled: "protectionEnabled"
   };
+
+  const SAFE_CACHE_KEY = "localSafeSeenCache";
 
   /**
    * Validates the configured backend URL per SEC-5.
@@ -117,6 +120,13 @@
             : "chưa sẵn sàng"
           : "—";
 
+    if (status === 429) {
+      return {
+        dot: "warming",
+        text: "Máy chủ đang giới hạn tạm thời (429). Chờ vài giây rồi thử lại."
+      };
+    }
+
     if (status === 503 || data.status === "warming_up") {
       return {
         dot: "warming",
@@ -183,6 +193,26 @@
     });
   }
 
+  function clearSafeCache() {
+    return new Promise((resolve) => {
+      if (!globalThis.chrome || !chrome.storage || !chrome.storage.local) {
+        resolve(false);
+        return;
+      }
+      try {
+        chrome.storage.local.remove(SAFE_CACHE_KEY, () => {
+          if (chrome.runtime && chrome.runtime.lastError) {
+            resolve(false);
+            return;
+          }
+          resolve(true);
+        });
+      } catch (_) {
+        resolve(false);
+      }
+    });
+  }
+
   async function init() {
     const urlInput = document.getElementById("backend-url");
     const urlError = document.getElementById("url-error");
@@ -192,8 +222,11 @@
     const feedback = document.getElementById("save-feedback");
     const statusDot = document.getElementById("status-dot");
     const statusLine = document.getElementById("server-status");
+    const protectionToggle = document.getElementById("toggle-protection");
     const demoHudToggle = document.getElementById("toggle-demo-hud");
     const beepModeSelect = document.getElementById("beep-mode");
+    const clearCacheBtn = document.getElementById("btn-clear-safe-cache");
+    const cacheFeedback = document.getElementById("cache-feedback");
 
     const stored = await loadSettings();
     if (urlInput && typeof stored.backendUrl === "string") {
@@ -201,6 +234,9 @@
     }
     if (accessCodeInput && typeof stored.demoAccessCode === "string") {
       accessCodeInput.value = stored.demoAccessCode;
+    }
+    if (protectionToggle) {
+      protectionToggle.checked = stored.protectionEnabled !== false;
     }
     if (demoHudToggle) {
       demoHudToggle.checked = Boolean(stored.demoHudEnabled);
@@ -224,6 +260,7 @@
         await saveSettings({
           [STORAGE_KEYS.backendUrl]: check.normalized,
           [STORAGE_KEYS.demoAccessCode]: accessCodeInput ? accessCodeInput.value.trim() : "",
+          [STORAGE_KEYS.protectionEnabled]: protectionToggle ? Boolean(protectionToggle.checked) : true,
           [STORAGE_KEYS.demoHudEnabled]: demoHudToggle ? Boolean(demoHudToggle.checked) : false,
           [STORAGE_KEYS.beepMode]:
             beepModeSelect && beepModeSelect.value === "silent_mute" ? "silent_mute" : "beep"
@@ -256,6 +293,14 @@
           }
           resp = await sendReadyRequest(check.normalized);
           const status = resp && resp.status;
+          if (status === 429) {
+            setStatusIndicator(statusDot, "warming");
+            if (statusLine) {
+              statusLine.textContent =
+                "Máy chủ đang giới hạn tạm thời (429). Chờ vài giây rồi thử lại.";
+            }
+            return;
+          }
           if (
             (resp && resp.ok) ||
             status === 401 ||
@@ -271,9 +316,29 @@
       });
     }
 
+    if (protectionToggle) {
+      protectionToggle.addEventListener("change", async () => {
+        await saveSettings({
+          [STORAGE_KEYS.protectionEnabled]: Boolean(protectionToggle.checked)
+        });
+      });
+    }
+
     if (demoHudToggle) {
       demoHudToggle.addEventListener("change", async () => {
         await saveSettings({ [STORAGE_KEYS.demoHudEnabled]: Boolean(demoHudToggle.checked) });
+      });
+    }
+
+    if (clearCacheBtn) {
+      clearCacheBtn.addEventListener("click", async () => {
+        if (cacheFeedback) cacheFeedback.textContent = "";
+        const ok = await clearSafeCache();
+        if (cacheFeedback) {
+          cacheFeedback.textContent = ok
+            ? "Đã xóa cache video an toàn."
+            : "Không thể xóa cache video an toàn.";
+        }
       });
     }
 

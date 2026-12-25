@@ -189,9 +189,9 @@ childsafe_image = (
     image=childsafe_image,
     gpu="T4",
     cpu=4.0,
-    memory=12288,
+    memory=8192,
     max_containers=1,
-    scaledown_window=180,
+    scaledown_window=90,
     secrets=[modal.Secret.from_name("childsafe-secrets")],
     volumes={_DEMO_CACHE_MOUNT.as_posix(): demo_volume},
 )

@@ -8,6 +8,7 @@ from typing import Any
 
 from childsafe_api.core.config import Settings
 from childsafe_api.core.errors import DemoOnlyRestrictedError, TranscriptWarmingUpError
+from childsafe_api.core.security import compute_owner_fingerprint
 from childsafe_api.domain.models import ActionType, BeepMode, BeepSpanDomain
 from childsafe_api.domain.protocols import DemoCache, MediaDecoder, StateStore, TranscriptEngine
 from childsafe_api.domain.quantization import build_tr_cache_key, quantize_chunk_idx
@@ -70,18 +71,21 @@ class TranscriptOrchestrator:
         predecoded_pcm: bytes | None = None,
     ) -> TranscriptInferResponse:
         """Run transcript moderation for a single audio chunk."""
-        _ = client_ip
         t0 = time.perf_counter()
 
         if not self._transcript_engine.is_ready:
             raise TranscriptWarmingUpError()
 
+        is_client_upload = predecoded_pcm is not None
         if (
-            predecoded_pcm is None
+            not is_client_upload
             and self._settings.demo_only_mode
             and not self._demo_cache.has_video(req.video_id)
         ):
             raise DemoOnlyRestrictedError()
+
+        salt = self._settings.server_salt.get_secret_value()
+        owner_fp = compute_owner_fingerprint(client_ip, salt)
 
         chunk_idx = quantize_chunk_idx(req.chunk_start_sec, stride_sec=_TR_STRIDE_SEC)
         cache_key = build_tr_cache_key(
@@ -91,21 +95,24 @@ class TranscriptOrchestrator:
             version=_TR_VERSION,
             chunk_sec=_TR_CHUNK_SEC,
         )
+        flight_key = f"{cache_key}:u:{owner_fp}" if is_client_upload else cache_key
 
-        cached = await self._state_store.get_tr_cache(cache_key)
-        if cached is not None:
-            return self._response_from_payload(
-                req=req,
-                payload=cached,
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
-            )
+        if not is_client_upload:
+            cached = await self._state_store.get_tr_cache(cache_key)
+            if cached is not None:
+                return self._response_from_payload(
+                    req=req,
+                    payload=cached,
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                )
 
         async def _leader() -> dict[str, Any]:
-            recheck = await self._state_store.get_tr_cache(cache_key)
-            if recheck is not None:
-                return recheck
+            if not is_client_upload:
+                recheck = await self._state_store.get_tr_cache(cache_key)
+                if recheck is not None:
+                    return recheck
 
-            if predecoded_pcm is None and self._demo_cache.has_video(req.video_id):
+            if not is_client_upload and self._demo_cache.has_video(req.video_id):
                 demo_chunk = self._demo_cache.get_transcript_chunk(req.video_id, chunk_idx)
                 if demo_chunk is not None:
                     normalized = {
@@ -152,7 +159,7 @@ class TranscriptOrchestrator:
                 "toxic_prob": float(output.toxic_prob),
                 "beep_spans": [_redact_span(sp).model_dump(mode="json") for sp in output.beep_spans],
             }
-            if not req.is_ad:
+            if not is_client_upload and not req.is_ad:
                 await self._state_store.set_tr_cache(
                     cache_key,
                     payload,
@@ -160,7 +167,7 @@ class TranscriptOrchestrator:
                 )
             return payload
 
-        result = await self._single_flight.run(cache_key, _leader)
+        result = await self._single_flight.run(flight_key, _leader)
         return self._response_from_payload(
             req=req,
             payload=result,

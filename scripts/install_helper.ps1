@@ -153,7 +153,12 @@ if (Test-Path `$envFile) {
 Add-Content -LiteralPath `$logFile -Value "=== Starting ChildSafe Local Helper `$(Get-Date -Format o) ===" -Encoding UTF8
 Set-Location -LiteralPath '$RepoRoot'
 `$ErrorActionPreference = 'Continue'
-& uv run python scripts/local_helper.py 2>&1 | ForEach-Object { "`$_" } | Out-File -LiteralPath `$logFile -Append -Encoding UTF8
+`$venvPython = Join-Path '$RepoRoot' '.venv\Scripts\python.exe'
+if (Test-Path -LiteralPath `$venvPython) {
+    & `$venvPython scripts/local_helper.py 2>&1 | ForEach-Object { "`$_" } | Out-File -LiteralPath `$logFile -Append -Encoding UTF8
+} else {
+    & uv run --extra helper python scripts/local_helper.py 2>&1 | ForEach-Object { "`$_" } | Out-File -LiteralPath `$logFile -Append -Encoding UTF8
+}
 "@
 Set-Content -Path $RunnerScript -Value $runnerContent -Encoding UTF8
 

@@ -259,23 +259,28 @@ class AVOrchestrator:
                 latency_ms=round(elapsed_ms, 3),
             )
 
-        cached = await self._state_store.get_av_cache(cache_key)
-        if cached is not None:
-            return self._response_from_cache(
-                req=req,
-                window_idx=window_idx,
-                w_start=w_start,
-                w_end=w_end,
-                payload=cached,
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
-            )
+        is_client_upload = predecoded_av is not None
+        flight_key = f"{cache_key}:u:{owner_fp}" if is_client_upload else cache_key
+
+        if not is_client_upload:
+            cached = await self._state_store.get_av_cache(cache_key)
+            if cached is not None:
+                return self._response_from_cache(
+                    req=req,
+                    window_idx=window_idx,
+                    w_start=w_start,
+                    w_end=w_end,
+                    payload=cached,
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                )
 
         async def _leader() -> dict[str, Any]:
-            recheck = await self._state_store.get_av_cache(cache_key)
-            if recheck is not None:
-                return {**recheck, "_cache_hit": True}
+            if not is_client_upload:
+                recheck = await self._state_store.get_av_cache(cache_key)
+                if recheck is not None:
+                    return {**recheck, "_cache_hit": True}
 
-            if predecoded_av is None and self._demo_cache.has_video(req.video_id):
+            if not is_client_upload and self._demo_cache.has_video(req.video_id):
                 demo_payload = self._demo_cache.get_av_window(req.video_id, window_idx)
                 if demo_payload is not None:
                     normalized = self._normalize_demo_payload(demo_payload)
@@ -382,7 +387,7 @@ class AVOrchestrator:
                 "model_version": output.model_version,
             }
 
-            if output.context_len >= 1 and not req.is_ad:
+            if not is_client_upload and output.context_len >= 1 and not req.is_ad:
                 await self._state_store.set_av_cache(
                     cache_key,
                     payload,
@@ -401,7 +406,7 @@ class AVOrchestrator:
 
             return {**payload, "_cache_hit": False}
 
-        result = await self._single_flight.run(cache_key, _leader)
+        result = await self._single_flight.run(flight_key, _leader)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         cache_hit = bool(result.get("_cache_hit", False))
         return AVInferResponse(
