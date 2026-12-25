@@ -72,7 +72,7 @@ Set the backend URL in the extension popup:
   https://tavenguyen--childsafe-avt-backend-childsafebackend-web.us-east.modal.run
   ```
   To deploy your own instance, run `uv run modal deploy deploy/modal_app.py` (see [deploy/modal_app.py](deploy/modal_app.py)).
-- **Local testing:** switch the URL in the popup to `http://127.0.0.1:8000` (or `http://localhost:8000`).
+- **Local testing / Local Helper:** switch the URL in the popup to `http://127.0.0.1:8000` (or `http://localhost:8000`). See [Local Helper Service (`127.0.0.1:8000`)](#local-helper-service-1270018000) to scan arbitrary YouTube videos with your home IP.
 
 ### 3. Cold-Start Note
 
@@ -128,6 +128,58 @@ Test suites live under [tests/api](tests/api), [tests/security](tests/security),
 ### Backup Demo Video
 
 ~2-minute backup demo video: [TBD: add backup demo video URL after recording]
+
+## Local Helper Service (`127.0.0.1:8000`)
+
+Modal runs in a US datacenter whose shared IP YouTube often blocks (`Sign in to confirm you're not a bot` / geo-block). The Local Helper runs silently on `127.0.0.1:8000` using your home IP to cut only tiny `2 s` AV (`~80–180 KB`) and `8 s` audio (`~256 KB`) chunks and forwards them to Modal GPU — **$0 proxy cost, no GPU needed locally**.
+
+### One-time setup (3 steps)
+
+1. **Install `git`, `uv`, and `ffmpeg`:**
+   - **Windows (PowerShell):** `winget install Git.Git Gyan.FFmpeg` and `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`
+   - **Ubuntu / Debian:** `sudo apt install git ffmpeg && curl -LsSf https://astral.sh/uv/install.sh | sh`
+   - **macOS:** `brew install git ffmpeg uv`
+
+2. **Clone and install the auto-start helper** (runs silently on login, no terminal needed afterwards):
+   - **Windows PowerShell:**
+     ```powershell
+     .\scripts\install_helper.ps1 -ModalUrl https://<your-app>.modal.run
+     ```
+   - **Linux / macOS:**
+     ```bash
+     chmod +x scripts/install_helper.sh && ./scripts/install_helper.sh --modal-url https://<your-app>.modal.run
+     ```
+
+3. **Connect the Chrome Extension:** open `chrome://extensions` → **Load unpacked** `extension/` → open Popup → set Backend URL to **`http://127.0.0.1:8000`** → **Save** → **Wake server**.
+
+From then on, just turn on your PC and open YouTube — the helper runs automatically in the background.
+
+### Uninstall (1 command)
+
+- **Windows:** `.\scripts\install_helper.ps1 -Uninstall`
+- **Linux / macOS:** `./scripts/install_helper.sh --uninstall`
+
+### Quick manual run (optional, no auto-start)
+
+```bash
+uv sync --extra helper
+uv run python scripts/local_helper.py --modal-url https://<your-app>.modal.run
+```
+
+### Security notes
+
+- Strictly binds to `127.0.0.1` (refuses `0.0.0.0` / LAN addresses).
+- Never uses `shell=True`; temporary media chunks are deleted immediately after forwarding.
+- Config and optional demo access code are stored with user-only permissions (`chmod 600` on Linux/macOS, `%LOCALAPPDATA%` on Windows).
+
+### Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `ffmpeg` not found | Install via `winget` / `apt` / `brew` above, then restart your terminal and re-run the installer. |
+| Port `8000` already in use | Stop the other process using `8000` (e.g. `local_mock` or another helper instance) and retry. |
+| Modal cold-start timeout | Container sleeps after `180 s` idle (`~24.1 s` wake time); click **Wake server** in the popup first. |
+| `DEMO_ACCESS_CODE` mismatch | Re-run the installer or manual command with the same access code configured on Modal. |
 
 ## Documentation (Vietnamese)
 

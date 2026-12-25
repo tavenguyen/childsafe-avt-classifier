@@ -61,6 +61,8 @@ class Settings(BaseSettings):
     max_negative_cache: int = 2_000
 
     max_request_body_bytes: int = 16_384
+    max_av_chunk_bytes: int = 2_097_152
+    max_tr_chunk_bytes: int = 1_048_576
     quorum_min_voters: int = 3
     session_ttl_sec: int = 300
     av_cache_ttl_sec: int = 3600

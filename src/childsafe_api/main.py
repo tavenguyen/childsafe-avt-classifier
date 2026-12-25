@@ -22,7 +22,7 @@ from childsafe_api.adapters.mock_engines import (
     MockTranscriptEngine,
 )
 from childsafe_api.adapters.url_checker import HybridUrlChecker
-from childsafe_api.api.v1.routers import av, health, prepare, session, transcript, url_check
+from childsafe_api.api.v1.routers import av, chunks, health, prepare, session, transcript, url_check
 from childsafe_api.core.config import Settings, get_settings
 from childsafe_api.core.errors import AppError, RateLimitExceededError
 from childsafe_api.core.logging_hygiene import configure_logging
@@ -61,14 +61,22 @@ class _BodyTooLargeError(Exception):
 class BodySizeLimitMiddleware:
     """Pure ASGI middleware enforcing max request body size on Content-Length and stream."""
 
-    def __init__(self, app: ASGIApp, max_body_bytes: int) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        max_body_bytes: int,
+        path_limits: dict[str, int] | None = None,
+    ) -> None:
         self.app = app
         self.max_body_bytes = max(1, max_body_bytes)
+        self.path_limits = {k: max(1, v) for k, v in (path_limits or {}).items()}
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+
+        effective_limit = self.path_limits.get(scope.get("path", ""), self.max_body_bytes)
 
         for header_name, header_value in scope.get("headers", ()):
             if header_name.lower() == b"content-length":
@@ -76,7 +84,7 @@ class BodySizeLimitMiddleware:
                     content_length = int(header_value.decode("latin-1").strip())
                 except ValueError:
                     break
-                if content_length > self.max_body_bytes:
+                if content_length > effective_limit:
                     await self._send_413(send)
                     return
                 break
@@ -91,7 +99,7 @@ class BodySizeLimitMiddleware:
             if message["type"] == "http.request":
                 chunk = message.get("body", b"")
                 bytes_received += len(chunk)
-                if bytes_received > self.max_body_bytes:
+                if bytes_received > effective_limit:
                     body_too_large = True
                     raise _BodyTooLargeError()
             return message
@@ -297,10 +305,17 @@ def create_app(
         allow_origins=_resolve_cors_origins(cfg),
         allow_credentials=False,
         allow_methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["Content-Type", "X-Demo-Code"],
+        allow_headers=["Content-Type", "X-Demo-Code", "X-ChildSafe-Meta"],
     )
     app.add_middleware(SecurityHeadersMiddleware)
-    app.add_middleware(BodySizeLimitMiddleware, max_body_bytes=cfg.max_request_body_bytes)
+    app.add_middleware(
+        BodySizeLimitMiddleware,
+        max_body_bytes=cfg.max_request_body_bytes,
+        path_limits={
+            "/api/v1/infer/av-chunk": cfg.max_av_chunk_bytes,
+            "/api/v1/infer/transcript-chunk": cfg.max_tr_chunk_bytes,
+        },
+    )
 
     @app.exception_handler(AppError)
     async def _handle_app_error(_request: Request, exc: AppError) -> JSONResponse:
@@ -342,6 +357,7 @@ def create_app(
     app.include_router(health.router)
     app.include_router(av.router)
     app.include_router(transcript.router)
+    app.include_router(chunks.router)
     app.include_router(prepare.router)
     app.include_router(url_check.router)
     app.include_router(session.router)

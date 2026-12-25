@@ -72,7 +72,7 @@ Cập nhật backend URL trong popup của extension:
   https://tavenguyen--childsafe-avt-backend-childsafebackend-web.us-east.modal.run
   ```
   Nếu tự deploy bản riêng, chạy `uv run modal deploy deploy/modal_app.py` (xem [deploy/modal_app.py](deploy/modal_app.py)).
-- **Chạy thử cục bộ:** đổi URL trong popup sang `http://127.0.0.1:8000` (hoặc `http://localhost:8000`).
+- **Chạy thử cục bộ / Local Helper:** đổi URL trong popup sang `http://127.0.0.1:8000` (hoặc `http://localhost:8000`). Xem mục [Local Helper Service (`127.0.0.1:8000`)](#local-helper-service-1270018000) để quét video YouTube bất kỳ bằng IP nhà.
 
 ### 3. Lưu ý Cold-Start
 
@@ -128,6 +128,58 @@ Các bộ test nằm tại [tests/api](tests/api), [tests/security](tests/securi
 ### Video demo dự phòng
 
 Video demo dự phòng (~2 phút): [TBD: add backup demo video URL after recording]
+
+## Local Helper Service (`127.0.0.1:8000`)
+
+Modal chạy trong datacenter tại Mỹ nên IP dùng chung thường bị YouTube chặn (`Sign in to confirm you're not a bot` / chặn theo vùng). Local Helper chạy ngầm tại `127.0.0.1:8000` bằng IP mạng nhà của bạn, chỉ cắt các đoạn rất nhỏ `2 s` AV (`~80–180 KB`) và `8 s` audio (`~256 KB`) rồi gửi lên GPU Modal — **tốn $0 proxy, không cần GPU tại máy**.
+
+### Cài đặt một lần (3 bước)
+
+1. **Cài `git`, `uv` và `ffmpeg`:**
+   - **Windows (PowerShell):** `winget install Git.Git Gyan.FFmpeg` và `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`
+   - **Ubuntu / Debian:** `sudo apt install git ffmpeg && curl -LsSf https://astral.sh/uv/install.sh | sh`
+   - **macOS:** `brew install git ffmpeg uv`
+
+2. **Clone repo và cài helper tự khởi động** (chạy ngầm khi đăng nhập, sau đó không cần mở terminal):
+   - **Windows PowerShell:**
+     ```powershell
+     .\scripts\install_helper.ps1 -ModalUrl https://<your-app>.modal.run
+     ```
+   - **Linux / macOS:**
+     ```bash
+     chmod +x scripts/install_helper.sh && ./scripts/install_helper.sh --modal-url https://<your-app>.modal.run
+     ```
+
+3. **Kết nối Chrome Extension:** mở `chrome://extensions` → **Load unpacked** `extension/` → mở Popup → đặt Backend URL thành **`http://127.0.0.1:8000`** → **Save** → **Wake server** (*Đánh thức server*).
+
+Từ lần sau, chỉ cần bật máy và mở YouTube — helper sẽ tự chạy ngầm.
+
+### Gỡ cài đặt (1 lệnh)
+
+- **Windows:** `.\scripts\install_helper.ps1 -Uninstall`
+- **Linux / macOS:** `./scripts/install_helper.sh --uninstall`
+
+### Chạy thủ công nhanh (tùy chọn, không tự khởi động)
+
+```bash
+uv sync --extra helper
+uv run python scripts/local_helper.py --modal-url https://<your-app>.modal.run
+```
+
+### Lưu ý bảo mật
+
+- Chỉ bind cứng vào `127.0.0.1` (từ chối `0.0.0.0` / địa chỉ LAN).
+- Không dùng `shell=True`; các chunk tạm được xóa ngay sau khi gửi lên Modal.
+- File cấu hình và mã truy cập demo (nếu có) chỉ cấp quyền cho user hiện tại (`chmod 600` trên Linux/macOS, `%LOCALAPPDATA%` trên Windows).
+
+### Xử lý sự cố thường gặp
+
+| Triệu chứng | Cách xử lý |
+|---|---|
+| Thiếu `ffmpeg` | Cài bằng `winget` / `apt` / `brew` ở bước 1, mở lại terminal rồi chạy lại installer. |
+| Cổng `8000` đang bận | Tắt tiến trình đang chiếm cổng `8000` (ví dụ `local_mock` hoặc helper khác) rồi thử lại. |
+| Modal cold-start timeout | Container ngủ sau `180 s` rảnh (thức dậy mất `~24.1 s`); bấm **Đánh thức server** trong Popup trước. |
+| Lệch `DEMO_ACCESS_CODE` | Chạy lại installer hoặc lệnh thủ công với đúng mã truy cập đã cấu hình trên Modal. |
 
 ## Tài liệu kỹ thuật
 

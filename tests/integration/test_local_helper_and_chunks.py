@@ -1,0 +1,726 @@
+"""Integration and security tests for Modal chunk endpoints and Local Helper service.
+
+All tests run with 0 GPU, 0 real network calls, and 0 real ffmpeg/yt-dlp execution.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import socket
+import sys
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import httpx
+import pytest
+from pydantic import SecretStr
+
+# Ensure scripts/local_helper.py is importable regardless of pytest rootdir settings.
+_SCRIPTS_DIR = Path(__file__).resolve().parents[2] / "scripts"
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+import local_helper  # noqa: E402
+from childsafe_api.adapters.mock_engines import MockAVEngine, MockTranscriptEngine  # noqa: E402
+from childsafe_api.core.config import Settings  # noqa: E402
+from childsafe_api.main import create_app  # noqa: E402
+from childsafe_api.schemas.av import AVInferResponse  # noqa: E402
+from childsafe_api.schemas.transcript import TranscriptInferResponse  # noqa: E402
+
+_VALID_MP4_BYTES = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00" * 64
+_VALID_WEBM_BYTES = b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01\x42\xf7\x81\x01" + b"\x00" * 64
+_VALID_WAV_BYTES = (
+    b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00"
+    b"\x80\x3e\x00\x00\x00\x7d\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00"
+)
+_FAKE_CDN_URL = "https://rr1---sn-test.googlevideo.com/videoplayback?id=abc123"
+
+
+def _make_settings(**overrides: Any) -> Settings:
+    defaults: dict[str, Any] = {
+        "env": "testing",
+        "mock_mode": True,
+        "demo_only_mode": False,
+        "demo_access_code": SecretStr(""),
+        "max_request_body_bytes": 16_384,
+        "max_av_chunk_bytes": 2_097_152,
+        "max_tr_chunk_bytes": 1_048_576,
+        "calibration_path": Path("does-not-exist-calibration.json"),
+        "demo_cache_dir": Path("does-not-exist-demo-cache"),
+    }
+    defaults.update(overrides)
+    return Settings(**defaults)
+
+
+def _encode_meta(payload: dict[str, Any]) -> str:
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii")
+
+
+def _av_meta(**overrides: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "session_id": str(uuid4()),
+        "source": "youtube",
+        "video_id": "dQw4w9WgXcQ",
+        "timestamp_sec": 4.0,
+        "window_sec": 2.0,
+        "priority": "normal",
+        "is_seek": False,
+        "is_ad": False,
+        "playback_rate": 1.0,
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _tr_meta(**overrides: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "session_id": str(uuid4()),
+        "source": "youtube",
+        "video_id": "dQw4w9WgXcQ",
+        "chunk_start_sec": 0.0,
+        "chunk_end_sec": 8.0,
+        "overlap_sec": 2.0,
+        "is_ad": False,
+    }
+    payload.update(overrides)
+    return payload
+
+
+class _FakeMediaDecoder:
+    """In-memory stub implementing the chunk decode methods used by chunks.py."""
+
+    def __init__(self) -> None:
+        self.av_calls = 0
+        self.tr_calls = 0
+
+    async def decode_uploaded_av_chunk(
+        self,
+        tmp_dir: Path,
+        chunk_path: Path,
+        *,
+        window_sec: float = 2.0,
+    ) -> tuple[bytes, bytes, bool]:
+        _ = (tmp_dir, chunk_path, window_sec)
+        self.av_calls += 1
+        rgb = b"\x00" * (16 * 224 * 224 * 3)
+        pcm = b"\x00" * 32_000
+        return rgb, pcm, True
+
+    async def decode_uploaded_audio_chunk(
+        self,
+        tmp_dir: Path,
+        chunk_path: Path,
+        *,
+        duration_sec: float = 8.0,
+    ) -> bytes:
+        _ = (tmp_dir, chunk_path, duration_sec)
+        self.tr_calls += 1
+        return b"\x00" * 32_000
+
+
+def _fake_public_dns(_host: str, port: int) -> list[Any]:
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("142.250.190.14", port))]
+
+
+# ---------------------------------------------------------------------------
+# 1. BodySizeLimitMiddleware per-path caps
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_body_size_limit_regular_json_rejects_over_16kb() -> None:
+    app = create_app(_make_settings(), media_decoder=_FakeMediaDecoder())
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client,
+    ):
+        oversized = b'{"url":"https://example.com/' + b"a" * 17_000 + b'"}'
+        resp = await client.post(
+            "/api/v1/url/check",
+            content=oversized,
+            headers={"Content-Type": "application/json"},
+        )
+        assert resp.status_code == 413
+        assert resp.json()["error_code"] == "PAYLOAD_TOO_LARGE"
+
+
+@pytest.mark.asyncio
+async def test_body_size_limit_av_chunk_allows_up_to_2mb_and_rejects_over() -> None:
+    decoder = _FakeMediaDecoder()
+    app = create_app(
+        _make_settings(),
+        av_engine=MockAVEngine(),
+        media_decoder=decoder,
+    )
+    meta_header = _encode_meta(_av_meta())
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client,
+    ):
+        # Exactly 2 MB (max_av_chunk_bytes) is allowed.
+        exact_2mb = _VALID_MP4_BYTES + b"\x00" * (2_097_152 - len(_VALID_MP4_BYTES))
+        resp_ok = await client.post(
+            "/api/v1/infer/av-chunk",
+            content=exact_2mb,
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-ChildSafe-Meta": meta_header,
+            },
+        )
+        assert resp_ok.status_code == 200
+
+        # 2 MB + 1 byte is rejected with 413.
+        over_2mb = exact_2mb + b"\x00"
+        resp_413 = await client.post(
+            "/api/v1/infer/av-chunk",
+            content=over_2mb,
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-ChildSafe-Meta": meta_header,
+            },
+        )
+        assert resp_413.status_code == 413
+        assert resp_413.json()["error_code"] == "PAYLOAD_TOO_LARGE"
+
+
+@pytest.mark.asyncio
+async def test_body_size_limit_transcript_chunk_rejects_over_1mb() -> None:
+    app = create_app(
+        _make_settings(),
+        transcript_engine=MockTranscriptEngine(),
+        media_decoder=_FakeMediaDecoder(),
+    )
+    meta_header = _encode_meta(_tr_meta())
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client,
+    ):
+        over_1mb = _VALID_WAV_BYTES + b"\x00" * (1_048_576 - len(_VALID_WAV_BYTES) + 1)
+        resp = await client.post(
+            "/api/v1/infer/transcript-chunk",
+            content=over_1mb,
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-ChildSafe-Meta": meta_header,
+            },
+        )
+        assert resp.status_code == 413
+        assert resp.json()["error_code"] == "PAYLOAD_TOO_LARGE"
+
+
+# ---------------------------------------------------------------------------
+# 2. Modal chunk endpoints (/api/v1/infer/av-chunk & /api/v1/infer/transcript-chunk)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("endpoint", "body", "meta"),
+    [
+        ("/api/v1/infer/av-chunk", _VALID_MP4_BYTES, _av_meta()),
+        ("/api/v1/infer/transcript-chunk", _VALID_WAV_BYTES, _tr_meta()),
+    ],
+)
+async def test_chunk_endpoints_require_demo_code_when_configured(
+    endpoint: str,
+    body: bytes,
+    meta: dict[str, Any],
+) -> None:
+    app = create_app(
+        _make_settings(demo_access_code=SecretStr("secret-demo-code")),
+        av_engine=MockAVEngine(),
+        transcript_engine=MockTranscriptEngine(),
+        media_decoder=_FakeMediaDecoder(),
+    )
+    base_headers = {
+        "Content-Type": "application/octet-stream",
+        "X-ChildSafe-Meta": _encode_meta(meta),
+    }
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client,
+    ):
+        resp_missing = await client.post(endpoint, content=body, headers=base_headers)
+        assert resp_missing.status_code == 403
+        assert resp_missing.json()["error_code"] == "INVALID_DEMO_CODE"
+
+        resp_wrong = await client.post(
+            endpoint,
+            content=body,
+            headers={**base_headers, "X-Demo-Code": "wrong-code"},
+        )
+        assert resp_wrong.status_code == 403
+        assert resp_wrong.json()["error_code"] == "INVALID_DEMO_CODE"
+
+        resp_ok = await client.post(
+            endpoint,
+            content=body,
+            headers={**base_headers, "X-Demo-Code": "secret-demo-code"},
+        )
+        assert resp_ok.status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_header",
+    [
+        None,
+        "",
+        "not!valid!base64url",
+        base64.urlsafe_b64encode(b"not-json").decode("ascii"),
+        base64.urlsafe_b64encode(b"[1,2,3]").decode("ascii"),
+        "a" * 4097,
+    ],
+)
+async def test_chunk_endpoints_reject_missing_malformed_or_oversized_meta_header(
+    bad_header: str | None,
+) -> None:
+    decoder = _FakeMediaDecoder()
+    app = create_app(_make_settings(), media_decoder=decoder)
+    headers = {"Content-Type": "application/octet-stream"}
+    if bad_header is not None:
+        headers["X-ChildSafe-Meta"] = bad_header
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client,
+    ):
+        resp_av = await client.post(
+            "/api/v1/infer/av-chunk",
+            content=_VALID_MP4_BYTES,
+            headers=headers,
+        )
+        resp_tr = await client.post(
+            "/api/v1/infer/transcript-chunk",
+            content=_VALID_WAV_BYTES,
+            headers=headers,
+        )
+        assert resp_av.status_code == 422
+        assert resp_av.json()["error_code"] == "VALIDATION_ERROR"
+        assert resp_tr.status_code == 422
+        assert resp_tr.json()["error_code"] == "VALIDATION_ERROR"
+        assert decoder.av_calls == 0
+        assert decoder.tr_calls == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_meta",
+    [
+        _av_meta(video_id="short"),
+        _av_meta(window_sec=3.0),
+    ],
+)
+async def test_av_chunk_rejects_invalid_metadata_fields(bad_meta: dict[str, Any]) -> None:
+    decoder = _FakeMediaDecoder()
+    app = create_app(_make_settings(), media_decoder=decoder)
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client,
+    ):
+        resp = await client.post(
+            "/api/v1/infer/av-chunk",
+            content=_VALID_MP4_BYTES,
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-ChildSafe-Meta": _encode_meta(bad_meta),
+            },
+        )
+        assert resp.status_code == 422
+        assert resp.json()["error_code"] == "VALIDATION_ERROR"
+        assert decoder.av_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_chunk_endpoints_reject_empty_body() -> None:
+    decoder = _FakeMediaDecoder()
+    app = create_app(_make_settings(), media_decoder=decoder)
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client,
+    ):
+        resp_av = await client.post(
+            "/api/v1/infer/av-chunk",
+            content=b"",
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-ChildSafe-Meta": _encode_meta(_av_meta()),
+            },
+        )
+        resp_tr = await client.post(
+            "/api/v1/infer/transcript-chunk",
+            content=b"",
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-ChildSafe-Meta": _encode_meta(_tr_meta()),
+            },
+        )
+        assert resp_av.status_code == 400
+        assert resp_av.json()["error_code"] == "EMPTY_CHUNK"
+        assert resp_tr.status_code == 400
+        assert resp_tr.json()["error_code"] == "EMPTY_CHUNK"
+        assert decoder.av_calls == 0
+        assert decoder.tr_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_chunk_endpoints_reject_invalid_magic_bytes_without_calling_decoder() -> None:
+    decoder = _FakeMediaDecoder()
+    app = create_app(_make_settings(), media_decoder=decoder)
+    garbage = b"NOT_A_MEDIA_FILE" * 8
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client,
+    ):
+        resp_av = await client.post(
+            "/api/v1/infer/av-chunk",
+            content=garbage,
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-ChildSafe-Meta": _encode_meta(_av_meta()),
+            },
+        )
+        resp_tr = await client.post(
+            "/api/v1/infer/transcript-chunk",
+            content=garbage,
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-ChildSafe-Meta": _encode_meta(_tr_meta()),
+            },
+        )
+        assert resp_av.status_code == 400
+        assert resp_av.json()["error_code"] == "INVALID_MEDIA_FORMAT"
+        assert resp_tr.status_code == 400
+        assert resp_tr.json()["error_code"] == "INVALID_MEDIA_FORMAT"
+        assert decoder.av_calls == 0
+        assert decoder.tr_calls == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("av_payload", [_VALID_MP4_BYTES, _VALID_WEBM_BYTES])
+async def test_valid_chunks_succeed_even_with_demo_only_mode_true(av_payload: bytes) -> None:
+    decoder = _FakeMediaDecoder()
+    app = create_app(
+        _make_settings(demo_only_mode=True),
+        av_engine=MockAVEngine(),
+        transcript_engine=MockTranscriptEngine(),
+        media_decoder=decoder,
+    )
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client,
+    ):
+        av_resp = await client.post(
+            "/api/v1/infer/av-chunk",
+            content=av_payload,
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-ChildSafe-Meta": _encode_meta(_av_meta()),
+            },
+        )
+        assert av_resp.status_code == 200
+        parsed_av = AVInferResponse.model_validate(av_resp.json())
+        assert parsed_av.video_id == "dQw4w9WgXcQ"
+        assert decoder.av_calls == 1
+
+        tr_resp = await client.post(
+            "/api/v1/infer/transcript-chunk",
+            content=_VALID_WAV_BYTES,
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-ChildSafe-Meta": _encode_meta(_tr_meta()),
+            },
+        )
+        assert tr_resp.status_code == 200
+        parsed_tr = TranscriptInferResponse.model_validate(tr_resp.json())
+        assert parsed_tr.video_id == "dQw4w9WgXcQ"
+        assert decoder.tr_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_chunk_endpoints_return_503_when_media_decoder_unavailable() -> None:
+    app = create_app(
+        _make_settings(),
+        av_engine=MockAVEngine(),
+        transcript_engine=MockTranscriptEngine(),
+        media_decoder=None,
+    )
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client,
+    ):
+        resp_av = await client.post(
+            "/api/v1/infer/av-chunk",
+            content=_VALID_MP4_BYTES,
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-ChildSafe-Meta": _encode_meta(_av_meta()),
+            },
+        )
+        resp_tr = await client.post(
+            "/api/v1/infer/transcript-chunk",
+            content=_VALID_WAV_BYTES,
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-ChildSafe-Meta": _encode_meta(_tr_meta()),
+            },
+        )
+        assert resp_av.status_code == 503
+        assert resp_av.json()["error_code"] == "MEDIA_DECODER_UNAVAILABLE"
+        assert resp_tr.status_code == 503
+        assert resp_tr.json()["error_code"] == "MEDIA_DECODER_UNAVAILABLE"
+
+
+# ---------------------------------------------------------------------------
+# 3. Local Helper (scripts/local_helper.py)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "::1", "[::1]"])
+def test_validate_loopback_host_accepts_loopback(host: str) -> None:
+    assert local_helper.validate_loopback_host(host) in {"127.0.0.1", "localhost", "::1"}
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "192.168.1.10", "example.com"])  # noqa: S104
+def test_validate_loopback_host_rejects_non_loopback(host: str) -> None:
+    with pytest.raises(ValueError, match="non-loopback"):
+        local_helper.validate_loopback_host(host)
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected"),
+    [
+        ("https://demo.modal.run", "https://demo.modal.run"),
+        ("https://abc.trycloudflare.com", "https://abc.trycloudflare.com"),
+        ("http://127.0.0.1:8000", "http://127.0.0.1:8000"),
+    ],
+)
+def test_validate_modal_url_accepts_allowed_urls(raw_url: str, expected: str) -> None:
+    assert local_helper.validate_modal_url(raw_url) == expected
+
+
+@pytest.mark.parametrize(
+    "raw_url",
+    [
+        "http://evil.com",
+        "https://user:pass@demo.modal.run",
+        "https://demo.modal.run/extra",
+    ],
+)
+def test_validate_modal_url_rejects_unsafe_urls(raw_url: str) -> None:
+    with pytest.raises(ValueError):
+        local_helper.validate_modal_url(raw_url)
+
+
+def test_build_ffmpeg_commands_are_hardened_list_argv() -> None:
+    av_cmd = local_helper.build_av_chunk_ffmpeg_cmd(
+        _FAKE_CDN_URL,
+        start_sec=6.0,
+        out_path="out.mp4",
+        duration_sec=2.0,
+    )
+    assert isinstance(av_cmd, list)
+    assert av_cmd[av_cmd.index("-protocol_whitelist") + 1] == "https,tls,tcp"
+    assert av_cmd[av_cmd.index("-tls_verify") + 1] == "1"
+    assert av_cmd[av_cmd.index("-reconnect") + 1] == "0"
+    assert av_cmd[av_cmd.index("-t") + 1] == "2.000"
+    assert all(not any(ch in arg for ch in (";", "|", "`")) for arg in av_cmd)
+
+    tr_cmd = local_helper.build_tr_chunk_ffmpeg_cmd(
+        _FAKE_CDN_URL,
+        start_sec=0.0,
+        end_sec=25.0,  # should be clamped to 10.000
+        out_path="out.wav",
+    )
+    assert isinstance(tr_cmd, list)
+    assert tr_cmd[tr_cmd.index("-protocol_whitelist") + 1] == "https,tls,tcp"
+    assert tr_cmd[tr_cmd.index("-tls_verify") + 1] == "1"
+    assert tr_cmd[tr_cmd.index("-reconnect") + 1] == "0"
+    assert tr_cmd[tr_cmd.index("-t") + 1] == "10.000"
+    assert all(not any(ch in arg for ch in (";", "|", "`")) for arg in tr_cmd)
+
+
+@pytest.mark.asyncio
+async def test_local_helper_rejects_non_loopback_host_header() -> None:
+    transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={"status": "ok"}))
+    app = local_helper.create_helper_app("https://demo.modal.run", transport=transport)
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8000",
+        ) as client,
+    ):
+        resp = await client.get("/healthz", headers={"Host": "evil.example.com"})
+        assert resp.status_code == 403
+        assert resp.json()["error_code"] == "FORBIDDEN_HOST"
+
+
+@pytest.mark.asyncio
+async def test_local_helper_healthz_and_readyz_proxy() -> None:
+    seen_headers: list[httpx.Headers] = []
+
+    def _mock_modal(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(request.headers)
+        if request.url.path == "/readyz":
+            return httpx.Response(200, json={"status": "ready", "av": True, "transcript": True})
+        return httpx.Response(404, json={"error_code": "NOT_FOUND"})
+
+    app = local_helper.create_helper_app(
+        "https://demo.modal.run",
+        demo_code="helper-demo-secret",
+        transport=httpx.MockTransport(_mock_modal),
+    )
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8000",
+        ) as client,
+    ):
+        health_resp = await client.get("/healthz")
+        assert health_resp.status_code == 200
+        assert health_resp.json() == {"status": "ok", "mode": "local_helper"}
+
+        ready_resp = await client.get("/readyz")
+        assert ready_resp.status_code == 200
+        assert ready_resp.json() == {"status": "ready", "av": True, "transcript": True}
+        assert len(seen_headers) == 1
+        assert seen_headers[0].get("x-demo-code") == "helper-demo-secret"
+
+
+@pytest.mark.asyncio
+async def test_local_helper_forwards_av_and_transcript_chunks_transparently(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_requests: list[tuple[str, bytes, dict[str, str]]] = []
+    expected_av = {"source": "youtube", "video_id": "dQw4w9WgXcQ", "action": "allow", "ok": True}
+    expected_tr = {"source": "youtube", "video_id": "dQw4w9WgXcQ", "action": "allow", "ok": True}
+
+    def _mock_modal(request: httpx.Request) -> httpx.Response:
+        captured_requests.append(
+            (
+                request.url.path,
+                request.content,
+                {k.lower(): v for k, v in request.headers.items()},
+            )
+        )
+        if request.url.path == "/api/v1/infer/av-chunk":
+            return httpx.Response(200, json=expected_av)
+        if request.url.path == "/api/v1/infer/transcript-chunk":
+            return httpx.Response(200, json=expected_tr)
+        return httpx.Response(404)
+
+    def _fake_ytdlp(watch_url: str, timeout_sec: float) -> dict[str, Any]:
+        _ = (watch_url, timeout_sec)
+        return {
+            "is_live": False,
+            "age_limit": 0,
+            "duration": 120,
+            "url": _FAKE_CDN_URL,
+        }
+
+    async def _fake_ffmpeg(
+        cmd: list[str],
+        out_path: Path,
+        *,
+        max_bytes: int,
+        timeout_sec: float,
+    ) -> bytes:
+        _ = (out_path, max_bytes, timeout_sec)
+        return _VALID_WAV_BYTES if "wav" in cmd else _VALID_MP4_BYTES
+
+    monkeypatch.setattr(local_helper, "_extract_ytdlp_info_sync", _fake_ytdlp)
+    monkeypatch.setattr(local_helper, "_run_ffmpeg_to_bytes", _fake_ffmpeg)
+
+    app = local_helper.create_helper_app(
+        "https://demo.modal.run",
+        demo_code="forward-secret-123",
+        transport=httpx.MockTransport(_mock_modal),
+        dns_resolver=_fake_public_dns,
+    )
+
+    av_payload = _av_meta()
+    tr_payload = _tr_meta()
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8000",
+        ) as client,
+    ):
+        av_resp = await client.post("/api/v1/infer/av", json=av_payload)
+        assert av_resp.status_code == 200
+        assert av_resp.json() == expected_av
+
+        tr_resp = await client.post("/api/v1/infer/transcript", json=tr_payload)
+        assert tr_resp.status_code == 200
+        assert tr_resp.json() == expected_tr
+
+    assert len(captured_requests) == 2
+
+    av_path, av_body, av_headers = captured_requests[0]
+    assert av_path == "/api/v1/infer/av-chunk"
+    assert av_body == _VALID_MP4_BYTES
+    assert av_headers["x-demo-code"] == "forward-secret-123"
+    assert av_headers["content-type"] == "application/octet-stream"
+    decoded_av_meta = json.loads(
+        base64.urlsafe_b64decode(av_headers["x-childsafe-meta"] + "===")
+    )
+    assert decoded_av_meta["video_id"] == av_payload["video_id"]
+    assert decoded_av_meta["session_id"] == av_payload["session_id"]
+
+    tr_path, tr_body, tr_headers = captured_requests[1]
+    assert tr_path == "/api/v1/infer/transcript-chunk"
+    assert tr_body == _VALID_WAV_BYTES
+    assert tr_headers["x-demo-code"] == "forward-secret-123"
+    assert tr_headers["content-type"] == "application/octet-stream"
+    decoded_tr_meta = json.loads(
+        base64.urlsafe_b64decode(tr_headers["x-childsafe-meta"] + "===")
+    )
+    assert decoded_tr_meta["video_id"] == tr_payload["video_id"]
+    assert decoded_tr_meta["session_id"] == tr_payload["session_id"]

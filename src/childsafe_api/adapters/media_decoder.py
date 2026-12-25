@@ -403,3 +403,92 @@ class FfmpegMediaDecoder:
             dns_resolver=self._dns_resolver,
         )
         return await self._run_ffmpeg(audio_cmd)
+
+    async def decode_uploaded_av_chunk(
+        self,
+        chunk_dir: Path,
+        chunk_path: Path,
+        window_sec: float = 2.0,
+    ) -> tuple[bytes, bytes, bool]:
+        """Decode an uploaded local AV chunk strictly confined to ``chunk_dir``.
+
+        Returns ``(frames_rgb24, pcm_f32le, audio_valid)`` with duration capped at 3.0 s.
+        """
+        if not math.isfinite(window_sec) or window_sec <= 0.0:
+            raise UnsafeUrlError("window_sec must be finite and positive")
+        safe_duration = min(float(window_sec), 3.0)
+        validated_path = safe_resolve_under_dir(chunk_dir, chunk_path, allow_base=False)
+        if not validated_path.is_file():
+            raise UnsafeUrlError("Uploaded AV chunk does not exist or is not a file")
+
+        video_cmd = build_ffmpeg_cmd(
+            str(validated_path),
+            is_local=True,
+            start_sec=0.0,
+            duration_sec=safe_duration,
+            output_mode="video",
+            demo_cache_dir=chunk_dir,
+            num_frames=NUM_AV_FRAMES,
+            ffmpeg_bin=self._ffmpeg_bin,
+            dns_resolver=self._dns_resolver,
+        )
+        raw_frames = await self._run_ffmpeg(video_cmd)
+        frames = _pad_or_trim_frames(raw_frames, num_frames=NUM_AV_FRAMES)
+        if not frames:
+            raise AppError(
+                "FFmpeg produced zero video frames",
+                error_code="MEDIA_DECODE_EMPTY",
+                status_code=502,
+            )
+
+        audio_valid = False
+        pcm_bytes = _zero_pcm(safe_duration)
+        try:
+            audio_cmd = build_ffmpeg_cmd(
+                str(validated_path),
+                is_local=True,
+                start_sec=0.0,
+                duration_sec=safe_duration,
+                output_mode="audio",
+                demo_cache_dir=chunk_dir,
+                ffmpeg_bin=self._ffmpeg_bin,
+                dns_resolver=self._dns_resolver,
+            )
+            decoded_pcm = await self._run_ffmpeg(audio_cmd)
+            if decoded_pcm:
+                pcm_bytes = decoded_pcm
+                audio_valid = True
+        except AppError:
+            audio_valid = False
+            pcm_bytes = _zero_pcm(safe_duration)
+
+        return frames, pcm_bytes, audio_valid
+
+    async def decode_uploaded_audio_chunk(
+        self,
+        chunk_dir: Path,
+        chunk_path: Path,
+        duration_sec: float = 8.0,
+    ) -> bytes:
+        """Decode an uploaded local audio chunk strictly confined to ``chunk_dir``.
+
+        Returns 16 kHz mono f32le PCM bytes with duration capped at 10.0 s.
+        """
+        if not math.isfinite(duration_sec) or duration_sec <= 0.0:
+            raise UnsafeUrlError("duration_sec must be finite and positive")
+        safe_duration = min(float(duration_sec), 10.0)
+        validated_path = safe_resolve_under_dir(chunk_dir, chunk_path, allow_base=False)
+        if not validated_path.is_file():
+            raise UnsafeUrlError("Uploaded audio chunk does not exist or is not a file")
+
+        audio_cmd = build_ffmpeg_cmd(
+            str(validated_path),
+            is_local=True,
+            start_sec=0.0,
+            duration_sec=safe_duration,
+            output_mode="audio",
+            demo_cache_dir=chunk_dir,
+            ffmpeg_bin=self._ffmpeg_bin,
+            dns_resolver=self._dns_resolver,
+        )
+        return await self._run_ffmpeg(audio_cmd)

@@ -195,11 +195,17 @@ class AVOrchestrator:
         self,
         req: AVInferRequest,
         client_ip: str,
+        *,
+        predecoded_av: tuple[bytes, bytes, bool] | None = None,
     ) -> AVInferResponse:
         """Run causal Audio-Visual moderation for a single quantized window."""
         t0 = time.perf_counter()
 
-        if self._settings.demo_only_mode and not self._demo_cache.has_video(req.video_id):
+        if (
+            predecoded_av is None
+            and self._settings.demo_only_mode
+            and not self._demo_cache.has_video(req.video_id)
+        ):
             raise DemoOnlyRestrictedError()
 
         duration_key = f"{req.source}:{req.video_id}"
@@ -269,7 +275,7 @@ class AVOrchestrator:
             if recheck is not None:
                 return {**recheck, "_cache_hit": True}
 
-            if self._demo_cache.has_video(req.video_id):
+            if predecoded_av is None and self._demo_cache.has_video(req.video_id):
                 demo_payload = self._demo_cache.get_av_window(req.video_id, window_idx)
                 if demo_payload is not None:
                     normalized = self._normalize_demo_payload(demo_payload)
@@ -300,7 +306,12 @@ class AVOrchestrator:
                 "audio_lang": req.audio_lang,
                 "history": history,
             }
-            if self._media_decoder is not None:
+            if predecoded_av is not None:
+                rgb_bytes, pcm_bytes, audio_valid = predecoded_av
+                item["rgb_bytes"] = rgb_bytes
+                item["pcm_bytes"] = pcm_bytes
+                item["audio_valid"] = audio_valid
+            elif self._media_decoder is not None:
                 rgb_bytes, pcm_bytes, audio_valid = await self._media_decoder.decode_av_window(
                     session_id,
                     req.source,

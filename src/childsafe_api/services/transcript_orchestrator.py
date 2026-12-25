@@ -66,6 +66,8 @@ class TranscriptOrchestrator:
         self,
         req: TranscriptInferRequest,
         client_ip: str,
+        *,
+        predecoded_pcm: bytes | None = None,
     ) -> TranscriptInferResponse:
         """Run transcript moderation for a single audio chunk."""
         _ = client_ip
@@ -74,7 +76,11 @@ class TranscriptOrchestrator:
         if not self._transcript_engine.is_ready:
             raise TranscriptWarmingUpError()
 
-        if self._settings.demo_only_mode and not self._demo_cache.has_video(req.video_id):
+        if (
+            predecoded_pcm is None
+            and self._settings.demo_only_mode
+            and not self._demo_cache.has_video(req.video_id)
+        ):
             raise DemoOnlyRestrictedError()
 
         chunk_idx = quantize_chunk_idx(req.chunk_start_sec, stride_sec=_TR_STRIDE_SEC)
@@ -99,7 +105,7 @@ class TranscriptOrchestrator:
             if recheck is not None:
                 return recheck
 
-            if self._demo_cache.has_video(req.video_id):
+            if predecoded_pcm is None and self._demo_cache.has_video(req.video_id):
                 demo_chunk = self._demo_cache.get_transcript_chunk(req.video_id, chunk_idx)
                 if demo_chunk is not None:
                     normalized = {
@@ -120,7 +126,9 @@ class TranscriptOrchestrator:
                     return normalized
 
             pcm_bytes = b""
-            if self._media_decoder is not None:
+            if predecoded_pcm is not None:
+                pcm_bytes = predecoded_pcm
+            elif self._media_decoder is not None:
                 pcm_bytes = await self._media_decoder.decode_audio_chunk(
                     str(req.session_id),
                     req.source,
