@@ -15,13 +15,24 @@
     nsfw: "Phát hiện nội dung nhạy cảm (18+).",
   });
 
-  const SPECIAL_NOTICE_MESSAGES = Object.freeze({
-    YOUTUBE_BOT_BLOCKED:
-      "YouTube đang chặn IP máy chủ đám mây. Vui lòng thử video mẫu trong Demo Pack hoặc chuyển sang Colab Tunnel trong Popup.",
-    UNSUPPORTED_LIVESTREAM:
-      "Video trực tiếp (Livestream) chưa được hỗ trợ bảo vệ thời gian thực.",
-    DEMO_ONLY_RESTRICTED:
-      "Máy chủ đang bật chế độ DEMO_ONLY_MODE. Chỉ các video trong Demo Pack được phép phát.",
+  const SPECIAL_NOTICE_MAP = Object.freeze({
+    YOUTUBE_BOT_BLOCKED: {
+      key: "bot_blocked",
+      title: "Chặn tải video YouTube",
+      subtitle:
+        "YouTube đang chặn IP máy chủ đám mây nên chưa thể tải video để kiểm duyệt. Vui lòng thử video mẫu hoặc chuyển sang Colab Tunnel.",
+    },
+    UNSUPPORTED_LIVESTREAM: {
+      key: "livestream",
+      title: "Không hỗ trợ Livestream",
+      subtitle: "Video phát trực tiếp chưa thể kiểm tra trước toàn bộ nội dung.",
+    },
+    DEMO_ONLY_RESTRICTED: {
+      key: "demo_only",
+      title: "Chặn tải video YouTube",
+      subtitle:
+        "Chế độ Demo chỉ phân tích các video đã có sẵn trên máy chủ đám mây.",
+    },
   });
 
   const overlay =
@@ -84,12 +95,24 @@
 
     if (state.phase === "notice") {
       const code = state.error_code || "";
-      const message =
-        SPECIAL_NOTICE_MESSAGES[code] ||
-        state.message ||
-        "Không thể phân tích video này lúc này.";
+      const mapped = Object.prototype.hasOwnProperty.call(SPECIAL_NOTICE_MAP, code)
+        ? SPECIAL_NOTICE_MAP[code]
+        : null;
+      const title = mapped ? mapped.title : "Thông báo kiểm duyệt";
+      const subtitle = mapped
+        ? mapped.subtitle
+        : state.message || "Không thể phân tích video này lúc này.";
       safeCall(beepController, "stopImmediate");
-      safeCall(overlay, "showSafeCurtain", code || "Thông báo kiểm duyệt", message);
+      if (overlay && typeof overlay.showNotice === "function") {
+        safeCall(overlay, "showNotice", {
+          key: mapped ? mapped.key : undefined,
+          title,
+          subtitle,
+          code,
+        });
+      } else {
+        safeCall(overlay, "showSafeCurtain", title, subtitle);
+      }
       return;
     }
 

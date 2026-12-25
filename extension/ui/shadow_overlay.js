@@ -28,16 +28,18 @@
       subtitle: "Tạm dừng video để đảm bảo an toàn khi mất kết nối."
     },
     bot_blocked: {
-      title: "Không thể tự động kiểm tra video",
-      subtitle: "Nguồn video đang chặn truy cập phân tích (bot-blocked). Đã tạm che để bảo vệ trẻ."
+      title: "Chặn tải video YouTube",
+      subtitle:
+        "YouTube đang chặn IP máy chủ đám mây nên chưa thể tải video để kiểm duyệt. Vui lòng thử video mẫu hoặc chuyển sang Colab Tunnel."
     },
     livestream: {
-      title: "Không hỗ trợ kiểm duyệt livestream",
+      title: "Không hỗ trợ Livestream",
       subtitle: "Video phát trực tiếp chưa thể kiểm tra trước toàn bộ nội dung."
     },
     demo_only: {
-      title: "Chế độ Demo giới hạn",
-      subtitle: "Chỉ hỗ trợ các video đã được cấu hình trong phiên demo hiện tại."
+      title: "Chặn tải video YouTube",
+      subtitle:
+        "Chế độ Demo chỉ phân tích các video đã có sẵn trên máy chủ đám mây."
     }
   };
 
@@ -154,6 +156,34 @@
         color: #fca5a5;
         font-size: 24px;
         font-weight: 700;
+      }
+
+      .cs-notice-icon {
+        width: 48px;
+        height: 48px;
+        margin: 0 auto 16px;
+        border-radius: 50%;
+        background: rgba(245, 158, 11, 0.16);
+        border: 1px solid rgba(251, 191, 36, 0.55);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        color: #fcd34d;
+        font-size: 24px;
+        font-weight: 700;
+      }
+
+      .cs-notice-badge {
+        display: inline-block;
+        margin: 14px 0 4px;
+        padding: 4px 10px;
+        border-radius: 999px;
+        background: rgba(245, 158, 11, 0.18);
+        border: 1px solid rgba(251, 191, 36, 0.42);
+        color: #fde68a;
+        font-size: 11px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-weight: 600;
       }
 
       .cs-title {
@@ -285,10 +315,15 @@
       this._container = null;
       this._video = null;
 
-      this._mode = "idle"; // "idle" | "safe_curtain" | "hard_block"
+      this._mode = "idle"; // "idle" | "safe_curtain" | "notice" | "hard_block"
       this._curtainPayload = {
         title: SAFE_MESSAGES.checking.title,
         subtitle: SAFE_MESSAGES.checking.subtitle
+      };
+      this._noticePayload = {
+        title: SAFE_MESSAGES.bot_blocked.title,
+        subtitle: SAFE_MESSAGES.bot_blocked.subtitle,
+        code: ""
       };
       this._blockPayload = {
         title: "Video đã bị chặn để bảo vệ trẻ em",
@@ -300,8 +335,12 @@
       this._demoHudData = null;
 
       this._curtainEl = null;
+      this._curtainSpinnerEl = null;
+      this._curtainNoticeIconEl = null;
       this._curtainTitleEl = null;
       this._curtainSubEl = null;
+      this._curtainBadgeEl = null;
+      this._curtainActionsEl = null;
 
       this._blockEl = null;
       this._blockTitleEl = null;
@@ -323,7 +362,11 @@
     }
 
     isBlocking() {
-      return this._mode === "safe_curtain" || this._mode === "hard_block";
+      return (
+        this._mode === "safe_curtain" ||
+        this._mode === "notice" ||
+        this._mode === "hard_block"
+      );
     }
 
     getState() {
@@ -396,6 +439,38 @@
       this._render();
     }
 
+    showNotice(options) {
+      const opts =
+        options && typeof options === "object"
+          ? options
+          : typeof options === "string"
+            ? { key: options }
+            : {};
+      const preset =
+        typeof opts.key === "string" && Object.prototype.hasOwnProperty.call(SAFE_MESSAGES, opts.key)
+          ? SAFE_MESSAGES[opts.key]
+          : null;
+
+      this._noticePayload = {
+        title: opts.title
+          ? String(opts.title)
+          : preset
+            ? preset.title
+            : "Thông báo kiểm duyệt",
+        subtitle: opts.subtitle
+          ? String(opts.subtitle)
+          : preset
+            ? preset.subtitle
+            : "Không thể phân tích video này lúc này.",
+        code: opts.code ? String(opts.code) : ""
+      };
+
+      this._mode = "notice";
+      this.attach();
+      this._enforceVideoLock();
+      this._render();
+    }
+
     showHardBlock(options) {
       const opts =
         typeof options === "string"
@@ -462,16 +537,24 @@
       const shadow = host.attachShadow({ mode: "closed" });
       shadow.appendChild(buildStyles());
 
-      // Safe Curtain layer
+      // Safe Curtain & Notice layer
       const curtain = createEl("div", "cs-layer cs-curtain cs-hidden");
       const curtainCard = createEl("div", "cs-card");
       const spinner = createEl("div", "cs-spinner");
       spinner.setAttribute("aria-hidden", "true");
+      const noticeIcon = createEl("div", "cs-notice-icon cs-hidden", "!");
+      noticeIcon.setAttribute("aria-hidden", "true");
       const curtainTitle = createEl("h2", "cs-title");
       const curtainSub = createEl("p", "cs-subtitle");
+      const curtainBadge = createEl("div", "cs-notice-badge cs-hidden");
+      const curtainActions = this._buildNavActions();
+      curtainActions.classList.add("cs-hidden");
       curtainCard.appendChild(spinner);
+      curtainCard.appendChild(noticeIcon);
       curtainCard.appendChild(curtainTitle);
       curtainCard.appendChild(curtainSub);
+      curtainCard.appendChild(curtainBadge);
+      curtainCard.appendChild(curtainActions);
       curtain.appendChild(curtainCard);
 
       // Hard Block layer
@@ -482,6 +565,43 @@
       const blockTitle = createEl("h2", "cs-title");
       const blockSub = createEl("p", "cs-subtitle");
       const blockReason = createEl("div", "cs-reason-badge cs-hidden");
+      const actions = this._buildNavActions();
+      blockCard.appendChild(shield);
+      blockCard.appendChild(blockTitle);
+      blockCard.appendChild(blockSub);
+      blockCard.appendChild(blockReason);
+      blockCard.appendChild(actions);
+      block.appendChild(blockCard);
+
+      // Demo HUD layer (default OFF)
+      const hud = createEl("div", "cs-hud cs-hidden");
+      const hudTitle = createEl("div", "cs-hud-title", "ChildSafe Demo HUD");
+      const hudBody = createEl("div");
+      hud.appendChild(hudTitle);
+      hud.appendChild(hudBody);
+
+      shadow.appendChild(curtain);
+      shadow.appendChild(block);
+      shadow.appendChild(hud);
+
+      this._host = host;
+      this._shadow = shadow;
+      this._curtainEl = curtain;
+      this._curtainSpinnerEl = spinner;
+      this._curtainNoticeIconEl = noticeIcon;
+      this._curtainTitleEl = curtainTitle;
+      this._curtainSubEl = curtainSub;
+      this._curtainBadgeEl = curtainBadge;
+      this._curtainActionsEl = curtainActions;
+      this._blockEl = block;
+      this._blockTitleEl = blockTitle;
+      this._blockSubEl = blockSub;
+      this._blockReasonEl = blockReason;
+      this._hudEl = hud;
+      this._hudBodyEl = hudBody;
+    }
+
+    _buildNavActions() {
       const actions = createEl("div", "cs-actions");
 
       const backBtn = createEl("button", "cs-btn cs-btn-secondary", "Quay lại");
@@ -506,35 +626,7 @@
 
       actions.appendChild(backBtn);
       actions.appendChild(homeBtn);
-      blockCard.appendChild(shield);
-      blockCard.appendChild(blockTitle);
-      blockCard.appendChild(blockSub);
-      blockCard.appendChild(blockReason);
-      blockCard.appendChild(actions);
-      block.appendChild(blockCard);
-
-      // Demo HUD layer (default OFF)
-      const hud = createEl("div", "cs-hud cs-hidden");
-      const hudTitle = createEl("div", "cs-hud-title", "ChildSafe Demo HUD");
-      const hudBody = createEl("div");
-      hud.appendChild(hudTitle);
-      hud.appendChild(hudBody);
-
-      shadow.appendChild(curtain);
-      shadow.appendChild(block);
-      shadow.appendChild(hud);
-
-      this._host = host;
-      this._shadow = shadow;
-      this._curtainEl = curtain;
-      this._curtainTitleEl = curtainTitle;
-      this._curtainSubEl = curtainSub;
-      this._blockEl = block;
-      this._blockTitleEl = blockTitle;
-      this._blockSubEl = blockSub;
-      this._blockReasonEl = blockReason;
-      this._hudEl = hud;
-      this._hudBodyEl = hudBody;
+      return actions;
     }
 
     _enforceHostVisibility() {
@@ -560,14 +652,34 @@
       if (!this._shadow) return;
 
       const isCurtain = this._mode === "safe_curtain";
+      const isNotice = this._mode === "notice";
       const isBlock = this._mode === "hard_block";
 
-      this._curtainEl.classList.toggle("cs-hidden", !isCurtain);
+      this._curtainEl.classList.toggle("cs-hidden", !(isCurtain || isNotice));
       this._blockEl.classList.toggle("cs-hidden", !isBlock);
 
       if (isCurtain) {
+        this._curtainSpinnerEl.classList.remove("cs-hidden");
+        this._curtainNoticeIconEl.classList.add("cs-hidden");
+        this._curtainBadgeEl.classList.add("cs-hidden");
+        this._curtainActionsEl.classList.add("cs-hidden");
         this._curtainTitleEl.textContent = this._curtainPayload.title;
         this._curtainSubEl.textContent = this._curtainPayload.subtitle;
+      }
+
+      if (isNotice) {
+        this._curtainSpinnerEl.classList.add("cs-hidden");
+        this._curtainNoticeIconEl.classList.remove("cs-hidden");
+        this._curtainActionsEl.classList.remove("cs-hidden");
+        this._curtainTitleEl.textContent = this._noticePayload.title;
+        this._curtainSubEl.textContent = this._noticePayload.subtitle;
+        if (this._demoHudEnabled && this._noticePayload.code) {
+          this._curtainBadgeEl.textContent = this._noticePayload.code;
+          this._curtainBadgeEl.classList.remove("cs-hidden");
+        } else {
+          this._curtainBadgeEl.textContent = "";
+          this._curtainBadgeEl.classList.add("cs-hidden");
+        }
       }
 
       if (isBlock) {
