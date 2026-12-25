@@ -11,6 +11,8 @@ const DEFAULT_BACKEND_URL =
 const URL_CACHE_TTL_MS = 10 * 60 * 1000; // 10 min
 const URL_CACHE_PREFIX = "url_check:";
 const STATIC_RULESET_ID = "childsafe_static_blocklist";
+const OFFLINE_LONGTAIL_PATH = "rules/blocklist_longtail.txt";
+const POPUNDER_BLOCK_TTL_MS = 5_000; // 5 s popunder correlation window
 
 const TRUSTED_SKIP_DOMAINS = Object.freeze([
   "github.com",
@@ -50,6 +52,7 @@ const ALLOWED_MESSAGE_TYPES = new Set([
   "RESET_SESSION",
   "GET_VIDEO_STATUS",
   "ABORT_TAB",
+  "BLOCK_ADULT_PAGE",
 ]);
 
 /** @type {Map<number, Set<AbortController>>} */
@@ -60,6 +63,105 @@ const tabSessionIds = new Map();
 
 /** @type {Map<number, string>} */
 const tabVideoIds = new Map();
+
+/** @type {Map<number, number>} */
+const recentlyBlockedTabs = new Map();
+
+/** @type {Promise<Set<string>> | null} */
+let offlineLongtailPromise = null;
+
+/**
+ * Records a tab as blocked so immediate popunders spawned from it can be intercepted.
+ * @param {number | undefined} tabId
+ */
+function markTabBlocked(tabId) {
+  if (typeof tabId !== "number" || tabId < 0) return;
+  recentlyBlockedTabs.set(tabId, Date.now());
+}
+
+/**
+ * Checks whether a tab was blocked within POPUNDER_BLOCK_TTL_MS.
+ * @param {number | undefined} tabId
+ * @returns {boolean}
+ */
+function isTabRecentlyBlocked(tabId) {
+  if (typeof tabId !== "number" || tabId < 0) return false;
+  const blockedAt = recentlyBlockedTabs.get(tabId);
+  if (typeof blockedAt !== "number") return false;
+  if (Date.now() - blockedAt > POPUNDER_BLOCK_TTL_MS) {
+    recentlyBlockedTabs.delete(tabId);
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Redirects a tab to the extension's blocked.html page.
+ * @param {number} tabId
+ * @param {string} hostname
+ * @param {string} category
+ */
+async function redirectTabToBlocked(tabId, hostname, category) {
+  if (typeof tabId !== "number" || tabId < 0) return;
+  const redirectUrl =
+    chrome.runtime.getURL("blocked.html") +
+    "?domain=" +
+    encodeURIComponent(hostname || "unknown") +
+    "&category=" +
+    encodeURIComponent(category || "unsafe");
+  try {
+    await chrome.tabs.update(tabId, { url: redirectUrl });
+  } catch {
+    // Tab may already be closed.
+  }
+}
+
+/**
+ * Lazily loads rules/blocklist_longtail.txt once into a lowercase Set in RAM.
+ * Gracefully falls back to an empty Set if the file is missing or unreadable.
+ * @returns {Promise<Set<string>>}
+ */
+function loadOfflineLongtailSet() {
+  if (!offlineLongtailPromise) {
+    offlineLongtailPromise = (async () => {
+      const domainSet = new Set();
+      try {
+        const res = await fetch(chrome.runtime.getURL(OFFLINE_LONGTAIL_PATH));
+        if (!res.ok) return domainSet;
+        const text = await res.text();
+        const lines = text.split(/\r?\n/);
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i].trim().toLowerCase();
+          if (!line || line.startsWith("#")) continue;
+          domainSet.add(line);
+        }
+      } catch {
+        // File missing or unavailable; fall back to remote URL check.
+      }
+      return domainSet;
+    })();
+  }
+  return offlineLongtailPromise;
+}
+
+/**
+ * Suffix-matches a normalized hostname against the offline long-tail Set.
+ * Example: "a.b.example.com" checks "a.b.example.com", "b.example.com", "example.com".
+ * @param {string} hostname
+ * @param {Set<string>} domainSet
+ * @returns {boolean}
+ */
+function matchesOfflineLongtail(hostname, domainSet) {
+  if (!hostname || !domainSet || domainSet.size === 0) return false;
+  let candidate = hostname.toLowerCase();
+  while (candidate) {
+    if (domainSet.has(candidate)) return true;
+    const dotIdx = candidate.indexOf(".");
+    if (dotIdx === -1) break;
+    candidate = candidate.slice(dotIdx + 1);
+  }
+  return false;
+}
 
 /**
  * Validates and normalizes the configured Backend URL (SEC-5).
@@ -534,6 +636,26 @@ async function checkHostnameAndRedirect(hostname, tabId) {
   const settings = await getSettings();
   if (!settings.protectionEnabled) return;
 
+  // Offline Layer 2: check in-memory long-tail blocklist before any network call.
+  const offlineSet = await loadOfflineLongtailSet();
+  if (matchesOfflineLongtail(hostname, offlineSet)) {
+    markTabBlocked(tabId);
+    const offlineCacheKey = `${URL_CACHE_PREFIX}${hostname}`;
+    try {
+      await chrome.storage.session.set({
+        [offlineCacheKey]: {
+          blocked: true,
+          category: "adult_offline",
+          expiresAt: Date.now() + URL_CACHE_TTL_MS,
+        },
+      });
+    } catch {
+      // Ignore session storage quota errors.
+    }
+    await redirectTabToBlocked(tabId, hostname, "adult_offline");
+    return;
+  }
+
   const cacheKey = `${URL_CACHE_PREFIX}${hostname}`;
   let cached = null;
   try {
@@ -582,17 +704,8 @@ async function checkHostnameAndRedirect(hostname, tabId) {
   }
 
   if (blocked) {
-    const redirectUrl =
-      chrome.runtime.getURL("blocked.html") +
-      "?domain=" +
-      encodeURIComponent(hostname) +
-      "&category=" +
-      encodeURIComponent(category || "unsafe");
-    try {
-      await chrome.tabs.update(tabId, { url: redirectUrl });
-    } catch {
-      // Tab may already be closed.
-    }
+    markTabBlocked(tabId);
+    await redirectTabToBlocked(tabId, hostname, category || "unsafe");
   }
 }
 
@@ -692,10 +805,27 @@ chrome.webNavigation.onCommitted.addListener((details) => {
   });
 });
 
+if (chrome.webNavigation && chrome.webNavigation.onCreatedNavigationTarget) {
+  chrome.webNavigation.onCreatedNavigationTarget.addListener((details) => {
+    if (!isTabRecentlyBlocked(details.sourceTabId)) return;
+    let host = "unknown";
+    try {
+      if (typeof details.url === "string" && details.url) {
+        host = new URL(details.url).hostname.toLowerCase() || "unknown";
+      }
+    } catch {
+      host = "unknown";
+    }
+    markTabBlocked(details.tabId);
+    redirectTabToBlocked(details.tabId, host, "adult_popunder").catch(() => {});
+  });
+}
+
 chrome.tabs.onRemoved.addListener((tabId) => {
   sendTabClosedReset(tabId);
   abortTabRequests(tabId);
   tabSessionIds.delete(tabId);
+  recentlyBlockedTabs.delete(tabId);
 });
 
 // Keep static DNR ruleset aligned with protectionEnabled across SW init and changes.
@@ -942,6 +1072,51 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           tabId,
           maxRetries: 0,
         });
+      }
+
+      case "BLOCK_ADULT_PAGE": {
+        const settings = await getSettings();
+        if (!settings.protectionEnabled) {
+          return {
+            ok: true,
+            status: 200,
+            data: { blocked: false },
+            error_code: null,
+            detail: null,
+            aborted: false,
+            timed_out: false,
+          };
+        }
+
+        let domain =
+          typeof message.domain === "string" && message.domain.trim()
+            ? message.domain.trim().toLowerCase()
+            : "";
+        if (!domain && sender.tab && typeof sender.tab.url === "string") {
+          try {
+            domain = new URL(sender.tab.url).hostname.toLowerCase();
+          } catch {
+            domain = "";
+          }
+        }
+        if (!domain) {
+          domain = "unknown";
+        }
+
+        if (typeof tabId === "number" && tabId >= 0) {
+          markTabBlocked(tabId);
+          await redirectTabToBlocked(tabId, domain, "adult_heuristic");
+        }
+
+        return {
+          ok: true,
+          status: 200,
+          data: { blocked: true },
+          error_code: null,
+          detail: null,
+          aborted: false,
+          timed_out: false,
+        };
       }
 
       default:

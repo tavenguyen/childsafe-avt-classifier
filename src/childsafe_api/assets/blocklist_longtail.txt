@@ -1,6 +1,6 @@
 # ChildSafe long-tail overflow domain blocklist (domains beyond MV3 static rule cap)
 # Sources: StevenBlack/hosts (malware, porn, gambling)
-# Static cap: 29500 | Overflow count: 52956
+# Static cap: 29500 | Overflow count: 52969
 00000.uno
 00045040492.surf
 000free.us
@@ -24955,6 +24955,36 @@ porironoloru.net
 porirozekiru.net
 porngraph.com
 porno-tv.com
+pornsexphoto.net
+pornsexphotos.com
+pornsexspiele.com
+pornsexteen.net
+pornsextube.su
+pornsextube69.com
+pornsexvids.net
+pornsexwap.com
+pornsexxxer.com
+pornsexyoung.com
+pornsexysite.com
+pornshadow.com
+pornshare.biz
+pornsharia.com
+pornsharing.com
+pornsharp.com
+pornshat.com
+pornshd.com
+pornsheriff.com
+pornship.com
+pornshow.ai
+pornshui.com
+pornsia.com
+pornsintube.com
+pornsite.cc
+pornsite.me
+pornsite.name
+pornsite123.com
+pornsitebros.com
+pornsitechoice.com
 pornsitecorp.com
 pornsitelabs.com
 pornsiteoffers.com
@@ -28324,7 +28354,6 @@ redtube.bid
 redtube.blog
 redtube.charity
 redtube.co
-redtube.com
 redtube.com.br
 redtube.engineering
 redtube.estate
@@ -29520,7 +29549,6 @@ rpcollegevasai.co.in
 rpgmasterleague.com
 rphang.ac
 rphang.cc
-rphang.com
 rphang.dog
 rphang.lat
 rphang.me
@@ -29660,7 +29688,6 @@ rule34.si
 rule34.top
 rule34.us
 rule34.world
-rule34.xxx
 rule34.xyz
 rule34collection.com
 rule34comic.party
@@ -34667,7 +34694,6 @@ spankbang-porn.ru
 spankbang-xxx-videos.ru
 spankbang.asia
 spankbang.bond
-spankbang.com
 spankbang.hu
 spankbang.party
 spankbang.porn
@@ -35679,7 +35705,6 @@ stripcamfun.com
 stripchat-archiver.com
 stripchat-global.ru
 stripchat.app
-stripchat.com
 stripchat.global
 stripchat.life
 stripchat.me
@@ -36075,7 +36100,6 @@ superwebcams.com
 superxxxfree.com
 superzebra.pl
 superzooi.com
-supjav.com
 supjavhd.com
 supjavx.com
 supload.com
@@ -38800,7 +38824,6 @@ thicketsbyice.com
 thicknudes.com
 thicktube.com
 thiendia.club
-thiendia.com
 thiendia.uk
 thiendia.vip
 thiendia1.com
@@ -41492,7 +41515,6 @@ tube8.capital
 tube8.cfd
 tube8.christmas
 tube8.click
-tube8.com
 tube8.com.co
 tube8.directory
 tube8.email
@@ -42135,7 +42157,6 @@ txczvfr.bond
 txqfwkvy.shop
 txxx-com.ru
 txxx.asia
-txxx.com
 txxx.hu
 txxx.info
 txxx.name
@@ -44941,13 +44962,11 @@ vlxx.blue
 vlxx.buzz
 vlxx.bz
 vlxx.casa
-vlxx.cc
 vlxx.cfd
 vlxx.chat
 vlxx.city
 vlxx.club
 vlxx.coffee
-vlxx.com
 vlxx.com.mx
 vlxx.credit
 vlxx.day
@@ -44993,7 +45012,6 @@ vlxx.tech
 vlxx.tips
 vlxx.today
 vlxx.tube
-vlxx.tv
 vlxx.tw
 vlxx.uk
 vlxx.uno
@@ -47684,7 +47702,6 @@ xhamster-porno.net
 xhamster-sexfilme.com
 xhamster-teens.com
 xhamster.coffee
-xhamster.com
 xhamster.cyou
 xhamster.desi
 xhamster.estate
@@ -48409,7 +48426,6 @@ xnxx.club
 xnxx.cm
 xnxx.co
 xnxx.college
-xnxx.com
 xnxx.cyou
 xnxx.dance
 xnxx.de
@@ -49192,7 +49208,6 @@ xvideos.charity
 xvideos.christmas
 xvideos.click
 xvideos.club
-xvideos.com
 xvideos.com.br
 xvideos.coupons
 xvideos.de
@@ -49634,7 +49649,6 @@ xxvids.net
 xxvidsx.com
 xxvn.asia
 xxvn.cc
-xxvn.com
 xxvnapi.com
 xxvnurl.com
 xxx-18-hot.com
@@ -51834,7 +51848,6 @@ youporn-watch.com
 youporn-xxx-video.ru
 youporn.archi
 youporn.college
-youporn.com
 youporn.day
 youporn.expert
 youporn.faith

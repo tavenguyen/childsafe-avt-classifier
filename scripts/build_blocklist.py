@@ -26,6 +26,61 @@ DEFAULT_LONGTAIL_OUTPUT = REPO_ROOT / "src" / "childsafe_api" / "assets" / "bloc
 MAX_STATIC_RULES = 29_500
 FETCH_TIMEOUT_SECONDS = 30.0
 
+# High-traffic global and Vietnamese adult/popunder domains pinned to the front of Layer 1
+# so lexicographical sorting never pushes them into the overflow long-tail list.
+HIGH_PRIORITY_ADULT_SEED: tuple[str, ...] = (
+    "pornhub.com",
+    "xnxx.com",
+    "xvideos.com",
+    "xhamster.com",
+    "redtube.com",
+    "youporn.com",
+    "spankbang.com",
+    "eporner.com",
+    "beeg.com",
+    "txxx.com",
+    "tube8.com",
+    "hqporner.com",
+    "motherless.com",
+    "brazzers.com",
+    "stripchat.com",
+    "chaturbate.com",
+    "cam4.com",
+    "bongacams.com",
+    "livejasmin.com",
+    "onlyfans.com",
+    "rule34.xxx",
+    "nhentai.net",
+    "hanime.tv",
+    "hentaihaven.xxx",
+    "javhd.com",
+    "javmost.com",
+    "missav.com",
+    "jable.tv",
+    "supjav.com",
+    "vlxx.com",
+    "vlxx.tv",
+    "vlxx.cc",
+    "vlxx.pro",
+    "xnhau.org",
+    "xnhau.com",
+    "xnhau.net",
+    "rphang.phd",
+    "rphang.com",
+    "rphang.net",
+    "xxvn.com",
+    "phimsex.com",
+    "valleymate.site",
+    "thiendia.com",
+    "thiendia88.com",
+    "sextop1.com",
+    "phevailoz.com",
+    "dam69.com",
+    "cliphot.com",
+    "gaigoi.com",
+    "hentaivn.moe",
+)
+
 # Priority order matters when trimming above MAX_STATIC_RULES: porn -> gambling -> malware.
 STEVENBLACK_SOURCES: tuple[tuple[str, str], ...] = (
     (
@@ -275,13 +330,26 @@ def parse_hosts_text(text: str) -> list[str]:
     return domains
 
 
-def merge_by_priority(category_domains: Sequence[tuple[str, Iterable[str]]]) -> list[str]:
+def merge_by_priority(
+    category_domains: Sequence[tuple[str, Iterable[str]]],
+    seed_domains: Iterable[str] = (),
+) -> list[str]:
     """Deduplicate domains across categories while keeping category priority order.
 
-    Domains are sorted lexicographically within each category for deterministic output.
+    Validated, non-essential seed domains are placed first in their declared order
+    before category domains, which are sorted lexicographically within each category
+    for deterministic output.
     """
     seen: set[str] = set()
     ordered: list[str] = []
+
+    for raw_domain in seed_domains:
+        domain = raw_domain.strip().lower().rstrip(".")
+        if not is_valid_hostname(domain) or is_essential_domain(domain):
+            continue
+        if domain not in seen:
+            seen.add(domain)
+            ordered.append(domain)
 
     for _category, domains in category_domains:
         for domain in sorted(set(domains)):
@@ -415,7 +483,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     for category, domains in category_domains:
         print(f"Parsed {category}: {len(domains)} unique eTLD+1 domains")
 
-    merged = merge_by_priority(category_domains)
+    merged = merge_by_priority(category_domains, seed_domains=HIGH_PRIORITY_ADULT_SEED)
     static_domains = merged[:MAX_STATIC_RULES]
     longtail_domains = merged[MAX_STATIC_RULES:]
 
