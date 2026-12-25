@@ -1,6 +1,6 @@
 # ChildSafe long-tail overflow domain blocklist (domains beyond MV3 static rule cap)
 # Sources: StevenBlack/hosts (malware, porn, gambling)
-# Static cap: 29500 | Overflow count: 52960
+# Static cap: 29500 | Overflow count: 52956
 00000.uno
 00045040492.surf
 000free.us
@@ -7547,7 +7547,6 @@ cloudbet.com
 cloudbiggest.com
 cloudcap.ink
 cloudcrown.com
-cloudflareinsights.com
 cloudfpixel.top
 cloudguppy.com
 cloudmobi.net
@@ -11899,7 +11898,6 @@ fastgarantik-dk.pro
 fastgarantik.cc
 fastgarantik.com
 fastgarantik.pro
-fastly-insights.com
 fastnclick.com
 fastonlineusers.com
 fastpopunder.com
@@ -24957,8 +24955,6 @@ porironoloru.net
 porirozekiru.net
 porngraph.com
 porno-tv.com
-pornsitebros.com
-pornsitechoice.com
 pornsitecorp.com
 pornsitelabs.com
 pornsiteoffers.com

@@ -78,7 +78,7 @@ _LOCAL_BUF_MAX_VIDEOS = 3
 _LOCAL_BUF_MAX_FILE_BYTES = 45 * 1024 * 1024  # 45 MB
 _LOCAL_BUF_MAX_VIDEO_BYTES = 32 * 1024 * 1024  # 32 MB (split-only video)
 _LOCAL_BUF_MAX_AUDIO_BYTES = 13 * 1024 * 1024  # 13 MB (split-only audio)
-_LOCAL_BUF_MAX_BYTES_PER_SEC = 1.2 * 1024 * 1024  # ~1.2 MB/s gentle pacing
+_LOCAL_BUF_MAX_BYTES_PER_SEC = 512 * 1024  # 512 KB/s (~4.1 Mbps) avoids Wi-Fi bufferbloat
 _LOCAL_BUF_SKIPPED_MAX_ENTRIES = 64
 _ORPHAN_TEMP_PREFIXES = ("childsafe_buf_", "childsafe_av_", "childsafe_tr_")
 _ORPHAN_TEMP_MAX_AGE_SEC = 1800.0  # 30 minutes
@@ -1202,6 +1202,68 @@ async def _download_muxed_stream_async(
     return None
 
 
+async def compress_wav_to_m4a_bytes(
+    wav_bytes: bytes,
+    tmp_dir: Path,
+    *,
+    ffmpeg_bin: str = "ffmpeg",
+    timeout_sec: float = 10.0,
+) -> bytes | None:
+    """Compress PCM WAV bytes into fragmented M4A/AAC (24 kbps mono 16 kHz).
+
+    Returns compressed bytes only when valid (``ftyp`` magic) and strictly smaller
+    than ``wav_bytes``; otherwise returns ``None`` so callers fall back to WAV.
+    """
+    if not wav_bytes:
+        return None
+    in_path = tmp_dir / "in.wav"
+    out_path = tmp_dir / "out.m4a"
+    try:
+        in_path.write_bytes(wav_bytes)
+        cmd = [
+            ffmpeg_bin,
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            str(in_path),
+            "-c:a",
+            "aac",
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            "-b:a",
+            "24k",
+            "-f",
+            "mp4",
+            "-movflags",
+            "+frag_keyframe+empty_moov",
+            str(out_path),
+        ]
+        compressed = await _run_ffmpeg_to_bytes(
+            cmd,
+            out_path,
+            max_bytes=_MAX_TR_CHUNK_BYTES,
+            timeout_sec=timeout_sec,
+        )
+    except (TimeoutError, FileNotFoundError, OSError, RuntimeError, ValueError) as exc:
+        logger.debug("Transcript WAV->M4A compression failed (%s); using WAV", type(exc).__name__)
+        return None
+    finally:
+        with contextlib.suppress(OSError):
+            in_path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            out_path.unlink(missing_ok=True)
+
+    if len(compressed) >= 8 and compressed[4:8] == b"ftyp" and len(compressed) < len(wav_bytes):
+        return compressed
+    return None
+
+
 def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
     """Terminate a subprocess and its process group cleanly across platforms."""
     if proc.returncode is not None:
@@ -1949,11 +2011,16 @@ def create_helper_app(
             parsed = None
         if isinstance(parsed, dict) and isinstance(parsed.get("video_id"), str):
             video_id = parsed["video_id"]
+            reason = parsed.get("reason")
+            if reason == "tab_closed":
+                task = prefetch_tasks.pop(video_id, None)
+                if task is not None and not task.done():
+                    task.cancel()
             _kill_bg_procs(video_id)
             scene_tracker.clear(video_id)
-            # Instant local return for seeks (backend inline-resets on is_seek=True).
+            # Instant local return for seeks/tab closes (backend inline-resets on is_seek=True).
             # Keep _StreamCache across seeks so scrubbing does not re-run yt-dlp.
-            if parsed.get("reason") == "seek" or video_id not in active_av_videos:
+            if reason in ("seek", "tab_closed") or video_id not in active_av_videos:
                 return JSONResponse(status_code=200, content={"status": "reset_ok"})
         try:
             resp = await _get_client().post(
@@ -2524,16 +2591,28 @@ def create_helper_app(
                 ).encode("utf-8")
                 return 200, silent_bytes, "application/json"
 
+            upload_bytes = chunk_bytes
+            upload_content_type = "application/octet-stream"
+            with tempfile.TemporaryDirectory(prefix="childsafe_tr_m4a_") as m4a_tmpdir:
+                compressed = await compress_wav_to_m4a_bytes(
+                    chunk_bytes,
+                    Path(m4a_tmpdir),
+                    timeout_sec=min(10.0, ffmpeg_timeout_sec),
+                )
+            if compressed is not None:
+                upload_bytes = compressed
+                upload_content_type = "audio/mp4"
+
             meta = req.model_dump(mode="json")
             try:
                 resp = await _get_client().post(
                     "/api/v1/infer/transcript-chunk",
-                    content=chunk_bytes,
+                    content=upload_bytes,
                     headers=_upstream_headers(
                         demo_code=demo_code,
                         incoming_demo_code=incoming_demo_code,
                         meta_payload=meta,
-                        content_type="application/octet-stream",
+                        content_type=upload_content_type,
                     ),
                 )
                 if not req.is_ad and resp.status_code == 200:

@@ -90,9 +90,20 @@ def _is_valid_av_magic(header: bytes) -> bool:
     return header.startswith(_EBML_MAGIC)
 
 
+def _detect_audio_chunk_suffix(header: bytes) -> str | None:
+    """Detect supported audio chunk container suffix from magic bytes."""
+    if len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WAVE":
+        return ".wav"
+    if len(header) >= 4 and header[:4] == b"OggS":
+        return ".ogg"
+    if len(header) >= 8 and header[4:8] == b"ftyp":
+        return ".m4a"
+    return None
+
+
 def _is_valid_wav_magic(header: bytes) -> bool:
     """Accept RIFF WAVE headers."""
-    return len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WAVE"
+    return _detect_audio_chunk_suffix(header) == ".wav"
 
 
 async def _stream_body_to_temp(
@@ -196,7 +207,7 @@ async def infer_transcript_chunk(
     settings: SettingsDep,
     orchestrator: TranscriptOrchestratorDep,
 ) -> TranscriptInferResponse:
-    """Run transcript moderation on a raw uploaded WAV chunk with ``X-ChildSafe-Meta`` header."""
+    """Run transcript moderation on a raw uploaded audio chunk (WAV/OGG/M4A) with ``X-ChildSafe-Meta`` header."""
     req = _decode_meta_header(request.headers.get(META_HEADER_NAME), TranscriptInferRequest)
 
     media_decoder = getattr(request.app.state, "media_decoder", None)
@@ -210,18 +221,22 @@ async def infer_transcript_chunk(
     duration_sec = max(0.1, req.chunk_end_sec - req.chunk_start_sec)
     with tempfile.TemporaryDirectory(prefix="cs_chunk_") as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)
-        chunk_path = tmp_dir / "chunk.wav"
+        raw_path = tmp_dir / "upload.bin"
         magic = await _stream_body_to_temp(
             request,
-            chunk_path,
+            raw_path,
             max_bytes=settings.max_tr_chunk_bytes,
         )
-        if not _is_valid_wav_magic(magic):
+        suffix = _detect_audio_chunk_suffix(magic)
+        if suffix is None:
             raise AppError(
-                "Unsupported audio chunk format (expected WAV)",
+                "Unsupported audio chunk format (expected WAV, OGG, or M4A)",
                 error_code="INVALID_MEDIA_FORMAT",
                 status_code=400,
             )
+
+        chunk_path = tmp_dir / f"chunk{suffix}"
+        raw_path.rename(chunk_path)
 
         pcm_bytes = await media_decoder.decode_uploaded_audio_chunk(
             tmp_dir,

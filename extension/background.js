@@ -10,6 +10,23 @@ const DEFAULT_BACKEND_URL =
   "https://tavenguyen--childsafe-avt-backend-childsafebackend-web.us-east.modal.run";
 const URL_CACHE_TTL_MS = 10 * 60 * 1000; // 10 min
 const URL_CACHE_PREFIX = "url_check:";
+const STATIC_RULESET_ID = "childsafe_static_blocklist";
+
+const TRUSTED_SKIP_DOMAINS = Object.freeze([
+  "github.com",
+  "githubusercontent.com",
+  "google.com",
+  "googleapis.com",
+  "youtube.com",
+  "wikipedia.org",
+  "microsoft.com",
+  "apple.com",
+  "mozilla.org",
+  "stackoverflow.com",
+  "openai.com",
+  "anthropic.com",
+  "cloudflare.com",
+]);
 
 const TIMEOUT_MS = Object.freeze({
   WAKING_UP: 15_000,
@@ -40,6 +57,9 @@ const tabControllers = new Map();
 
 /** @type {Map<number, string>} */
 const tabSessionIds = new Map();
+
+/** @type {Map<number, string>} */
+const tabVideoIds = new Map();
 
 /**
  * Validates and normalizes the configured Backend URL (SEC-5).
@@ -101,7 +121,11 @@ function isSkippableHostname(hostname) {
     return true;
   }
 
-  if (lower === "youtube.com" || lower.endsWith(".youtube.com")) return true;
+  for (const trustedDomain of TRUSTED_SKIP_DOMAINS) {
+    if (lower === trustedDomain || lower.endsWith(`.${trustedDomain}`)) {
+      return true;
+    }
+  }
 
   // IPv4 literal check
   if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(lower)) return true;
@@ -153,6 +177,52 @@ async function getSettings() {
     beepMode: stored.beepMode === "silent_mute" ? "silent_mute" : "beep",
     protectionEnabled: stored.protectionEnabled !== false,
   };
+}
+
+/**
+ * Syncs the static declarativeNetRequest blocklist ruleset with protectionEnabled.
+ * @param {boolean} enabled
+ */
+async function syncDnrRuleset(enabled) {
+  if (
+    !chrome.declarativeNetRequest ||
+    typeof chrome.declarativeNetRequest.updateEnabledRulesets !== "function"
+  ) {
+    return;
+  }
+  try {
+    await chrome.declarativeNetRequest.updateEnabledRulesets({
+      enableRulesetIds: enabled ? [STATIC_RULESET_ID] : [],
+      disableRulesetIds: enabled ? [] : [STATIC_RULESET_ID],
+    });
+  } catch {
+    // Ignore errors when ruleset is unavailable or unchanged.
+  }
+}
+
+/**
+ * Fires a best-effort /api/v1/session/reset when a tab closes or navigates away
+ * from a tracked YouTube video. Intentionally not bound to the tab AbortController.
+ * @param {number} tabId
+ */
+function sendTabClosedReset(tabId) {
+  if (typeof tabId !== "number" || tabId < 0) return;
+  const videoId = tabVideoIds.get(tabId);
+  const sessionId = tabSessionIds.get(tabId);
+  tabVideoIds.delete(tabId);
+  if (!videoId) return;
+
+  backendFetch({
+    path: "/api/v1/session/reset",
+    method: "POST",
+    body: {
+      session_id: sessionId || generateUuidV4(),
+      video_id: videoId,
+      reason: "tab_closed",
+    },
+    timeoutMs: 3000,
+    maxRetries: 0,
+  }).catch(() => {});
 }
 
 /**
@@ -534,6 +604,8 @@ chrome.webNavigation.onCommitted.addListener((details) => {
   const rawUrl = details.url;
   if (typeof rawUrl !== "string") return;
 
+  const trackedVideoId = tabVideoIds.get(details.tabId);
+
   if (
     rawUrl.startsWith("chrome://") ||
     rawUrl.startsWith("chrome-extension://") ||
@@ -542,6 +614,9 @@ chrome.webNavigation.onCommitted.addListener((details) => {
     rawUrl.startsWith("devtools://") ||
     rawUrl.startsWith("file://")
   ) {
+    if (trackedVideoId) {
+      sendTabClosedReset(details.tabId);
+    }
     return;
   }
 
@@ -549,10 +624,18 @@ chrome.webNavigation.onCommitted.addListener((details) => {
   try {
     parsed = new URL(rawUrl);
   } catch {
+    if (trackedVideoId) {
+      sendTabClosedReset(details.tabId);
+    }
     return;
   }
 
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return;
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    if (trackedVideoId) {
+      sendTabClosedReset(details.tabId);
+    }
+    return;
+  }
 
   const hostname = parsed.hostname.toLowerCase();
 
@@ -560,12 +643,20 @@ chrome.webNavigation.onCommitted.addListener((details) => {
   if (hostname === "www.youtube.com" || hostname === "youtube.com") {
     const videoId = extractYouTubeVideoId(rawUrl);
     if (!videoId) {
+      if (trackedVideoId) {
+        sendTabClosedReset(details.tabId);
+      }
       return;
+    }
+
+    if (trackedVideoId && trackedVideoId !== videoId) {
+      sendTabClosedReset(details.tabId);
     }
 
     abortTabRequests(details.tabId);
     const sessionId = generateUuidV4();
     tabSessionIds.set(details.tabId, sessionId);
+    tabVideoIds.set(details.tabId, videoId);
 
     getSettings().then((settings) => {
       if (!settings.protectionEnabled) return;
@@ -589,6 +680,10 @@ chrome.webNavigation.onCommitted.addListener((details) => {
     return;
   }
 
+  if (trackedVideoId) {
+    sendTabClosedReset(details.tabId);
+  }
+
   // Layer 2: skip IP literals, .local, .internal, invalid RFC-1035 hostnames.
   if (isSkippableHostname(hostname)) return;
 
@@ -598,9 +693,38 @@ chrome.webNavigation.onCommitted.addListener((details) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  sendTabClosedReset(tabId);
   abortTabRequests(tabId);
   tabSessionIds.delete(tabId);
 });
+
+// Keep static DNR ruleset aligned with protectionEnabled across SW init and changes.
+getSettings()
+  .then((settings) => syncDnrRuleset(settings.protectionEnabled))
+  .catch(() => {});
+
+if (chrome.runtime.onStartup) {
+  chrome.runtime.onStartup.addListener(() => {
+    getSettings()
+      .then((settings) => syncDnrRuleset(settings.protectionEnabled))
+      .catch(() => {});
+  });
+}
+
+if (chrome.runtime.onInstalled) {
+  chrome.runtime.onInstalled.addListener(() => {
+    getSettings()
+      .then((settings) => syncDnrRuleset(settings.protectionEnabled))
+      .catch(() => {});
+  });
+}
+
+if (chrome.storage && chrome.storage.onChanged) {
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName !== "local" || !changes.protectionEnabled) return;
+    syncDnrRuleset(changes.protectionEnabled.newValue !== false).catch(() => {});
+  });
+}
 
 /**
  * Selects timeout based on caller phase hint.
