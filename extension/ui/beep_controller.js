@@ -4,7 +4,8 @@
  * Implements:
  * - ±0.15 s span padding and merging when gap < 0.25 s (prioritizing "beep" over "silent_mute").
  * - U3: requestAnimationFrame loop (~16.6 ms), NOT ontimeupdate (250 ms).
- * - U4: Web Audio API 1000 Hz sine wave, GainNode peak 0.15, 15 ms fade-in/out;
+ * - U4: Web Audio API custom censor beep sample (`assets/censor_beep.ogg`) with
+ *       1000 Hz sine OscillatorNode fallback, GainNode 15 ms fade-in/out;
  *       graceful fallback to Silent Mute if AudioContext is blocked by autoplay policy.
  * - U5: stopImmediate() hooked to pause/seeking/ended/SPA navigation.
  * - Preserves userWasMuted and hides .ytp-caption-window-container during active spans.
@@ -14,6 +15,8 @@
 
   const PAD_SEC = 0.15;
   const MERGE_GAP_SEC = 0.25;
+  const BEEP_ASSET_PATH = "assets/censor_beep.ogg";
+  const BEEP_SAMPLE_GAIN = 0.20;
   const BEEP_FREQ_HZ = 1000;
   const BEEP_PEAK_GAIN = 0.15;
   const FADE_SEC = 0.015;
@@ -85,9 +88,13 @@
       this._savedCaptionVisibility = "";
 
       this._audioCtx = null;
-      this._osc = null;
+      this._beepBuffer = null;
+      this._bufferPromise = null;
+      this._bufferLoadFailed = false;
+      this._sourceNode = null;
       this._gainNode = null;
       this._stopTimer = null;
+      this._fadingOut = null;
 
       this._onTick = this._tick.bind(this);
       this._onStartLoop = this._startLoop.bind(this);
@@ -114,6 +121,8 @@
       this._video.addEventListener("pause", this._onStopImmediate);
       this._video.addEventListener("seeking", this._onStopImmediate);
       this._video.addEventListener("ended", this._onStopImmediate);
+
+      this._preloadBeepBuffer();
 
       if (!this._video.paused && this._spans.length > 0) {
         this._startLoop();
@@ -144,6 +153,7 @@
     setSpans(rawSpans) {
       this._rawSpans = Array.isArray(rawSpans) ? rawSpans.slice() : [];
       this._spans = padAndMergeSpans(this._rawSpans);
+      this._preloadBeepBuffer();
       if (this._spans.length === 0) {
         this.stopImmediate();
       } else if (this._video && !this._video.paused) {
@@ -155,6 +165,7 @@
       if (!Array.isArray(newSpans) || newSpans.length === 0) return;
       this._rawSpans = this._rawSpans.concat(newSpans);
       this._spans = padAndMergeSpans(this._rawSpans);
+      this._preloadBeepBuffer();
       if (this._video && !this._video.paused) {
         this._startLoop();
       }
@@ -264,7 +275,9 @@
       if (this._activeMode !== mode) {
         this._activeMode = mode;
         if (mode === "beep") {
-          this._startTone();
+          if (!this._userWasMuted) {
+            this._startTone();
+          }
         } else {
           this._stopTone(false);
         }
@@ -333,12 +346,80 @@
       return this._audioCtx;
     }
 
-    _startTone() {
+    _preloadBeepBuffer() {
+      if (this._beepBuffer || this._bufferLoadFailed) return;
+      if (this._bufferPromise) return this._bufferPromise;
+
+      let url;
+      try {
+        url = chrome.runtime.getURL(BEEP_ASSET_PATH);
+      } catch (_) {
+        this._bufferLoadFailed = true;
+        return;
+      }
+
+      const ctx = this._ensureAudioContext();
+      if (!ctx) {
+        this._bufferLoadFailed = true;
+        return;
+      }
+
+      this._bufferPromise = fetch(url)
+        .then((res) => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return res.arrayBuffer();
+        })
+        .then((buf) => ctx.decodeAudioData(buf))
+        .then((decoded) => {
+          this._beepBuffer = decoded;
+        })
+        .catch(() => {
+          this._bufferLoadFailed = true;
+        })
+        .finally(() => {
+          this._bufferPromise = null;
+        });
+
+      return this._bufferPromise;
+    }
+
+    _cleanupNode(sourceNode, gainNode, ctx) {
+      try {
+        if (gainNode && ctx) {
+          gainNode.gain.cancelScheduledValues(ctx.currentTime);
+          gainNode.gain.setValueAtTime(0.0, ctx.currentTime);
+        }
+        sourceNode.stop();
+      } catch (_) {
+        // Node already stopped
+      }
+      try {
+        sourceNode.disconnect();
+      } catch (_) {
+        // ignore
+      }
+      try {
+        if (gainNode) gainNode.disconnect();
+      } catch (_) {
+        // ignore
+      }
+    }
+
+    _flushFadingOut() {
       if (this._stopTimer !== null) {
         window.clearTimeout(this._stopTimer);
         this._stopTimer = null;
       }
-      if (this._osc) return;
+      if (this._fadingOut) {
+        const { sourceNode, gain, ctx } = this._fadingOut;
+        this._fadingOut = null;
+        this._cleanupNode(sourceNode, gain, ctx);
+      }
+    }
+
+    _startTone() {
+      this._flushFadingOut();
+      if (this._sourceNode) return;
 
       const ctx = this._ensureAudioContext();
       if (!ctx) return;
@@ -349,54 +430,58 @@
         if (ctx.state === "suspended") return;
       }
 
+      const volumeScale =
+        this._video && Number.isFinite(this._video.volume)
+          ? Math.min(1.0, Math.max(0.15, this._video.volume))
+          : 1.0;
+
       try {
         const now = ctx.currentTime;
-        const osc = ctx.createOscillator();
         const gain = ctx.createGain();
+        let sourceNode;
+        let targetGain;
 
-        osc.type = "sine";
-        osc.frequency.setValueAtTime(BEEP_FREQ_HZ, now);
+        if (this._beepBuffer) {
+          const src = ctx.createBufferSource();
+          src.buffer = this._beepBuffer;
+          src.loop = true;
+          sourceNode = src;
+          targetGain = BEEP_SAMPLE_GAIN * volumeScale;
+        } else {
+          const osc = ctx.createOscillator();
+          osc.type = "sine";
+          osc.frequency.setValueAtTime(BEEP_FREQ_HZ, now);
+          sourceNode = osc;
+          targetGain = BEEP_PEAK_GAIN * volumeScale;
+        }
 
         gain.gain.setValueAtTime(0.0, now);
-        gain.gain.linearRampToValueAtTime(BEEP_PEAK_GAIN, now + FADE_SEC);
+        gain.gain.linearRampToValueAtTime(targetGain, now + FADE_SEC);
 
-        osc.connect(gain);
+        sourceNode.connect(gain);
         gain.connect(ctx.destination);
-        osc.start(now);
+        sourceNode.start(now);
 
-        this._osc = osc;
+        this._sourceNode = sourceNode;
         this._gainNode = gain;
       } catch (_) {
-        this._osc = null;
+        this._sourceNode = null;
         this._gainNode = null;
       }
     }
 
     _stopTone(immediate) {
-      if (this._stopTimer !== null) {
-        window.clearTimeout(this._stopTimer);
-        this._stopTimer = null;
-      }
-      if (!this._osc) return;
+      this._flushFadingOut();
+      if (!this._sourceNode) return;
 
-      const osc = this._osc;
+      const sourceNode = this._sourceNode;
       const gain = this._gainNode;
       const ctx = this._audioCtx;
-      this._osc = null;
+      this._sourceNode = null;
       this._gainNode = null;
 
       if (!ctx || !gain || immediate) {
-        try {
-          if (gain && ctx) {
-            gain.gain.cancelScheduledValues(ctx.currentTime);
-            gain.gain.setValueAtTime(0.0, ctx.currentTime);
-          }
-          osc.stop();
-          osc.disconnect();
-          if (gain) gain.disconnect();
-        } catch (_) {
-          // Oscillator already stopped
-        }
+        this._cleanupNode(sourceNode, gain, ctx);
         return;
       }
 
@@ -405,23 +490,14 @@
         gain.gain.cancelScheduledValues(now);
         gain.gain.setValueAtTime(gain.gain.value, now);
         gain.gain.linearRampToValueAtTime(0.0, now + FADE_SEC);
+        this._fadingOut = { sourceNode, gain, ctx };
         this._stopTimer = window.setTimeout(() => {
           this._stopTimer = null;
-          try {
-            osc.stop();
-            osc.disconnect();
-            gain.disconnect();
-          } catch (_) {
-            // Oscillator already stopped
-          }
+          this._fadingOut = null;
+          this._cleanupNode(sourceNode, gain, ctx);
         }, Math.ceil(FADE_SEC * 1000) + 10);
       } catch (_) {
-        try {
-          osc.stop();
-          osc.disconnect();
-        } catch (__) {
-          // ignore
-        }
+        this._cleanupNode(sourceNode, gain, ctx);
       }
     }
   }
