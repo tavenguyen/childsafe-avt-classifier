@@ -18,8 +18,10 @@ Provisioning commands (replace placeholder values; never commit real secrets):
       CHILDSAFE_SAFE_BROWSING_API_KEY=<optional-gsb-api-key> \\
       CHILDSAFE_YTDLP_COOKIES_B64=<optional-base64-cookies-txt> \\
       CHILDSAFE_YTDLP_PROXY_URL=<optional-https-or-socks5-proxy-url> \\
-      CHILDSAFE_ROBERTA_ONNX_PATH=/demo-cache/models/roberta_toxicity_int8.onnx \\
-      CHILDSAFE_ROBERTA_ONNX_SHA256=<64-char-lowercase-sha256-hex>
+      CHILDSAFE_ROBERTA_ONNX_PATH=/demo-cache/models/roberta_toxic/model_quantized.onnx \\
+      CHILDSAFE_ROBERTA_ONNX_SHA256=<64-char-lowercase-sha256-hex> \\
+      CHILDSAFE_VISOBERT_ONNX_PATH=/demo-cache/models/visobert_toxic/model_quantized.onnx \\
+      CHILDSAFE_VISOBERT_ONNX_SHA256=<64-char-lowercase-sha256-hex>
 
     modal deploy deploy/modal_app.py
 """
@@ -59,6 +61,9 @@ _PINNED_AST_REVISION = "f826b80d28226b62986cc218e5cec390b1096902"
 
 _PINNED_ROBERTA_MODEL_ID = "s-nlp/roberta_toxicity_classifier"
 _PINNED_ROBERTA_REVISION = "048c25bb1e199b98802784f96325f4840f22145d"
+
+_PINNED_VISOBERT_MODEL_ID = "nd-khoa/vihsd-uit-visobert"
+_PINNED_VISOBERT_REVISION = "2996d7495edae8e963581fb90985706035656475"
 
 _LOCAL_REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -111,10 +116,15 @@ def _bake_hf_weights() -> None:
         use_safetensors=True,
     )
 
-    # Bake the pinned RoBERTa tokenizer used with the SHA-256 verified ONNX INT8 export.
+    # Bake the pinned EN RoBERTa and VI ViSoBERT tokenizers used with SHA-256 verified ONNX exports.
     AutoTokenizer.from_pretrained(
         _PINNED_ROBERTA_MODEL_ID,
         revision=_PINNED_ROBERTA_REVISION,
+        trust_remote_code=False,
+    )
+    AutoTokenizer.from_pretrained(
+        _PINNED_VISOBERT_MODEL_ID,
+        revision=_PINNED_VISOBERT_REVISION,
         trust_remote_code=False,
     )
 
@@ -135,6 +145,7 @@ childsafe_image = (
         "torch>=2.4,<3.0",
         "safetensors>=0.4.5,<1.0",
         "transformers>=4.46,<5.0",
+        "sentencepiece>=0.2,<1.0",
         "yt-dlp>=2024.10.22",
         "yt-dlp-ejs",
         "faster-whisper>=1.0.3,<2.0",
@@ -194,7 +205,7 @@ class ChildSafeBackend:
     _transcript_loader_thread: threading.Thread | None
 
     def _load_transcript_background(self, onnx_path: str, onnx_sha256: str) -> None:
-        """Load faster-whisper small + SHA-256 verified RoBERTa ONNX INT8 off the startup path."""
+        """Load faster-whisper small + SHA-256 verified EN/VI ONNX models off the startup path."""
         if not onnx_path.strip() or not onnx_sha256.strip():
             logger.warning(
                 "Transcript engine not loaded: CHILDSAFE_ROBERTA_ONNX_PATH and "
@@ -203,11 +214,27 @@ class ChildSafeBackend:
             return
         try:
             self._transcript_engine.load()
-            logger.info("Transcript engine ready on CPU (faster-whisper + RoBERTa ONNX INT8)")
+            en_ready = bool(
+                getattr(self._transcript_engine, "is_ready", False)
+            )
+            vi_ready = bool(
+                getattr(
+                    self._transcript_engine,
+                    "is_vi_ready",
+                    getattr(self._transcript_engine, "_visobert_onnx_session", None) is not None,
+                )
+            )
+            logger.info(
+                "Transcript engine load finished on CPU: en_ready=%s, vi_ready=%s",
+                en_ready,
+                vi_ready,
+            )
         except Exception as exc:  # noqa: BLE001
+            short_msg = str(exc).replace("\n", " ")[:180]
             logger.warning(
-                "Transcript engine failed to load cleanly (%s); AV service remains ready.",
+                "Transcript engine failed to load cleanly (%s: %s); AV service remains ready.",
                 type(exc).__name__,
+                short_msg,
             )
 
     @modal.enter()
@@ -257,13 +284,20 @@ class ChildSafeBackend:
         transcript_engine = HybridTranscriptEngine(
             device="cpu",
             whisper_model=cfg.whisper_model,
+            whisper_auto_detect_lang=cfg.whisper_auto_detect_lang,
             roberta_onnx_path=cfg.roberta_onnx_path,
             roberta_onnx_sha256=cfg.roberta_onnx_sha256,
             allow_unverified_onnx=False,
             roberta_model_id=_PINNED_ROBERTA_MODEL_ID,
             roberta_revision=_PINNED_ROBERTA_REVISION,
+            visobert_onnx_path=cfg.visobert_onnx_path,
+            visobert_onnx_sha256=cfg.visobert_onnx_sha256,
+            visobert_model_id=_PINNED_VISOBERT_MODEL_ID,
+            visobert_revision=_PINNED_VISOBERT_REVISION,
             toxic_beep_threshold=cfg.toxic_beep_threshold,
             toxic_mute_threshold=cfg.toxic_mute_threshold,
+            vi_toxic_beep_threshold=cfg.vi_toxic_beep_threshold,
+            vi_toxic_mute_threshold=cfg.vi_toxic_mute_threshold,
         )
         self._transcript_engine = transcript_engine
         self._transcript_loader_thread = threading.Thread(

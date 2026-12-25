@@ -4,17 +4,28 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import struct
+import sys
+import threading
+import types
 from pathlib import Path
 
 import pytest
+from scripts.export_roberta_onnx import verify_label_order_sanity
 
 from childsafe_api.adapters.av_engine import forward_causal_with_start_pos
 from childsafe_api.adapters.transcript_engine import (
+    DEFAULT_STICKY_LANG_MAX_VIDEOS,
     DEFAULT_VI_LEXICON_PATH,
+    DEFAULT_VI_TOXIC_MUTE_THRESHOLD,
+    HybridTranscriptEngine,
     LexiconMatcher,
     SentenceGroup,
     TranscriptSegment,
     WordTimestamp,
+    _build_ort_session_options,
+    _softmax_prob_toxic,
     build_beep_spans,
     clip_spans_to_range,
     filter_hallucinated_segments,
@@ -22,6 +33,7 @@ from childsafe_api.adapters.transcript_engine import (
     verify_file_sha256,
 )
 from childsafe_api.domain.models import ActionType, BeepMode, BeepSpanDomain
+from childsafe_api.services.transcript_orchestrator import _TR_VERSION
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RUN_DIR = REPO_ROOT / "runs" / "causal_fusion_v3"
@@ -298,3 +310,531 @@ def test_t6_build_beep_spans_beep_mute_and_allow() -> None:
     )
     assert action_low is ActionType.ALLOW
     assert spans_low == ()
+
+
+# ----------------------------------------------------------------------
+# Vietnamese Transcript unit & dual-language routing tests (0 GPU/network)
+# ----------------------------------------------------------------------
+def _make_nonzero_pcm(num_samples: int = 1600, amplitude: float = 0.25) -> bytes:
+    """Create deterministic float32 PCM bytes above the silence gate."""
+    samples = [amplitude if idx % 2 == 0 else -amplitude for idx in range(num_samples)]
+    return struct.pack(f"<{num_samples}f", *samples)
+
+
+class _FakeWhisper:
+    """Minimal faster-whisper stub recording kwargs and returning scripted outputs."""
+
+    def __init__(self, responses: list[tuple[list[object], object]]) -> None:
+        self._responses = list(responses)
+        self.calls: list[dict[str, object]] = []
+
+    def transcribe(self, audio: object, **kwargs: object) -> tuple[list[object], object]:
+        assert audio is not None
+        self.calls.append(dict(kwargs))
+        if not self._responses:
+            raise AssertionError("Unexpected extra call to _FakeWhisper.transcribe")
+        return self._responses.pop(0)
+
+
+def _make_segment(
+    text: str,
+    words: list[tuple[str, float, float]],
+    *,
+    start: float = 0.0,
+    end: float = 2.0,
+    no_speech_prob: float = 0.05,
+    avg_logprob: float = -0.2,
+) -> types.SimpleNamespace:
+    return types.SimpleNamespace(
+        text=text,
+        start=start,
+        end=end,
+        no_speech_prob=no_speech_prob,
+        avg_logprob=avg_logprob,
+        words=[types.SimpleNamespace(word=w, start=s, end=e) for w, s, e in words],
+    )
+
+
+def _make_info(language: str, language_probability: float) -> types.SimpleNamespace:
+    return types.SimpleNamespace(language=language, language_probability=language_probability)
+
+
+def test_softmax_prob_toxic_2class_and_3class() -> None:
+    # 2-class [neutral, toxic]
+    logits_2 = [0.2, 1.8]
+    exp_0, exp_1 = math.exp(0.2 - 1.8), math.exp(0.0)
+    expected_2 = exp_1 / (exp_0 + exp_1)
+    assert _softmax_prob_toxic(logits_2) == pytest.approx(expected_2, rel=1e-6)
+
+    # 3-class [CLEAN, OFFENSIVE, HATE] -> P(OFFENSIVE) + P(HATE)
+    logits_3 = [0.0, 1.0, 2.0]
+    exps_3 = [math.exp(v - 2.0) for v in logits_3]
+    expected_3 = (exps_3[1] + exps_3[2]) / sum(exps_3)
+    assert _softmax_prob_toxic(logits_3) == pytest.approx(expected_3, rel=1e-6)
+    assert _softmax_prob_toxic([5.0, -5.0, -5.0]) < 1e-3
+
+
+def test_t1_vi_lexicon_diacritics_teencode_masked_whisper_and_scunthorpe() -> None:
+    assert DEFAULT_VI_LEXICON_PATH.is_file()
+    vi_matcher = LexiconMatcher.default("vi")
+
+    # Full-diacritic Vietnamese phrases
+    for phrase in ("địt mẹ", "vãi lồn", "khốn nạn", "mất dạy", "óc chó"):
+        assert vi_matcher.matches_text(phrase), f"Expected VI match for {phrase!r}"
+
+    # Vetted teencode & masked forms with đ
+    for term in ("vcl", "đkm", "dm", "đ*t", "l*n"):
+        assert vi_matcher.matches_word(term), f"Expected VI match for {term!r}"
+
+    # Real faster-whisper token format (leading space / trailing punctuation)
+    whisper_words = (
+        WordTimestamp(" khốn", 1.0, 1.3),
+        WordTimestamp(" nạn!", 1.3, 1.7),
+        WordTimestamp(" fuck!", 1.8, 2.2),
+    )
+    assert vi_matcher.find_matched_indices([w.word for w in whisper_words]) == {0, 1, 2}
+
+    sentence = SentenceGroup(
+        text="khốn nạn! fuck!",
+        start_sec=1.0,
+        end_sec=2.2,
+        words=whisper_words,
+    )
+    spans, _, action = build_beep_spans(
+        [sentence],
+        [0.9],
+        vi_matcher,
+        own_start=0.0,
+        own_end=5.0,
+    )
+    assert action is ActionType.SOFT_INTERVENTION
+    assert len(spans) == 3
+    assert all(sp.mode is BeepMode.BEEP and sp.word == "[REDACTED]" for sp in spans)
+
+    # Internal `! -> i` leetspeak substitution must remain active
+    assert vi_matcher.matches_word("b!tch")
+    assert vi_matcher.matches_word("sh!t")
+
+    # Scunthorpe VI guard: single-word and multi-word benign traps -> 0 false positives
+    safe_vi_phrases = (
+        "các bạn ơi",
+        "buổi sáng vui vẻ",
+        "lớn rồi",
+        "đủ rồi",
+        "dù sao đi nữa",
+        "cắt giấy thủ công",
+        "vài cái bánh",
+        "bờ vai",
+        "con bưởi",
+        "bộ máy tính mới",
+        "ba mấy tuổi rồi",
+        "con chờ mẹ ở nhà",
+        "dì mẹ em đi chợ",
+    )
+    for safe_phrase in safe_vi_phrases:
+        assert not vi_matcher.matches_text(safe_phrase), (
+            f"False positive on benign VI phrase {safe_phrase!r}"
+        )
+
+
+def test_t3_vi_filter_hallucinated_segments_and_conflict3_guard() -> None:
+    segments = [
+        TranscriptSegment(
+            text="Hãy subscribe cho kênh Ghiền Mì Gõ để không bỏ lỡ video",
+            start_sec=0.0,
+            end_sec=2.5,
+            no_speech_prob=0.1,
+        ),
+        TranscriptSegment(
+            text="Cảm ơn các bạn đã theo dõi video này nhé",
+            start_sec=2.5,
+            end_sec=4.5,
+            no_speech_prob=0.1,
+        ),
+        TranscriptSegment(
+            text="Hôm nay cả nhà mình đi công viên chơi rất vui",
+            start_sec=4.5,
+            end_sec=6.5,
+            no_speech_prob=0.1,
+        ),
+        # Conflict #3 guard: unambiguous profanity + boilerplate substring MUST be kept
+        TranscriptSegment(
+            text="Đồ khốn nạn, cảm ơn các bạn đã theo dõi",
+            start_sec=6.5,
+            end_sec=8.5,
+            no_speech_prob=0.1,
+        ),
+    ]
+    kept = filter_hallucinated_segments(segments)
+    assert [seg.text for seg in kept] == [
+        "Hôm nay cả nhà mình đi công viên chơi rất vui",
+        "Đồ khốn nạn, cảm ơn các bạn đã theo dõi",
+    ]
+
+
+def test_t6_vi_build_beep_spans_beep_mute_and_threshold() -> None:
+    vi_matcher = LexiconMatcher.default("vi")
+
+    sent_profane = SentenceGroup(
+        text="Đồ khốn nạn",
+        start_sec=1.0,
+        end_sec=2.0,
+        words=(
+            WordTimestamp("Đồ", 1.0, 1.2),
+            WordTimestamp(" khốn", 1.2, 1.6),
+            WordTimestamp(" nạn", 1.6, 2.0),
+        ),
+    )
+    spans_b, _, action_b = build_beep_spans(
+        [sent_profane],
+        [0.85],
+        vi_matcher,
+        own_start=0.0,
+        own_end=5.0,
+        toxic_mute_threshold=DEFAULT_VI_TOXIC_MUTE_THRESHOLD,
+    )
+    assert action_b is ActionType.SOFT_INTERVENTION
+    assert len(spans_b) == 2
+    assert all(sp.mode is BeepMode.BEEP and sp.word == "[REDACTED]" for sp in spans_b)
+
+    sent_implicit = SentenceGroup(
+        text="Cút đi cho khuất mắt tao",
+        start_sec=2.0,
+        end_sec=3.5,
+        words=(
+            WordTimestamp("Cút", 2.0, 2.3),
+            WordTimestamp("đi", 2.3, 2.5),
+            WordTimestamp("cho", 2.5, 2.8),
+            WordTimestamp("khuất", 2.8, 3.1),
+            WordTimestamp("mắt", 3.1, 3.3),
+            WordTimestamp("tao", 3.3, 3.5),
+        ),
+    )
+    spans_m, max_p_m, action_m = build_beep_spans(
+        [sent_implicit],
+        [0.88],
+        vi_matcher,
+        own_start=0.0,
+        own_end=5.0,
+        toxic_mute_threshold=0.8,
+    )
+    assert action_m is ActionType.SOFT_INTERVENTION
+    assert max_p_m == pytest.approx(0.88)
+    assert len(spans_m) == 1
+    assert spans_m[0].mode is BeepMode.SILENT_MUTE
+    assert spans_m[0].word == "[REDACTED]"
+
+    spans_allow, max_p_a, action_allow = build_beep_spans(
+        [sent_implicit],
+        [0.75],
+        vi_matcher,
+        own_start=0.0,
+        own_end=5.0,
+        toxic_mute_threshold=0.8,
+    )
+    assert action_allow is ActionType.ALLOW
+    assert max_p_a == pytest.approx(0.75)
+    assert spans_allow == ()
+
+
+def test_dual_language_routing_vi_not_ready_and_low_confidence_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pcm = _make_nonzero_pcm()
+
+    # 1. detected_lang="en" (0.95) calls _score_en_sync and NOT _score_vi_sync
+    engine_en = HybridTranscriptEngine(device="cpu")
+    engine_en._en_ready = True
+    engine_en._vi_ready = True
+    engine_en._whisper = _FakeWhisper(
+        [
+            (
+                [_make_segment("hello world", [("hello", 0.1, 0.4), (" world", 0.4, 0.8)])],
+                _make_info("en", 0.95),
+            )
+        ]
+    )
+    calls_en: list[tuple[str, list[str]]] = []
+    monkeypatch.setattr(
+        engine_en, "_score_en_sync", lambda texts: calls_en.append(("en", list(texts))) or [0.1]
+    )
+    monkeypatch.setattr(
+        engine_en, "_score_vi_sync", lambda texts: calls_en.append(("vi", list(texts))) or [0.9]
+    )
+    out_en = engine_en._infer_chunk_sync(pcm, 0.0, 2.0)
+    assert out_en.language == "en"
+    assert calls_en == [("en", ["hello world"])]
+
+    # 2. detected_lang="vi" (0.95, vi_ready=True) calls _score_vi_sync with mute threshold 0.8
+    engine_vi = HybridTranscriptEngine(device="cpu", vi_toxic_mute_threshold=0.8)
+    engine_vi._en_ready = True
+    engine_vi._vi_ready = True
+    engine_vi._whisper = _FakeWhisper(
+        [
+            (
+                [_make_segment("cút đi ngay", [("cút", 0.1, 0.4), (" đi", 0.4, 0.6), (" ngay", 0.6, 0.9)])],
+                _make_info("vi", 0.95),
+            ),
+            (
+                [_make_segment("cút đi ngay", [("cút", 0.1, 0.4), (" đi", 0.4, 0.6), (" ngay", 0.6, 0.9)])],
+                _make_info("vi", 0.95),
+            ),
+        ]
+    )
+    vi_scores = iter([[0.75], [0.85]])
+    calls_vi: list[str] = []
+    monkeypatch.setattr(
+        engine_vi, "_score_en_sync", lambda texts: pytest.fail("EN scorer must not be called for VI")
+    )
+    monkeypatch.setattr(
+        engine_vi,
+        "_score_vi_sync",
+        lambda texts: calls_vi.extend(texts) or next(vi_scores),
+    )
+    out_vi_low = engine_vi._infer_chunk_sync(pcm, 0.0, 2.0)
+    out_vi_high = engine_vi._infer_chunk_sync(pcm, 2.0, 4.0)
+    assert out_vi_low.action is ActionType.ALLOW
+    assert out_vi_high.action is ActionType.SOFT_INTERVENTION
+    assert out_vi_high.beep_spans[0].mode is BeepMode.SILENT_MUTE
+    assert len(calls_vi) == 2
+
+    # 3. detected_lang="vi" (vi_ready=False): no crash, no EN scorer, no Silent Mute, Beeps unambiguous
+    engine_vi_off = HybridTranscriptEngine(device="cpu")
+    engine_vi_off._en_ready = True
+    engine_vi_off._vi_ready = False
+    engine_vi_off._whisper = _FakeWhisper(
+        [
+            (
+                [
+                    _make_segment(
+                        "địt mẹ vcl",
+                        [("địt", 0.1, 0.4), (" mẹ", 0.4, 0.7), (" vcl", 0.8, 1.1)],
+                    )
+                ],
+                _make_info("vi", 0.95),
+            )
+        ]
+    )
+    monkeypatch.setattr(
+        engine_vi_off,
+        "_score_en_sync",
+        lambda texts: pytest.fail("EN scorer must not be called when vi_ready=False"),
+    )
+    out_vi_off = engine_vi_off._infer_chunk_sync(pcm, 0.0, 2.0)
+    assert out_vi_off.action is ActionType.SOFT_INTERVENTION
+    assert out_vi_off.beep_spans
+    assert all(sp.mode is BeepMode.BEEP for sp in out_vi_off.beep_spans)
+    assert out_vi_off.toxic_prob == pytest.approx(0.0)
+
+    # 4. Unsupported lang ("ja") or low confidence (0.35): skips both classifiers,
+    #    no Silent Mute, Beeps unambiguous ("fuck", "vcl"), ignores benign ambiguous ("con chó", "hell")
+    engine_fb = HybridTranscriptEngine(device="cpu")
+    engine_fb._en_ready = True
+    engine_fb._vi_ready = True
+    engine_fb._whisper = _FakeWhisper(
+        [
+            (
+                [
+                    _make_segment(
+                        "fuck vcl hell",
+                        [("fuck", 0.1, 0.4), (" vcl", 0.5, 0.8), (" hell", 0.9, 1.2)],
+                    )
+                ],
+                _make_info("ja", 0.92),
+            ),
+            (
+                [
+                    _make_segment(
+                        "con chó đang chạy hell",
+                        [
+                            ("con", 0.1, 0.3),
+                            (" chó", 0.3, 0.5),
+                            (" đang", 0.5, 0.7),
+                            (" chạy", 0.7, 0.9),
+                            (" hell", 1.0, 1.2),
+                        ],
+                    )
+                ],
+                _make_info("vi", 0.35),
+            ),
+        ]
+    )
+    monkeypatch.setattr(
+        engine_fb, "_score_en_sync", lambda texts: pytest.fail("EN scorer must be skipped")
+    )
+    monkeypatch.setattr(
+        engine_fb, "_score_vi_sync", lambda texts: pytest.fail("VI scorer must be skipped")
+    )
+    out_ja = engine_fb._infer_chunk_sync(pcm, 0.0, 2.0)
+    assert out_ja.action is ActionType.SOFT_INTERVENTION
+    assert len(out_ja.beep_spans) == 2
+    assert all(sp.mode is BeepMode.BEEP for sp in out_ja.beep_spans)
+    assert out_ja.beep_spans[0].start_sec == pytest.approx(0.1)
+    assert out_ja.beep_spans[1].start_sec == pytest.approx(0.5)
+
+    out_low_conf = engine_fb._infer_chunk_sync(pcm, 2.0, 4.0)
+    assert out_low_conf.action is ActionType.ALLOW
+    assert out_low_conf.beep_spans == ()
+
+
+def test_sticky_language_cache_consensus_reset_and_thread_safety(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pcm = _make_nonzero_pcm()
+    whisper = _FakeWhisper(
+        [
+            # Chunk 1: clean EN (0.92) -> pending EN (1), NOT locked yet
+            (
+                [_make_segment("hello friend", [("hello", 0.1, 0.4), (" friend", 0.4, 0.8)])],
+                _make_info("en", 0.92),
+            ),
+            # Chunk 2: hallucinated VI (0.95) -> clean_segments == 0, must NOT vote
+            (
+                [
+                    _make_segment(
+                        "Cảm ơn các bạn đã theo dõi",
+                        [("Cảm", 0.1, 0.3), (" ơn", 0.3, 0.5)],
+                    )
+                ],
+                _make_info("vi", 0.95),
+            ),
+            # Chunk 3: clean VI (0.91) -> pending VI (1)
+            (
+                [_make_segment("xin chào bạn", [("xin", 0.1, 0.3), (" chào", 0.3, 0.6), (" bạn", 0.6, 0.9)])],
+                _make_info("vi", 0.91),
+            ),
+            # Chunk 4: clean VI (0.88) -> 2nd consecutive clean VI -> LOCKS "vi"
+            (
+                [_make_segment("hôm nay trời đẹp", [("hôm", 0.1, 0.3), (" nay", 0.3, 0.5), (" trời", 0.5, 0.7), (" đẹp", 0.7, 0.9)])],
+                _make_info("vi", 0.88),
+            ),
+            # Chunk 5: receives sticky language="vi", returns low avg_logprob=-1.35 -> resets sticky
+            (
+                [
+                    _make_segment(
+                        "nhiễu quá rồi",
+                        [("nhiễu", 0.1, 0.3), (" quá", 0.3, 0.6), (" rồi", 0.6, 0.9)],
+                        avg_logprob=-1.35,
+                    )
+                ],
+                _make_info("vi", 0.99),
+            ),
+            # Chunk 6: sticky was reset -> language=None
+            (
+                [_make_segment("hello again", [("hello", 0.1, 0.4), (" again", 0.4, 0.8)])],
+                _make_info("en", 0.90),
+            ),
+        ]
+    )
+
+    engine = HybridTranscriptEngine(device="cpu", whisper_auto_detect_lang=True)
+    engine._whisper = whisper
+    engine._en_ready = True
+    engine._vi_ready = True
+    monkeypatch.setattr(engine, "_score_en_sync", lambda texts: [0.05] * len(texts))
+    monkeypatch.setattr(engine, "_score_vi_sync", lambda texts: [0.05] * len(texts))
+
+    vid = "vid-sticky-1"
+    for idx in range(6):
+        engine._infer_chunk_sync(pcm, float(idx * 2), float(idx * 2 + 2), video_id=vid)
+
+    assert [c["language"] for c in whisper.calls] == [None, None, None, None, "vi", None]
+    for call in whisper.calls:
+        assert call["beam_size"] == 1
+        assert call["best_of"] == 1
+        assert call["condition_on_previous_text"] is False
+
+    # Thread safety and max=512 boundedness
+    errors: list[Exception] = []
+
+    def _worker(worker_id: int) -> None:
+        try:
+            for j in range(120):
+                key = f"video-{worker_id}-{j}"
+                engine._record_lang_observation(key, "vi", 0.95, True)
+                engine._record_lang_observation(key, "vi", 0.95, True)
+                _ = engine._get_sticky_lang(key)
+        except Exception as exc:  # pragma: no cover - test assertion
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert not errors
+    assert len(engine._sticky_langs) <= DEFAULT_STICKY_LANG_MAX_VIDEOS
+
+
+def test_load_fail_closed_visobert_sha256_and_ort_options(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    en_onnx = tmp_path / "en_model.onnx"
+    en_onnx.write_bytes(b"fake-en-onnx-bytes")
+    en_sha = hashlib.sha256(b"fake-en-onnx-bytes").hexdigest()
+
+    vi_onnx = tmp_path / "vi_model.onnx"
+    vi_onnx.write_bytes(b"fake-vi-onnx-bytes")
+
+    class _FakeSessionOptions:
+        def __init__(self) -> None:
+            self.intra_op_num_threads = 0
+            self.inter_op_num_threads = 0
+            self.enable_mem_pattern = False
+
+    fake_ort = types.SimpleNamespace(
+        SessionOptions=_FakeSessionOptions,
+        InferenceSession=lambda *args, **kwargs: types.SimpleNamespace(args=args, kwargs=kwargs),
+    )
+    fake_faster_whisper = types.SimpleNamespace(
+        WhisperModel=lambda *args, **kwargs: types.SimpleNamespace(args=args, kwargs=kwargs),
+    )
+    fake_transformers = types.SimpleNamespace(
+        AutoTokenizer=types.SimpleNamespace(
+            from_pretrained=lambda *args, **kwargs: types.SimpleNamespace()
+        )
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+    monkeypatch.setitem(sys.modules, "faster_whisper", fake_faster_whisper)
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+
+    # _build_ort_session_options(2, 1)
+    opts = _build_ort_session_options(2, 1)
+    assert opts.intra_op_num_threads == 2
+    assert opts.inter_op_num_threads == 1
+    assert opts.enable_mem_pattern is True
+
+    # Missing SHA-256 for visobert_onnx_path must fail closed
+    engine_missing = HybridTranscriptEngine(
+        device="cpu",
+        roberta_onnx_path=str(en_onnx),
+        roberta_onnx_sha256=en_sha,
+        visobert_onnx_path=str(vi_onnx),
+        visobert_onnx_sha256="",
+    )
+    with pytest.raises(ValueError, match="expected_sha256"):
+        engine_missing.load()
+
+    # Wrong SHA-256 for visobert_onnx_path must fail closed
+    engine_wrong = HybridTranscriptEngine(
+        device="cpu",
+        roberta_onnx_path=str(en_onnx),
+        roberta_onnx_sha256=en_sha,
+        visobert_onnx_path=str(vi_onnx),
+        visobert_onnx_sha256="f" * 64,
+    )
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        engine_wrong.load()
+
+
+def test_verify_label_order_sanity_and_tr_version() -> None:
+    mean_clean, mean_toxic = verify_label_order_sanity([0.05, 0.1], [0.9, 0.85])
+    assert mean_clean == pytest.approx(0.075)
+    assert mean_toxic == pytest.approx(0.875)
+
+    with pytest.raises(RuntimeError, match="Label order sanity check failed"):
+        verify_label_order_sanity([0.9], [0.1])
+
+    assert _TR_VERSION == "tr_v2"

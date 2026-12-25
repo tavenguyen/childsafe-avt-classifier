@@ -11,9 +11,12 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import logging
 import math
 import re
+import threading
 import unicodedata
+from collections import OrderedDict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +29,8 @@ from childsafe_api.domain.models import (
     TranscriptOutput,
 )
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets"
 DEFAULT_EN_LEXICON_PATH = DEFAULT_ASSETS_DIR / "ldnoobw_en.txt"
 DEFAULT_VI_LEXICON_PATH = DEFAULT_ASSETS_DIR / "ldnoobw_vi.txt"
@@ -33,6 +38,8 @@ DEFAULT_WHISPER_MODEL = "small"
 DEFAULT_WHISPER_REVISION = "main"
 DEFAULT_ROBERTA_MODEL_ID = "s-nlp/roberta_toxicity_classifier"
 DEFAULT_ROBERTA_REVISION = "048c25bb1e199b98802784f96325f4840f22145d"
+DEFAULT_VISOBERT_MODEL_ID = "nd-khoa/vihsd-uit-visobert"
+DEFAULT_VISOBERT_REVISION = "2996d7495edae8e963581fb90985706035656475"
 
 MAX_PCM_BYTES = 2 * 1024 * 1024
 MAX_SENTENCES_PER_CHUNK = 128
@@ -56,6 +63,51 @@ DEFAULT_MAX_REPETITION_RATIO = 0.6
 DEFAULT_SENTENCE_GAP_SEC = 0.5
 DEFAULT_TOXIC_BEEP_THRESHOLD = 0.5
 DEFAULT_TOXIC_MUTE_THRESHOLD = 0.7
+DEFAULT_VI_TOXIC_BEEP_THRESHOLD = 0.5
+DEFAULT_VI_TOXIC_MUTE_THRESHOLD = 0.8
+DEFAULT_WHISPER_AUTO_DETECT_LANG = True
+DEFAULT_STICKY_LANG_MAX_VIDEOS = 512
+DEFAULT_STICKY_LANG_MIN_PROB = 0.80
+DEFAULT_STICKY_LANG_REQUIRED_CHUNKS = 2
+DEFAULT_STICKY_LANG_RESET_AVG_LOGPROB = -1.2
+DEFAULT_MIN_LANG_CONFIDENCE = 0.50
+
+# Unambiguous EN + VI profanity terms used for fallback-only redaction (Beep only, never Mute).
+STRICT_UNAMBIGUOUS_TERMS: frozenset[str] = frozenset(
+    {
+        "fuck",
+        "fucking",
+        "fucked",
+        "fucker",
+        "motherfucker",
+        "shit",
+        "bullshit",
+        "bitch",
+        "cunt",
+        "địt",
+        "địt mẹ",
+        "địt con mẹ",
+        "đụ",
+        "đụ má",
+        "đụ mẹ",
+        "lồn",
+        "vãi lồn",
+        "cặc",
+        "buồi",
+        "đéo",
+        "vcl",
+        "vkl",
+        "đkm",
+        "dkm",
+        "đcm",
+        "dcm",
+        "đm",
+        "khốn nạn",
+        "dit me",
+        "du ma",
+        "vai lon",
+    }
+)
 
 # Common Whisper hallucination boilerplate phrases (lowercased, punctuation-stripped).
 _WHISPER_HALLUCINATION_PHRASES: frozenset[str] = frozenset(
@@ -72,7 +124,28 @@ _WHISPER_HALLUCINATION_PHRASES: frozenset[str] = frozenset(
         "music",
         "applause",
         "laughter",
+        "hãy subscribe cho kênh",
+        "cảm ơn các bạn đã theo dõi",
+        "cảm ơn các bạn đã xem video",
+        "đăng ký kênh để không bỏ lỡ",
+        "hẹn gặp lại các bạn",
+        "subscribe cho kênh",
+        "ghiền mì gõ",
+        "la la school",
+        "cảm ơn đã xem",
     }
+)
+
+_WHISPER_HALLUCINATION_SUBSTRINGS: tuple[str, ...] = (
+    "hãy subscribe cho kênh",
+    "cảm ơn các bạn đã theo dõi",
+    "cảm ơn các bạn đã xem video",
+    "đăng ký kênh để không bỏ lỡ",
+    "hẹn gặp lại các bạn",
+    "subscribe cho kênh",
+    "ghiền mì gõ",
+    "la la school",
+    "cảm ơn đã xem",
 )
 
 # Common character obfuscation substitutions for T1 masked profanity detection.
@@ -90,7 +163,31 @@ _LEET_MAP: dict[str, str] = {
 }
 
 _MASK_CHARS: frozenset[str] = frozenset({"*", "#", "•"})
-_EDGE_STRIP_CHARS = "".join(ch for ch in (",", ";", ":", ".", "?", "(", ")", "[", "]", "{", "}", "\"", "'", "/", "\\", "|", "-", "_"))
+_EDGE_STRIP_CHARS = "".join(
+    ch
+    for ch in (
+        " ",
+        "!",
+        ",",
+        ";",
+        ":",
+        ".",
+        "?",
+        "(",
+        ")",
+        "[",
+        "]",
+        "{",
+        "}",
+        "\"",
+        "'",
+        "/",
+        "\\",
+        "|",
+        "-",
+        "_",
+    )
+)
 _TOKEN_RE = re.compile(r"[^\s,;:.?()\[\]{}\"'/\\|]+", re.UNICODE)
 _SPACE_RE = re.compile(r"\s+")
 
@@ -112,6 +209,7 @@ class TranscriptSegment:
     start_sec: float
     end_sec: float
     no_speech_prob: float = 0.0
+    avg_logprob: float = 0.0
     words: tuple[WordTimestamp, ...] = ()
 
 
@@ -133,13 +231,14 @@ def _normalize_text(text: str) -> str:
 
 def _strip_accents(text: str) -> str:
     """Strip combining diacritics for ASCII fallback matching (e.g., masked forms)."""
-    nfd = unicodedata.normalize("NFD", text)
+    replaced = text.replace("đ", "d").replace("Đ", "D")
+    nfd = unicodedata.normalize("NFD", replaced)
     return "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
 
 
 def _deobfuscate_token(token: str) -> str:
     """Apply basic leetspeak normalization while preserving `*` mask characters."""
-    cleaned = token.lower().strip(_EDGE_STRIP_CHARS)
+    cleaned = token.lower().strip().strip(_EDGE_STRIP_CHARS)
     out_chars: list[str] = []
     for ch in cleaned:
         if ch in _MASK_CHARS:
@@ -300,6 +399,9 @@ def _repetition_ratio(text: str) -> float:
     return 1.0 - (unique_count / len(tokens))
 
 
+_STRICT_LEXICON_MATCHER = LexiconMatcher(STRICT_UNAMBIGUOUS_TERMS, languages=("en", "vi"))
+
+
 def filter_hallucinated_segments(
     segments: Sequence[TranscriptSegment],
     *,
@@ -315,6 +417,12 @@ def filter_hallucinated_segments(
         if not cleaned:
             continue
         if cleaned in _WHISPER_HALLUCINATION_PHRASES:
+            continue
+        if (
+            len(cleaned.split()) <= 18
+            and any(sub in cleaned for sub in _WHISPER_HALLUCINATION_SUBSTRINGS)
+            and not _STRICT_LEXICON_MATCHER.matches_text(seg.text)
+        ):
             continue
         if _repetition_ratio(cleaned) > max_repetition_ratio:
             continue
@@ -451,18 +559,52 @@ def build_beep_spans(
 
 
 def _softmax_prob_toxic(logits: Sequence[float]) -> float:
+    """Return P(toxic) for 1-logit binary, 2-class [neutral, toxic], or 3-class [clean, off, hate]."""
     vals = [float(v) for v in logits]
     if len(vals) == 1:
         x = max(-60.0, min(60.0, vals[0]))
         return 1.0 / (1.0 + math.exp(-x))
+    if len(vals) < 2:
+        return 0.0
     max_v = max(vals)
     exps = [math.exp(v - max_v) for v in vals]
     total = sum(exps)
-    return exps[1] / total if total > 0.0 else 0.0
+    return sum(exps[1:]) / total if total > 0.0 else 0.0
+
+
+def _build_ort_session_options(intra_threads: int = 2, inter_threads: int = 1) -> Any:
+    """Build ONNX Runtime SessionOptions tuned for bounded CPU thread usage."""
+    import onnxruntime as ort
+
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = intra_threads
+    opts.inter_op_num_threads = inter_threads
+    opts.enable_mem_pattern = True
+    return opts
+
+
+def _load_tokenizer_for_onnx(onnx_path: Path, model_id: str, revision: str) -> Any:
+    """Load tokenizer from sibling local files if present, otherwise pinned HF repo."""
+    from transformers import AutoTokenizer
+
+    parent = onnx_path.parent
+    if (parent / "tokenizer.json").exists() or (parent / "sentencepiece.bpe.model").exists():
+        # Local sibling dir of a SHA-256 verified ONNX artifact; local_files_only blocks hub fetches.
+        return AutoTokenizer.from_pretrained(  # nosec B615
+            str(parent),
+            local_files_only=True,
+            trust_remote_code=False,
+        )
+    validated_rev = _validate_hf_revision(revision, label="revision")
+    return AutoTokenizer.from_pretrained(
+        model_id,
+        revision=validated_rev,
+        trust_remote_code=False,
+    )
 
 
 class HybridTranscriptEngine:
-    """Production TranscriptEngine: faster-whisper + RoBERTa (ONNX INT8 on CPU / FP16 on CUDA)."""
+    """Production TranscriptEngine: faster-whisper + EN RoBERTa + optional VI ViSoBERT."""
 
     def __init__(
         self,
@@ -475,8 +617,15 @@ class HybridTranscriptEngine:
         allow_unverified_onnx: bool = False,
         roberta_model_id: str = DEFAULT_ROBERTA_MODEL_ID,
         roberta_revision: str = DEFAULT_ROBERTA_REVISION,
+        visobert_onnx_path: str = "",
+        visobert_onnx_sha256: str = "",
+        visobert_model_id: str = DEFAULT_VISOBERT_MODEL_ID,
+        visobert_revision: str = DEFAULT_VISOBERT_REVISION,
         toxic_beep_threshold: float = DEFAULT_TOXIC_BEEP_THRESHOLD,
         toxic_mute_threshold: float = DEFAULT_TOXIC_MUTE_THRESHOLD,
+        vi_toxic_beep_threshold: float = DEFAULT_VI_TOXIC_BEEP_THRESHOLD,
+        vi_toxic_mute_threshold: float = DEFAULT_VI_TOXIC_MUTE_THRESHOLD,
+        whisper_auto_detect_lang: bool = DEFAULT_WHISPER_AUTO_DETECT_LANG,
         en_lexicon_path: Path = DEFAULT_EN_LEXICON_PATH,
         vi_lexicon_path: Path = DEFAULT_VI_LEXICON_PATH,
     ) -> None:
@@ -488,22 +637,93 @@ class HybridTranscriptEngine:
         self._allow_unverified_onnx = allow_unverified_onnx
         self._roberta_model_id = roberta_model_id
         self._roberta_revision = roberta_revision
+        self._visobert_onnx_path = visobert_onnx_path
+        self._visobert_onnx_sha256 = visobert_onnx_sha256
+        self._visobert_model_id = visobert_model_id
+        self._visobert_revision = visobert_revision
         self._toxic_beep_threshold = toxic_beep_threshold
         self._toxic_mute_threshold = toxic_mute_threshold
+        self._vi_toxic_beep_threshold = vi_toxic_beep_threshold
+        self._vi_toxic_mute_threshold = vi_toxic_mute_threshold
+        self._whisper_auto_detect_lang = whisper_auto_detect_lang
 
         self._matchers: dict[str, LexiconMatcher] = {
             "en": LexiconMatcher.from_files(en_lexicon_path, languages=("en",)),
             "vi": LexiconMatcher.from_files(vi_lexicon_path, en_lexicon_path, languages=("vi", "en")),
+            "strict": _STRICT_LEXICON_MATCHER,
         }
         self._whisper: Any = None
         self._tokenizer: Any = None
         self._onnx_session: Any = None
         self._roberta_torch: Any = None
+        self._vi_tokenizer: Any = None
+        self._vi_onnx_session: Any = None
+        self._vi_torch: Any = None
+        self._en_ready = False
+        self._vi_ready = False
         self._is_ready = False
+
+        self._lang_lock = threading.Lock()
+        self._sticky_langs: OrderedDict[str, str] = OrderedDict()
+        self._pending_langs: OrderedDict[str, tuple[str, int]] = OrderedDict()
 
     @property
     def is_ready(self) -> bool:
         return self._is_ready
+
+    @property
+    def en_ready(self) -> bool:
+        return self._en_ready
+
+    @property
+    def vi_ready(self) -> bool:
+        return self._vi_ready
+
+    def _get_sticky_lang(self, video_id: str | None) -> str | None:
+        if not video_id:
+            return None
+        with self._lang_lock:
+            lang = self._sticky_langs.get(video_id)
+            if lang is not None:
+                self._sticky_langs.move_to_end(video_id)
+            return lang
+
+    def _record_lang_observation(
+        self,
+        video_id: str | None,
+        lang: str,
+        lang_prob: float,
+        has_clean_speech: bool,
+    ) -> None:
+        if not video_id or not has_clean_speech:
+            return
+        norm_lang = lang.strip().lower()[:2]
+        if norm_lang not in {"en", "vi"} or lang_prob < DEFAULT_STICKY_LANG_MIN_PROB:
+            return
+        with self._lang_lock:
+            if video_id in self._sticky_langs:
+                self._sticky_langs.move_to_end(video_id)
+                return
+            prev = self._pending_langs.get(video_id)
+            count = prev[1] + 1 if prev is not None and prev[0] == norm_lang else 1
+            if count >= DEFAULT_STICKY_LANG_REQUIRED_CHUNKS:
+                self._pending_langs.pop(video_id, None)
+                self._sticky_langs[video_id] = norm_lang
+                self._sticky_langs.move_to_end(video_id)
+                while len(self._sticky_langs) > DEFAULT_STICKY_LANG_MAX_VIDEOS:
+                    self._sticky_langs.popitem(last=False)
+            else:
+                self._pending_langs[video_id] = (norm_lang, count)
+                self._pending_langs.move_to_end(video_id)
+                while len(self._pending_langs) > DEFAULT_STICKY_LANG_MAX_VIDEOS:
+                    self._pending_langs.popitem(last=False)
+
+    def _reset_sticky_lang(self, video_id: str | None) -> None:
+        if not video_id:
+            return
+        with self._lang_lock:
+            self._sticky_langs.pop(video_id, None)
+            self._pending_langs.pop(video_id, None)
 
     def load(self) -> None:
         """Load ASR and toxicity models using lazy imports."""
@@ -530,12 +750,15 @@ class HybridTranscriptEngine:
             )
             whisper_target = snapshot_download(repo_id=repo_id, revision=whisper_rev)
 
-        self._whisper = WhisperModel(
-            whisper_target,
-            device=whisper_device,
-            compute_type=compute_type,
-        )
+        whisper_kwargs: dict[str, Any] = {
+            "device": whisper_device,
+            "compute_type": compute_type,
+        }
+        if whisper_device == "cpu":
+            whisper_kwargs["cpu_threads"] = 2
+        self._whisper = WhisperModel(whisper_target, **whisper_kwargs)
 
+        # --- EN RoBERTa ---
         if self._device == "cpu" and self._roberta_onnx_path:
             onnx_path = Path(self._roberta_onnx_path)
             if not onnx_path.is_file():
@@ -544,23 +767,14 @@ class HybridTranscriptEngine:
                 verify_file_sha256(onnx_path, self._roberta_onnx_sha256)
             import onnxruntime as ort
 
-            roberta_rev = _validate_hf_revision(
-                self._roberta_revision, label="roberta_revision"
+            self._tokenizer = _load_tokenizer_for_onnx(
+                onnx_path,
+                self._roberta_model_id,
+                self._roberta_revision,
             )
-            if (onnx_path.parent / "tokenizer.json").exists():
-                self._tokenizer = AutoTokenizer.from_pretrained(
-                    str(onnx_path.parent),
-                    revision=roberta_rev,
-                    trust_remote_code=False,
-                )
-            else:
-                self._tokenizer = AutoTokenizer.from_pretrained(
-                    self._roberta_model_id,
-                    revision=roberta_rev,
-                    trust_remote_code=False,
-                )
             self._onnx_session = ort.InferenceSession(
                 str(onnx_path),
+                sess_options=_build_ort_session_options(2, 1),
                 providers=["CPUExecutionProvider"],
             )
         else:
@@ -585,18 +799,76 @@ class HybridTranscriptEngine:
                 self._roberta_torch = model.to("cuda", dtype=torch.float16).eval()
             else:
                 self._roberta_torch = model.to("cpu", dtype=torch.float32).eval()
+        self._en_ready = True
+
+        # --- VI ViSoBERT (optional on CPU; never crashes EN if unconfigured) ---
+        if self._device == "cpu":
+            if self._visobert_onnx_path:
+                vi_onnx_path = Path(self._visobert_onnx_path)
+                if not vi_onnx_path.is_file():
+                    raise FileNotFoundError(f"ViSoBERT ONNX artifact not found: {vi_onnx_path}")
+                if not self._allow_unverified_onnx or self._visobert_onnx_sha256:
+                    verify_file_sha256(vi_onnx_path, self._visobert_onnx_sha256)
+                import onnxruntime as ort
+
+                self._vi_tokenizer = _load_tokenizer_for_onnx(
+                    vi_onnx_path,
+                    self._visobert_model_id,
+                    self._visobert_revision,
+                )
+                self._vi_onnx_session = ort.InferenceSession(
+                    str(vi_onnx_path),
+                    sess_options=_build_ort_session_options(2, 1),
+                    providers=["CPUExecutionProvider"],
+                )
+                self._vi_ready = True
+            else:
+                logger.warning(
+                    "visobert_onnx_path is empty on CPU; Vietnamese classifier disabled "
+                    "(strict unambiguous lexicon fallback active)."
+                )
+                self._vi_ready = False
+        else:
+            import torch
+            from transformers import AutoModelForSequenceClassification
+
+            visobert_rev = _validate_hf_revision(
+                self._visobert_revision, label="visobert_revision"
+            )
+            self._vi_tokenizer = AutoTokenizer.from_pretrained(
+                self._visobert_model_id,
+                revision=visobert_rev,
+                trust_remote_code=False,
+            )
+            vi_model = AutoModelForSequenceClassification.from_pretrained(
+                self._visobert_model_id,
+                revision=visobert_rev,
+                trust_remote_code=False,
+                use_safetensors=True,
+            )
+            if torch.cuda.is_available():
+                self._vi_torch = vi_model.to("cuda", dtype=torch.float16).eval()
+            else:
+                self._vi_torch = vi_model.to("cpu", dtype=torch.float32).eval()
+            self._vi_ready = True
 
         self._is_ready = True
 
-    def _score_toxicity_sync(self, texts: Sequence[str]) -> list[float]:
+    @staticmethod
+    def _run_classifier_sync(
+        texts: Sequence[str],
+        tokenizer: Any,
+        onnx_session: Any,
+        torch_model: Any,
+    ) -> list[float]:
         if not texts:
             return []
-        if self._onnx_session is not None:
+        if onnx_session is not None:
             import numpy as np
 
             probs: list[float] = []
             for text in texts:
-                encoded = self._tokenizer(
+                encoded = tokenizer(
                     text,
                     truncation=True,
                     max_length=128,
@@ -606,26 +878,45 @@ class HybridTranscriptEngine:
                     "input_ids": encoded["input_ids"].astype(np.int64),
                     "attention_mask": encoded["attention_mask"].astype(np.int64),
                 }
-                logits = self._onnx_session.run(None, ort_inputs)[0][0]
+                logits = onnx_session.run(None, ort_inputs)[0][0]
                 probs.append(_softmax_prob_toxic(logits))
             return probs
 
         import torch
 
         probs = []
-        target_device = next(self._roberta_torch.parameters()).device
+        target_device = next(torch_model.parameters()).device
         with torch.inference_mode():
             for text in texts:
-                encoded = self._tokenizer(
+                encoded = tokenizer(
                     text,
                     truncation=True,
                     max_length=128,
                     return_tensors="pt",
                 )
                 encoded = {k: v.to(target_device) for k, v in encoded.items()}
-                logits = self._roberta_torch(**encoded).logits[0].float().cpu().tolist()
+                logits = torch_model(**encoded).logits[0].float().cpu().tolist()
                 probs.append(_softmax_prob_toxic(logits))
         return probs
+
+    def _score_en_sync(self, texts: Sequence[str]) -> list[float]:
+        return self._run_classifier_sync(
+            texts,
+            self._tokenizer,
+            self._onnx_session,
+            self._roberta_torch,
+        )
+
+    def _score_vi_sync(self, texts: Sequence[str]) -> list[float]:
+        return self._run_classifier_sync(
+            texts,
+            self._vi_tokenizer,
+            self._vi_onnx_session,
+            self._vi_torch,
+        )
+
+    def _score_toxicity_sync(self, texts: Sequence[str]) -> list[float]:
+        return self._score_en_sync(texts)
 
     def _infer_chunk_sync(
         self,
@@ -633,6 +924,7 @@ class HybridTranscriptEngine:
         chunk_start_sec: float,
         chunk_end_sec: float,
         audio_lang: str | None = None,
+        video_id: str | None = None,
     ) -> TranscriptOutput:
         import numpy as np
 
@@ -656,13 +948,22 @@ class HybridTranscriptEngine:
         if audio_np.size == 0 or float(np.max(np.abs(audio_np))) < 1e-5:
             return TranscriptOutput(language=lang_hint, action=ActionType.ALLOW, toxic_prob=0.0)
 
+        sticky_lang = self._get_sticky_lang(video_id) if self._whisper_auto_detect_lang else None
+        whisper_lang = sticky_lang if self._whisper_auto_detect_lang else normalized_lang
+
         raw_segments, info = self._whisper.transcribe(
             audio_np,
-            language=normalized_lang,
+            language=whisper_lang,
+            beam_size=1,
+            best_of=1,
             word_timestamps=True,
             vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 300, "speech_pad_ms": 200},
+            condition_on_previous_text=False,
         )
-        detected_lang = str(getattr(info, "language", None) or lang_hint).lower()
+        detected_lang = str(getattr(info, "language", None) or whisper_lang or lang_hint).lower()
+        lang_prob = float(getattr(info, "language_probability", 1.0))
+
         segments: list[TranscriptSegment] = []
         for seg in raw_segments:
             words = tuple(
@@ -679,11 +980,21 @@ class HybridTranscriptEngine:
                     start_sec=chunk_start_sec + float(getattr(seg, "start", 0.0)),
                     end_sec=chunk_start_sec + float(getattr(seg, "end", 0.0)),
                     no_speech_prob=float(getattr(seg, "no_speech_prob", 0.0)),
+                    avg_logprob=float(getattr(seg, "avg_logprob", 0.0)),
                     words=words,
                 )
             )
 
         clean_segments = filter_hallucinated_segments(segments)
+        has_clean_speech = len(clean_segments) > 0
+        if self._whisper_auto_detect_lang and video_id:
+            if sticky_lang is not None and has_clean_speech:
+                mean_logprob = sum(s.avg_logprob for s in clean_segments) / len(clean_segments)
+                if mean_logprob < DEFAULT_STICKY_LANG_RESET_AVG_LOGPROB:
+                    self._reset_sticky_lang(video_id)
+            else:
+                self._record_lang_observation(video_id, detected_lang, lang_prob, has_clean_speech)
+
         all_words = [w for seg in clean_segments for w in seg.words]
         sentences = split_words_into_sentences(all_words, gap_sec=DEFAULT_SENTENCE_GAP_SEC)
         if not sentences:
@@ -691,16 +1002,38 @@ class HybridTranscriptEngine:
         if len(sentences) > MAX_SENTENCES_PER_CHUNK:
             sentences = sentences[:MAX_SENTENCES_PER_CHUNK]
 
-        toxic_probs = self._score_toxicity_sync([s.text for s in sentences])
-        matcher = self._matchers["vi"] if detected_lang.startswith("vi") else self._matchers["en"]
+        if (
+            detected_lang.startswith("vi")
+            and lang_prob >= DEFAULT_MIN_LANG_CONFIDENCE
+            and self.vi_ready
+        ):
+            toxic_probs = self._score_vi_sync([s.text for s in sentences])
+            matcher = self._matchers["vi"]
+            beep_thr = self._vi_toxic_beep_threshold
+            mute_thr = self._vi_toxic_mute_threshold
+        elif (
+            detected_lang.startswith("en")
+            and lang_prob >= DEFAULT_MIN_LANG_CONFIDENCE
+            and self.en_ready
+        ):
+            toxic_probs = self._score_en_sync([s.text for s in sentences])
+            matcher = self._matchers["en"]
+            beep_thr = self._toxic_beep_threshold
+            mute_thr = self._toxic_mute_threshold
+        else:
+            toxic_probs = [0.0] * len(sentences)
+            matcher = self._matchers["strict"]
+            beep_thr = 0.0
+            mute_thr = 1.1
+
         spans, max_toxic, action = build_beep_spans(
             sentences,
             toxic_probs,
             matcher,
             own_start=chunk_start_sec,
             own_end=chunk_end_sec,
-            toxic_beep_threshold=self._toxic_beep_threshold,
-            toxic_mute_threshold=self._toxic_mute_threshold,
+            toxic_beep_threshold=beep_thr,
+            toxic_mute_threshold=mute_thr,
         )
         return TranscriptOutput(
             language=detected_lang,
@@ -719,11 +1052,11 @@ class HybridTranscriptEngine:
         video_id: str | None = None,
     ) -> TranscriptOutput:
         """Run VAD + ASR + Toxicity + Lexicon moderation off the event loop."""
-        _ = video_id
         return await asyncio.to_thread(
             self._infer_chunk_sync,
             pcm_bytes,
             chunk_start_sec,
             chunk_end_sec,
             audio_lang,
+            video_id,
         )

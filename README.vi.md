@@ -273,7 +273,35 @@ Checkpoint serving mặc định: `s-nlp/roberta_toxicity_classifier` (pin SHA `
 }
 ```
 
-### 7. Silero VAD (Phát hiện đoạn có tiếng nói)
+### 7. ViSoBERT & ViHSD (Phân loại ngôn từ độc hại tiếng Việt)
+
+Checkpoint serving tiếng Việt mặc định: `nd-khoa/vihsd-uit-visobert` (MIT License, pin SHA `2996d7495edae8e963581fb90985706035656475`, dựa trên `uitnlp/visobert`, XLM-RoBERTa 12 lớp / 768 chiều, không cần tách từ tiếng Việt). Dự đoán 3 lớp (`0=CLEAN`, `1=OFFENSIVE`, `2=HATE`) với `P(toxic) = P(OFFENSIVE) + P(HATE)`. Xuất sang ONNX INT8 (`~110–150 MB`, cổng parity `mean_abs_diff < 0.02`, tự động fallback FP32 nếu INT8 vượt `0.02`) kèm kiểm tra tự động Label-Order Sanity Check (`mean_toxic >= 0.65`, `mean_clean <= 0.25`).
+
+```bibtex
+@inproceedings{nguyen-etal-2023-visobert,
+  title     = {{ViSoBERT}: A Pre-Trained Language Model for Vietnamese Social Media Text Processing},
+  author    = {Nguyen, Nam and Phan, Thang and Nguyen, Duc-Vu and Nguyen, Kiet},
+  booktitle = {Proceedings of the 2023 Conference on Empirical Methods in Natural Language Processing},
+  month     = dec,
+  year      = {2023},
+  address   = {Singapore},
+  publisher = {Association for Computational Linguistics},
+  pages     = {5191--5207}
+}
+```
+
+```bibtex
+@inproceedings{luu2021large,
+  title     = {A Large-Scale Dataset for Hate Speech Detection on Vietnamese Social Media Texts},
+  author    = {Luu, Son T. and Nguyen, Kiet Van and Nguyen, Ngan Luu-Thuy},
+  booktitle = {International Conference on Industrial, Engineering and Other Applications of Applied Intelligent Systems (IEA/AIE)},
+  pages     = {415--426},
+  year      = {2021},
+  publisher = {Springer}
+}
+```
+
+### 8. Silero VAD (Phát hiện đoạn có tiếng nói)
 
 Tích hợp trong `faster-whisper` để lọc khoảng lặng trước khi nhận dạng: Silero Team, *Silero VAD: pre-trained enterprise-grade Voice Activity Detector (VAD)*, [snakers4/silero-vad](https://github.com/snakers4/silero-vad).
 
@@ -291,4 +319,5 @@ Tích hợp trong `faster-whisper` để lọc khoảng lặng trước khi nh�
 | Âm thanh phi ngôn ngữ | `MIT/ast-finetuned-audioset-10-10-0.4593` | `16 kHz` mono PCM | `768`-d | `--ast-id` |
 | VAD | `snakers4/silero-vad` | `16 kHz` mono PCM | Speech segments | tích hợp `faster-whisper` |
 | ASR (mốc thời gian từ) | `Systran/faster-whisper-small` | `16 kHz` mono PCM (chunk `8 s`) | Text + timestamps | `CHILDSAFE_WHISPER_MODEL` |
-| Phân loại độc hại | `s-nlp/roberta_toxicity_classifier` (ONNX INT8) | Câu văn bản | `toxic_prob` | `CHILDSAFE_ROBERTA_ONNX_PATH` |
+| Phân loại độc hại (EN) | `s-nlp/roberta_toxicity_classifier` (ONNX INT8) | Câu văn bản | `toxic_prob` | `CHILDSAFE_ROBERTA_ONNX_PATH` |
+| Phân loại độc hại (VI) | `nd-khoa/vihsd-uit-visobert` (ONNX INT8 / FP32 fallback) | Câu văn bản (không cần tách từ) | `P(OFFENSIVE) + P(HATE)` | — |

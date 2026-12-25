@@ -77,6 +77,11 @@ class Settings(BaseSettings):
     roberta_onnx_sha256: str = ""
     toxic_beep_threshold: float = 0.5
     toxic_mute_threshold: float = 0.7
+    visobert_onnx_path: str = ""
+    visobert_onnx_sha256: str = ""
+    vi_toxic_beep_threshold: float = 0.5
+    vi_toxic_mute_threshold: float = 0.8
+    whisper_auto_detect_lang: bool = True
 
     # --- Optional yt-dlp auth/egress & Redis URL ---
     ytdlp_cookies_b64: SecretStr = SecretStr("")

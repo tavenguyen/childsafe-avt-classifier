@@ -1,55 +1,73 @@
 # Source: LDNOOBW Vietnamese curated subset
 # ChildSafe AVT Vietnamese profanity filter lexicon (lowercase, one term per line).
-# Common profanity terms used for child-safe audio beep filtering.
+# Group 1: Full-diacritic Vietnamese terms matching faster-whisper output.
+# Group 2: Explicit vetted unambiguous unaccented / teencode subset.
 
-ba may
-bo may
-buoi
-cac
-chich
+# --- Group 1: Full-diacritic Vietnamese ---
+buồi
+cặc
+chịch
+chó chết
+con chó
+con đĩ
+con mẹ mày
+cục cứt
+cứt
+đần độn
+đê tiện
+đéo
+đĩ
+đĩ mẹ
+đĩ mẹ mày
+địt
+địt con mẹ
+địt mẹ
+địt mẹ mày
+đồ ngu
+đụ
+đụ má
+đụ mẹ
+hãm lồn
+khốn nạn
+lồn
+mất dạy
+mẹ kiếp
+mẹ mày
+ngu si
+óc chó
+phế vật
+ranh con
+súc vật
+thằng chó
+thằng điên
+thằng ngu
+vãi
+vãi cặc
+vãi lồn
+xạo lồn
+
+# --- Group 2: Unambiguous unaccented / teencode ---
 cho chet
-chui the
-con cho
-con di
-con me may
-cuc cut
-cut
-dan don
-de tien
-di me
-di me may
-dit
-dit con me
+cmm
+dcm
+đcm
 dit me
-dit me may
 dkm
+đkm
 dm
+đm
 dmm
-du
 du ma
 du me
-giao cau
-ham loz
 khon nan
 l0n
-lon
 loz
 mat day
-me kiep
-me may
-ngu si
 oc cho
 phe vat
-ranh con
 suc vat
-thang cho
-thang dien
-thang ngu
-tinh trung
-vai
-vai cac
 vai lon
 vcl
+vkl
 vl
 vlon
-xao lon

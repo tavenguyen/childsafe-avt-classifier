@@ -273,7 +273,35 @@ Default serving checkpoint: `s-nlp/roberta_toxicity_classifier` (pinned SHA `048
 }
 ```
 
-### 7. Silero VAD (Voice Activity Detection)
+### 7. ViSoBERT & ViHSD (Vietnamese Toxicity Classification)
+
+Default Vietnamese serving checkpoint: `nd-khoa/vihsd-uit-visobert` (MIT License, pinned SHA `2996d7495edae8e963581fb90985706035656475`, based on `uitnlp/visobert`, XLM-RoBERTa 12-layer / 768 hidden, no word segmentation required). Predicts 3 classes (`0=CLEAN`, `1=OFFENSIVE`, `2=HATE`) with `P(toxic) = P(OFFENSIVE) + P(HATE)`. Exported to ONNX INT8 (`~110–150 MB`, parity gate `mean_abs_diff < 0.02`, automatic FP32 fallback if INT8 exceeds `0.02`) and validated by an automated Label-Order Sanity Check (`mean_toxic >= 0.65`, `mean_clean <= 0.25`).
+
+```bibtex
+@inproceedings{nguyen-etal-2023-visobert,
+  title     = {{ViSoBERT}: A Pre-Trained Language Model for Vietnamese Social Media Text Processing},
+  author    = {Nguyen, Nam and Phan, Thang and Nguyen, Duc-Vu and Nguyen, Kiet},
+  booktitle = {Proceedings of the 2023 Conference on Empirical Methods in Natural Language Processing},
+  month     = dec,
+  year      = {2023},
+  address   = {Singapore},
+  publisher = {Association for Computational Linguistics},
+  pages     = {5191--5207}
+}
+```
+
+```bibtex
+@inproceedings{luu2021large,
+  title     = {A Large-Scale Dataset for Hate Speech Detection on Vietnamese Social Media Texts},
+  author    = {Luu, Son T. and Nguyen, Kiet Van and Nguyen, Ngan Luu-Thuy},
+  booktitle = {International Conference on Industrial, Engineering and Other Applications of Applied Intelligent Systems (IEA/AIE)},
+  pages     = {415--426},
+  year      = {2021},
+  publisher = {Springer}
+}
+```
+
+### 8. Silero VAD (Voice Activity Detection)
 
 Integrated via `faster-whisper` to filter silence before ASR decoding: Silero Team, *Silero VAD: pre-trained enterprise-grade Voice Activity Detector (VAD)*, [snakers4/silero-vad](https://github.com/snakers4/silero-vad).
 
@@ -291,4 +319,5 @@ Integrated via `faster-whisper` to filter silence before ASR decoding: Silero Te
 | Audio (non-speech) | `MIT/ast-finetuned-audioset-10-10-0.4593` | `16 kHz` mono PCM | `768`-d | `--ast-id` |
 | VAD | `snakers4/silero-vad` | `16 kHz` mono PCM | Speech segments | built into `faster-whisper` |
 | ASR (word timestamps) | `Systran/faster-whisper-small` | `16 kHz` mono PCM (`8 s` chunk) | Text + timestamps | `CHILDSAFE_WHISPER_MODEL` |
-| Toxicity classifier | `s-nlp/roberta_toxicity_classifier` (ONNX INT8) | Sentence text | `toxic_prob` | `CHILDSAFE_ROBERTA_ONNX_PATH` |
+| Toxicity classifier (EN) | `s-nlp/roberta_toxicity_classifier` (ONNX INT8) | Sentence text | `toxic_prob` | `CHILDSAFE_ROBERTA_ONNX_PATH` |
+| Toxicity classifier (VI) | `nd-khoa/vihsd-uit-visobert` (ONNX INT8 / FP32 fallback) | Sentence text (no segmentation) | `P(OFFENSIVE) + P(HATE)` | — |
