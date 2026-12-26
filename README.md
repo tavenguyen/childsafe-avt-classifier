@@ -127,7 +127,9 @@ Test suites live under [tests/api](tests/api), [tests/security](tests/security),
 
 ### Backup Demo Video
 
-~2-minute backup demo video: [TBD: add backup demo video URL after recording]
+Synchronized side-by-side comparison on real footage: the unblocked stream (left) continues straight toward the shooting scene, while **ChildSafe AVT** (right, with live Demo HUD showing `stream: av | transcript`) triggers `HARD_BLOCK` right before it.
+
+![Side-by-side comparison: without extension vs ChildSafe AVT live HARD_BLOCK](docs/assets/showcase/hard_block_demo.gif)
 
 ## Local Helper Service (`127.0.0.1:8000`)
 

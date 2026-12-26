@@ -127,7 +127,9 @@ Các bộ test nằm tại [tests/api](tests/api), [tests/security](tests/securi
 
 ### Video demo dự phòng
 
-Video demo dự phòng (~2 phút): [TBD: add backup demo video URL after recording]
+So sánh đồng bộ theo đúng giây trên cùng một video thực tế: bản không bật Extension (trái) tiếp tục chạy tới cảnh nổ súng, trong khi **ChildSafe AVT** (phải, kèm Demo HUD hiển thị `stream: av | transcript`) kích hoạt **`HARD_BLOCK`** ngay trước đó.
+
+![So sánh song song: không bật Extension vs ChildSafe AVT HARD_BLOCK trực tiếp](docs/assets/showcase/hard_block_demo.gif)
 
 ## Local Helper Service (`127.0.0.1:8000`)
 
