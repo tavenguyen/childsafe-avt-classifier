@@ -28,6 +28,7 @@
   const SEEK_DEBOUNCE_MS = 120;
   const SCHEDULER_INTERVAL_MS = 500;
   const TRANSCRIPT_WARMUP_RETRY_MS = 2_000;
+  const TRANSCRIPT_SAFE_START_WAIT_MS = 2_500;
   const PLAYER_WAIT_TIMEOUT_MS = 5_000;
   const READY_CACHE_MS = 60_000;
   const READY_MAX_ATTEMPTS = 3;
@@ -63,6 +64,8 @@
       this.seekDebounceTimer = null;
       /** @type {number | null} */
       this.transcriptRetryTimer = null;
+      /** @type {number | null} */
+      this.transcriptSafeStartTimer = null;
       /** @type {MutationObserver | null} */
       this.playerObserver = null;
       /** @type {number | null} */
@@ -114,6 +117,9 @@
       this.sawHardBlock = false;
       this.sawBeepOrMute = false;
       this.maxProbSeen = 0;
+      this.transcriptWarmingOrFailed = false;
+      this.waitingForTranscriptChunkIdx = null;
+      this.pendingSafeStartAction = null;
 
       this._onNavigateFinish = this._handleNavigateFinish.bind(this);
       this._onSeeking = this._handleSeeking.bind(this);
@@ -321,6 +327,10 @@
         clearTimeout(this.transcriptRetryTimer);
         this.transcriptRetryTimer = null;
       }
+      if (this.transcriptSafeStartTimer !== null) {
+        clearTimeout(this.transcriptSafeStartTimer);
+        this.transcriptSafeStartTimer = null;
+      }
       if (this.playerWaitTimer !== null) {
         clearTimeout(this.playerWaitTimer);
         this.playerWaitTimer = null;
@@ -376,6 +386,9 @@
       this.sawHardBlock = false;
       this.sawBeepOrMute = false;
       this.maxProbSeen = 0;
+      this.transcriptWarmingOrFailed = false;
+      this.waitingForTranscriptChunkIdx = null;
+      this.pendingSafeStartAction = null;
       this.isHardBlocked = false;
       this.isSpecialNotice = false;
       this.isColdStart = true;
@@ -914,6 +927,12 @@
         clearTimeout(this.seekDebounceTimer);
         this.seekDebounceTimer = null;
       }
+      if (this.transcriptSafeStartTimer !== null) {
+        clearTimeout(this.transcriptSafeStartTimer);
+        this.transcriptSafeStartTimer = null;
+      }
+      this.waitingForTranscriptChunkIdx = null;
+      this.pendingSafeStartAction = null;
       this.isSeeking = false;
       this.seekingSinceMs = 0;
       this.callbacks.onSafeCurtain({ active: false, phase: "playing_safe" });
@@ -1065,6 +1084,13 @@
         this.inFlightWindowMeta.clear();
         this.inFlightChunks.clear();
         this.inFlightChunkMeta.clear();
+        if (this.transcriptSafeStartTimer !== null) {
+          clearTimeout(this.transcriptSafeStartTimer);
+          this.transcriptSafeStartTimer = null;
+        }
+        this.waitingForTranscriptChunkIdx = null;
+        this.pendingSafeStartAction = null;
+        this.transcriptWarmingOrFailed = false;
         this.completedWindows = new Set(this.verifiedSafeWindows);
         this.isColdStart = true;
 
@@ -1218,8 +1244,7 @@
       ) {
         const lastWinIdx = Math.max(0, Math.floor((duration - 0.1) / AV_WINDOW_SEC));
         if (video.ended || this.completedWindows.has(lastWinIdx)) {
-          this.isColdStart = false;
-          this.callbacks.onSafeCurtain({ active: false, phase: "playing_safe" });
+          this._releaseSafeStartCurtain(gen);
         } else if (!this.inFlightWindows.has(lastWinIdx)) {
           this._dispatchAvWindow(
             gen,
@@ -1265,19 +1290,44 @@
       }
 
       // 2. Transcript Chunks (8.0 s, stride 6.0 s, overlap 2.0 s)
-      // Defer Transcript until t=0 s safe_start completes so Safe Curtain lifts fast.
-      if (!this.isColdStart && !effectiveForceSafeStart) {
-        const currentChunkIdx = Math.floor(currentTime / TRANSCRIPT_STRIDE_SEC);
-        for (let offset = 0; offset <= 1; offset++) {
-          const chunkIdx = currentChunkIdx + offset;
-          const chunkStart = chunkIdx * TRANSCRIPT_STRIDE_SEC;
-          if (chunkStart >= duration) break;
-          const chunkEnd = Math.min(chunkStart + TRANSCRIPT_CHUNK_SEC, duration);
-          if (chunkEnd <= chunkStart) break;
-          if (this.inFlightChunks.has(chunkIdx) || this.completedChunks.has(chunkIdx)) continue;
+      // During safe_start / cold_start, dispatch ONLY chunk 0 (or current chunk on seek)
+      // in parallel with AV window 0 so Transcript is ready fast without competing for bandwidth.
+      const currentChunkIdx = Math.floor(currentTime / TRANSCRIPT_STRIDE_SEC);
+      const isSafeStartPhase = this.isColdStart || effectiveForceSafeStart;
+      const maxTrOffset = isSafeStartPhase
+        ? 0
+        : currentTime < 6.0 && !this.sawBeepOrMute
+          ? 1
+          : 2;
 
-          this._dispatchTranscriptChunk(gen, chunkIdx, chunkStart, chunkEnd, audioLang);
-        }
+      for (let offset = 0; offset <= maxTrOffset; offset++) {
+        const chunkIdx = currentChunkIdx + offset;
+        if (isSafeStartPhase && chunkIdx !== 0 && !effectiveForceSafeStart) continue;
+        const chunkStart = chunkIdx * TRANSCRIPT_STRIDE_SEC;
+        if (chunkStart >= duration) break;
+        const chunkEnd = Math.min(chunkStart + TRANSCRIPT_CHUNK_SEC, duration);
+        if (chunkEnd <= chunkStart) break;
+        if (this.inFlightChunks.has(chunkIdx) || this.completedChunks.has(chunkIdx)) continue;
+
+        this._dispatchTranscriptChunk(gen, chunkIdx, chunkStart, chunkEnd, audioLang);
+      }
+    }
+
+    _releaseSafeStartCurtain(gen, actionPayload = null) {
+      if (this.transcriptSafeStartTimer !== null) {
+        clearTimeout(this.transcriptSafeStartTimer);
+        this.transcriptSafeStartTimer = null;
+      }
+      const payload = actionPayload || this.pendingSafeStartAction;
+      this.waitingForTranscriptChunkIdx = null;
+      this.pendingSafeStartAction = null;
+      if (gen !== this.navigationGen || !this.mounted || this.isHardBlocked) {
+        return;
+      }
+      this.isColdStart = false;
+      this.callbacks.onSafeCurtain({ active: false, phase: "playing_safe" });
+      if (payload) {
+        this.callbacks.onAction(payload);
       }
     }
 
@@ -1403,15 +1453,37 @@
         return;
       }
 
-      this.isColdStart = false;
-      this.callbacks.onSafeCurtain({ active: false, phase: "playing_safe" });
-      this.callbacks.onAction({
+      const wasColdStart = this.isColdStart;
+      const actionPayload = {
         action: data.action || "ALLOW",
         reason: data.reason || null,
         triggered_label: data.triggered_label || null,
         window_idx: data.window_idx ?? winIdx,
         probs: data.probs || null,
-      });
+      };
+      const waitingChunkIdx = Math.floor(timestampSec / TRANSCRIPT_STRIDE_SEC);
+      const shouldWaitForTranscript =
+        wasColdStart &&
+        action === "ALLOW" &&
+        this.inFlightChunks.has(waitingChunkIdx) &&
+        !this.completedTrChunks.has(waitingChunkIdx) &&
+        !this.transcriptWarmingOrFailed;
+
+      if (shouldWaitForTranscript) {
+        this.isColdStart = false;
+        this.waitingForTranscriptChunkIdx = waitingChunkIdx;
+        this.pendingSafeStartAction = actionPayload;
+        if (this.transcriptSafeStartTimer !== null) {
+          clearTimeout(this.transcriptSafeStartTimer);
+        }
+        this.transcriptSafeStartTimer = setTimeout(() => {
+          this._releaseSafeStartCurtain(gen);
+        }, TRANSCRIPT_SAFE_START_WAIT_MS);
+      } else if (this.waitingForTranscriptChunkIdx !== null && !wasColdStart) {
+        this.callbacks.onAction(actionPayload);
+      } else {
+        this._releaseSafeStartCurtain(gen, actionPayload);
+      }
       this._maybePromoteToSafeCache(this.videoEl);
     }
 
@@ -1452,6 +1524,11 @@
 
       if (!res.ok) {
         if (res.aborted) return;
+
+        this.transcriptWarmingOrFailed = true;
+        if (this.waitingForTranscriptChunkIdx === chunkIdx) {
+          this._releaseSafeStartCurtain(gen);
+        }
 
         // TRANSCRIPT_WARMING_UP (503): retry in 2 s WITHOUT triggering Safe Curtain.
         if (res.error_code === "TRANSCRIPT_WARMING_UP") {
@@ -1497,6 +1574,9 @@
           language: data.language || null,
           toxic_prob: data.toxic_prob ?? null,
         });
+      }
+      if (this.waitingForTranscriptChunkIdx === chunkIdx) {
+        this._releaseSafeStartCurtain(gen);
       }
       this._maybePromoteToSafeCache(this.videoEl);
     }

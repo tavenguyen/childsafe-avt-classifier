@@ -84,6 +84,7 @@ class Settings(BaseSettings):
     vi_toxic_beep_threshold: float = 0.5
     vi_toxic_mute_threshold: float = 0.8
     whisper_auto_detect_lang: bool = True
+    whisper_cpu_threads: int = Field(default=4, ge=1, le=8)
 
     # --- Optional yt-dlp auth/egress & Redis URL ---
     ytdlp_cookies_b64: SecretStr = SecretStr("")

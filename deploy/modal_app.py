@@ -285,6 +285,7 @@ class ChildSafeBackend:
             device="cpu",
             whisper_model=cfg.whisper_model,
             whisper_auto_detect_lang=cfg.whisper_auto_detect_lang,
+            whisper_cpu_threads=cfg.whisper_cpu_threads,
             roberta_onnx_path=cfg.roberta_onnx_path,
             roberta_onnx_sha256=cfg.roberta_onnx_sha256,
             allow_unverified_onnx=False,

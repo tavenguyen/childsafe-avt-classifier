@@ -626,6 +626,7 @@ class HybridTranscriptEngine:
         vi_toxic_beep_threshold: float = DEFAULT_VI_TOXIC_BEEP_THRESHOLD,
         vi_toxic_mute_threshold: float = DEFAULT_VI_TOXIC_MUTE_THRESHOLD,
         whisper_auto_detect_lang: bool = DEFAULT_WHISPER_AUTO_DETECT_LANG,
+        whisper_cpu_threads: int = 4,
         en_lexicon_path: Path = DEFAULT_EN_LEXICON_PATH,
         vi_lexicon_path: Path = DEFAULT_VI_LEXICON_PATH,
     ) -> None:
@@ -646,6 +647,7 @@ class HybridTranscriptEngine:
         self._vi_toxic_beep_threshold = vi_toxic_beep_threshold
         self._vi_toxic_mute_threshold = vi_toxic_mute_threshold
         self._whisper_auto_detect_lang = whisper_auto_detect_lang
+        self._whisper_cpu_threads = max(1, min(8, int(whisper_cpu_threads)))
 
         self._matchers: dict[str, LexiconMatcher] = {
             "en": LexiconMatcher.from_files(en_lexicon_path, languages=("en",)),
@@ -755,7 +757,7 @@ class HybridTranscriptEngine:
             "compute_type": compute_type,
         }
         if whisper_device == "cpu":
-            whisper_kwargs["cpu_threads"] = 2
+            whisper_kwargs["cpu_threads"] = self._whisper_cpu_threads
         self._whisper = WhisperModel(whisper_target, **whisper_kwargs)
 
         # --- EN RoBERTa ---
