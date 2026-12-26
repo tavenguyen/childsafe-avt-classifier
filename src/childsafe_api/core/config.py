@@ -75,6 +75,8 @@ class Settings(BaseSettings):
     # --- Transcript Pipeline (ADR-006) ---
     transcript_device: str = "cpu"
     whisper_model: str = "small"
+    vi_whisper_model: str = ""
+    vi_whisper_revision: str = ""
     roberta_onnx_path: str = ""
     roberta_onnx_sha256: str = ""
     toxic_beep_threshold: float = 0.5

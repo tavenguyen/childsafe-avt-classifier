@@ -1591,9 +1591,45 @@ def test_extract_native_caption_json3_url_prefers_native_vi_auto_captions() -> N
     assert local_helper._extract_native_caption_json3_url({"subtitles": info["subtitles"]}) is None
 
 
+def test_build_tr_chunk_ffmpeg_cmd_applies_voice_band_filter_only_to_transcript() -> None:
+    tr_cmd = local_helper.build_tr_chunk_ffmpeg_cmd(
+        _FAKE_CDN_URL,
+        start_sec=0.0,
+        end_sec=8.0,
+        out_path="out.wav",
+    )
+    assert "-af" in tr_cmd
+    af_idx = tr_cmd.index("-af")
+    assert tr_cmd[af_idx + 1] == "highpass=f=80,lowpass=f=7600"
+    assert af_idx < tr_cmd.index("-ac")
+
+    av_cmd = local_helper.build_av_chunk_ffmpeg_cmd(
+        _FAKE_CDN_URL,
+        start_sec=0.0,
+        out_path="out.mp4",
+        duration_sec=2.0,
+    )
+    assert "-af" not in av_cmd
+    assert "highpass=f=80,lowpass=f=7600" not in av_cmd
+
+    rolling_cmd = local_helper.build_rolling_segment_ffmpeg_cmd(
+        _FAKE_CDN_URL,
+        seg_start=0.0,
+        out_path="seg.mp4",
+    )
+    assert "-af" not in rolling_cmd
+    assert "highpass=f=80,lowpass=f=7600" not in rolling_cmd
+
+
 def test_parse_yt_json3_beep_spans_kfbiwq2hdg8_style() -> None:
     payload = {
         "events": [
+            {
+                "tStartMs": 200,
+                "segs": [
+                    {"utf8": "địt"},  # 0.20s - 0.35s -> clamped to 0.0
+                ],
+            },
             {
                 "tStartMs": 16000,
                 "segs": [
@@ -1607,6 +1643,13 @@ def test_parse_yt_json3_beep_spans_kfbiwq2hdg8_style() -> None:
                 "segs": [
                     {"utf8": "đ*****", "tOffsetMs": 380},
                     {"utf8": "rồi", "tOffsetMs": 2000},  # dur 1.62 -> clamped to 1.00
+                ],
+            },
+            {
+                "tStartMs": 50000,
+                "segs": [
+                    {"utf8": "óc", "tOffsetMs": 0},
+                    {"utf8": "chó", "tOffsetMs": 300},  # multi-word pre-shift on first word
                 ],
             },
             {
@@ -1634,9 +1677,11 @@ def test_parse_yt_json3_beep_spans_kfbiwq2hdg8_style() -> None:
     raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     spans = local_helper._parse_yt_json3_beep_spans(raw)
     assert spans == (
-        (16.4, 16.75),
-        (19.38, 20.38),
-        (141.1, 141.6),
+        (0.0, 0.7),
+        (16.05, 16.75),
+        (19.03, 20.38),
+        (49.65, 50.8),
+        (140.75, 141.6),
     )
 
 
@@ -1663,7 +1708,7 @@ async def test_caption_span_store_singleflight_429_and_oversize() -> None:
         store.get_spans("kfbiwQ2Hdg8", caption_url),
     )
     assert call_count == 1
-    assert res_a == ((16.4, 16.9),)
+    assert res_a == ((16.05, 16.9),)
     assert res_b == res_a
 
     # 429 opens circuit breaker and prevents subsequent fetches.

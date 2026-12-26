@@ -17,6 +17,9 @@ from scripts.export_roberta_onnx import verify_label_order_sanity
 from childsafe_api.adapters.av_engine import forward_causal_with_start_pos
 from childsafe_api.adapters.transcript_engine import (
     DEFAULT_STICKY_LANG_MAX_VIDEOS,
+    DEFAULT_VAD_MIN_SILENCE_MS,
+    DEFAULT_VAD_SPEECH_PAD_MS,
+    DEFAULT_VAD_THRESHOLD,
     DEFAULT_VI_LEXICON_PATH,
     DEFAULT_VI_TOXIC_MUTE_THRESHOLD,
     HybridTranscriptEngine,
@@ -864,7 +867,7 @@ def test_verify_label_order_sanity_and_tr_version() -> None:
     with pytest.raises(RuntimeError, match="Label order sanity check failed"):
         verify_label_order_sanity([0.9], [0.1])
 
-    assert _TR_VERSION == "tr_v3"
+    assert _TR_VERSION == "tr_v4"
 
 
 def test_split_words_into_sentences_punctuation_and_max_words() -> None:
@@ -1009,3 +1012,196 @@ def test_metadata_lang_hint_escape_hatch() -> None:
         is True
     )
     assert engine._is_hint_rejected(vid, "vi")
+
+
+def test_dual_asr_routing_and_vad_parameters(monkeypatch: pytest.MonkeyPatch) -> None:
+    pcm = _make_nonzero_pcm()
+    whisper_multi = _FakeWhisper(
+        [
+            (
+                [_make_segment("hello world", [("hello", 0.1, 0.4), (" world", 0.4, 0.8)])],
+                _make_info("en", 0.95),
+            ),
+            (
+                [_make_segment("auto detect", [("auto", 0.1, 0.4), (" detect", 0.4, 0.8)])],
+                _make_info("en", 0.91),
+            ),
+        ]
+    )
+    whisper_vi = _FakeWhisper(
+        [
+            (
+                [_make_segment("xin chào bạn", [("xin", 0.1, 0.3), (" chào", 0.3, 0.6), (" bạn", 0.6, 0.9)])],
+                _make_info("vi", 0.99),
+            )
+        ]
+    )
+
+    engine = HybridTranscriptEngine(device="cpu", whisper_auto_detect_lang=True)
+    engine._whisper = whisper_multi
+    engine._whisper_vi = whisper_vi
+    engine._en_ready = True
+    engine._vi_ready = True
+    assert engine.vi_asr_ready is True
+
+    monkeypatch.setattr(engine, "_score_en_sync", lambda texts: [0.05] * len(texts))
+    monkeypatch.setattr(engine, "_score_vi_sync", lambda texts: [0.05] * len(texts))
+
+    expected_vad = {
+        "threshold": DEFAULT_VAD_THRESHOLD,
+        "min_silence_duration_ms": DEFAULT_VAD_MIN_SILENCE_MS,
+        "speech_pad_ms": DEFAULT_VAD_SPEECH_PAD_MS,
+    }
+    assert expected_vad["threshold"] == pytest.approx(0.35)
+
+    # 1. whisper_lang == "vi" (metadata hint) routes to _whisper_vi with updated VAD params
+    out_vi = engine._infer_chunk_sync(
+        pcm,
+        0.0,
+        2.0,
+        audio_lang="vi",
+        video_id="vid-dual-vi",
+        audio_lang_source="metadata",
+    )
+    assert out_vi.language == "vi"
+    assert len(whisper_vi.calls) == 1
+    assert len(whisper_multi.calls) == 0
+    assert whisper_vi.calls[0]["language"] == "vi"
+    assert whisper_vi.calls[0]["vad_parameters"] == expected_vad
+
+    # 2. audio_lang == "en" routes to _whisper (multilingual), never _whisper_vi
+    out_en = engine._infer_chunk_sync(
+        pcm,
+        0.0,
+        2.0,
+        audio_lang="en",
+        video_id="vid-dual-en",
+        audio_lang_source="metadata",
+    )
+    assert out_en.language == "en"
+    assert len(whisper_multi.calls) == 1
+    assert len(whisper_vi.calls) == 1
+    assert whisper_multi.calls[0]["language"] == "en"
+    assert whisper_multi.calls[0]["vad_parameters"] == expected_vad
+
+    # 3. audio_lang is None (auto-detect) routes to _whisper (multilingual)
+    out_none = engine._infer_chunk_sync(
+        pcm,
+        0.0,
+        2.0,
+        audio_lang=None,
+        video_id="vid-dual-none",
+    )
+    assert out_none.language == "en"
+    assert len(whisper_multi.calls) == 2
+    assert len(whisper_vi.calls) == 1
+    assert whisper_multi.calls[1]["language"] is None
+    assert whisper_multi.calls[1]["vad_parameters"] == expected_vad
+
+
+def test_dual_asr_fallback_when_vi_asr_is_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    pcm = _make_nonzero_pcm()
+    whisper_multi = _FakeWhisper(
+        [
+            (
+                [_make_segment("xin chào bạn", [("xin", 0.1, 0.3), (" chào", 0.3, 0.6), (" bạn", 0.6, 0.9)])],
+                _make_info("vi", 0.96),
+            )
+        ]
+    )
+
+    engine = HybridTranscriptEngine(device="cpu", whisper_auto_detect_lang=True)
+    engine._whisper = whisper_multi
+    engine._whisper_vi = None
+    engine._en_ready = True
+    engine._vi_ready = True
+    assert engine.vi_asr_ready is False
+
+    monkeypatch.setattr(engine, "_score_vi_sync", lambda texts: [0.05] * len(texts))
+
+    out = engine._infer_chunk_sync(
+        pcm,
+        0.0,
+        2.0,
+        audio_lang="vi",
+        video_id="vid-fallback-vi",
+        audio_lang_source="metadata",
+    )
+    assert out.language == "vi"
+    assert len(whisper_multi.calls) == 1
+    assert whisper_multi.calls[0]["language"] == "vi"
+    assert whisper_multi.calls[0]["vad_parameters"]["threshold"] == pytest.approx(0.35)
+
+
+def test_load_vi_asr_local_dir_and_fail_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    en_onnx = tmp_path / "en_model.onnx"
+    en_onnx.write_bytes(b"fake-en-onnx-bytes")
+    en_sha = hashlib.sha256(b"fake-en-onnx-bytes").hexdigest()
+
+    vi_asr_dir = tmp_path / "phowhisper-small-ct2"
+    vi_asr_dir.mkdir()
+
+    class _FakeSessionOptions:
+        def __init__(self) -> None:
+            self.intra_op_num_threads = 0
+            self.inter_op_num_threads = 0
+            self.enable_mem_pattern = False
+
+    fake_ort = types.SimpleNamespace(
+        SessionOptions=_FakeSessionOptions,
+        InferenceSession=lambda *args, **kwargs: types.SimpleNamespace(args=args, kwargs=kwargs),
+    )
+    fake_transformers = types.SimpleNamespace(
+        AutoTokenizer=types.SimpleNamespace(
+            from_pretrained=lambda *args, **kwargs: types.SimpleNamespace()
+        )
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+
+    # 1. Baked local directory loads _whisper_vi without network calls
+    loaded_targets: list[str] = []
+
+    def _ok_whisper(target: str, **kwargs: object) -> object:
+        loaded_targets.append(target)
+        return types.SimpleNamespace(target=target, kwargs=kwargs)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "faster_whisper",
+        types.SimpleNamespace(WhisperModel=_ok_whisper),
+    )
+    engine_ok = HybridTranscriptEngine(
+        device="cpu",
+        roberta_onnx_path=str(en_onnx),
+        roberta_onnx_sha256=en_sha,
+        vi_whisper_model=str(vi_asr_dir),
+    )
+    engine_ok.load()
+    assert engine_ok.is_ready is True
+    assert engine_ok.vi_asr_ready is True
+    assert loaded_targets == ["small", str(vi_asr_dir)]
+
+    # 2. Broken VI ASR artifact fails open to multilingual Whisper (never crashes)
+    def _fail_on_vi(target: str, **kwargs: object) -> object:
+        if target == str(vi_asr_dir):
+            raise RuntimeError("corrupt ct2 weights")
+        return types.SimpleNamespace(target=target, kwargs=kwargs)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "faster_whisper",
+        types.SimpleNamespace(WhisperModel=_fail_on_vi),
+    )
+    engine_fail_open = HybridTranscriptEngine(
+        device="cpu",
+        roberta_onnx_path=str(en_onnx),
+        roberta_onnx_sha256=en_sha,
+        vi_whisper_model=str(vi_asr_dir),
+    )
+    engine_fail_open.load()
+    assert engine_fail_open.is_ready is True
+    assert engine_fail_open.vi_asr_ready is False

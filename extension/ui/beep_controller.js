@@ -2,7 +2,7 @@
  * ChildSafe AVT - Soft Intervention Beep Controller (Phase 3)
  *
  * Implements:
- * - ±0.15 s span padding and merging when gap < 0.25 s (prioritizing "beep" over "silent_mute").
+ * - Asymmetric -0.30 s / +0.15 s onset-priority span padding and merging when gap < 0.25 s (prioritizing "beep" over "silent_mute").
  * - U3: requestAnimationFrame loop (~16.6 ms), NOT ontimeupdate (250 ms).
  * - U4: Web Audio API custom censor beep sample (`assets/censor_beep.ogg`) with
  *       1000 Hz sine OscillatorNode fallback, GainNode 15 ms fade-in/out;
@@ -13,7 +13,8 @@
 (() => {
   "use strict";
 
-  const PAD_SEC = 0.15;
+  const PRE_PAD_SEC = 0.30;
+  const POST_PAD_SEC = 0.15;
   const MERGE_GAP_SEC = 0.25;
   const BG_TICK_INTERVAL_MS = 80;
   const BEEP_ASSET_PATH = "assets/censor_beep.ogg";
@@ -29,7 +30,7 @@
   }
 
   /**
-   * Pads each span by ±0.15 s and merges overlapping/close spans (gap < 0.25 s).
+   * Pads each span asymmetrically (-0.30 s pre-pad / +0.15 s post-pad) and merges overlapping/close spans (gap < 0.25 s).
    * When merging, "beep" takes priority over "silent_mute".
    *
    * @param {Array<{start_sec: number, end_sec: number, mode?: string}>} rawSpans
@@ -46,8 +47,8 @@
       if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) continue;
 
       padded.push({
-        start_sec: Math.max(0, start - PAD_SEC),
-        end_sec: end + PAD_SEC,
+        start_sec: Math.max(0, start - PRE_PAD_SEC),
+        end_sec: end + POST_PAD_SEC,
         mode: normalizeMode(item.mode)
       });
     }

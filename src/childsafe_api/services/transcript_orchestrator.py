@@ -19,7 +19,7 @@ from childsafe_api.schemas.transcript import (
 )
 from childsafe_api.services.single_flight import SingleFlight
 
-_TR_VERSION = "tr_v3"
+_TR_VERSION = "tr_v4"
 _TR_STRIDE_SEC = 6.0
 _TR_CHUNK_SEC = 8
 

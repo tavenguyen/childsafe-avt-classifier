@@ -36,6 +36,8 @@ DEFAULT_EN_LEXICON_PATH = DEFAULT_ASSETS_DIR / "ldnoobw_en.txt"
 DEFAULT_VI_LEXICON_PATH = DEFAULT_ASSETS_DIR / "ldnoobw_vi.txt"
 DEFAULT_WHISPER_MODEL = "small"
 DEFAULT_WHISPER_REVISION = "main"
+DEFAULT_VI_WHISPER_MODEL_ID = "qbsmlabs/PhoWhisper-small"
+DEFAULT_VI_WHISPER_REVISION = "644a8705b6981de92b10659b105763bdb39b61ef"
 DEFAULT_ROBERTA_MODEL_ID = "s-nlp/roberta_toxicity_classifier"
 DEFAULT_ROBERTA_REVISION = "048c25bb1e199b98802784f96325f4840f22145d"
 DEFAULT_VISOBERT_MODEL_ID = "nd-khoa/vihsd-uit-visobert"
@@ -60,6 +62,9 @@ _WHISPER_LANG_ALLOWLIST: frozenset[str] = frozenset(
 
 DEFAULT_NO_SPEECH_PROB_THRESHOLD = 0.7
 DEFAULT_MAX_REPETITION_RATIO = 0.6
+DEFAULT_VAD_THRESHOLD = 0.35
+DEFAULT_VAD_MIN_SILENCE_MS = 400
+DEFAULT_VAD_SPEECH_PAD_MS = 300
 DEFAULT_SENTENCE_GAP_SEC = 0.5
 DEFAULT_MAX_WORDS_PER_SENTENCE = 12
 DEFAULT_TOXIC_BEEP_THRESHOLD = 0.5
@@ -653,6 +658,8 @@ class HybridTranscriptEngine:
         device: str = "cpu",
         whisper_model: str = DEFAULT_WHISPER_MODEL,
         whisper_revision: str = DEFAULT_WHISPER_REVISION,
+        vi_whisper_model: str = "",
+        vi_whisper_revision: str = "",
         roberta_onnx_path: str = "",
         roberta_onnx_sha256: str = "",
         allow_unverified_onnx: bool = False,
@@ -674,6 +681,8 @@ class HybridTranscriptEngine:
         self._device = device.lower()
         self._whisper_model_name = whisper_model
         self._whisper_revision = whisper_revision
+        self._vi_whisper_model_name = vi_whisper_model.strip()
+        self._vi_whisper_revision = vi_whisper_revision.strip()
         self._roberta_onnx_path = roberta_onnx_path
         self._roberta_onnx_sha256 = roberta_onnx_sha256
         self._allow_unverified_onnx = allow_unverified_onnx
@@ -696,6 +705,7 @@ class HybridTranscriptEngine:
             "strict": _STRICT_LEXICON_MATCHER,
         }
         self._whisper: Any = None
+        self._whisper_vi: Any | None = None
         self._tokenizer: Any = None
         self._onnx_session: Any = None
         self._roberta_torch: Any = None
@@ -723,6 +733,10 @@ class HybridTranscriptEngine:
     @property
     def vi_ready(self) -> bool:
         return self._vi_ready
+
+    @property
+    def vi_asr_ready(self) -> bool:
+        return self._whisper_vi is not None
 
     def _get_sticky_lang(self, video_id: str | None) -> str | None:
         if not video_id:
@@ -848,7 +862,7 @@ class HybridTranscriptEngine:
 
         whisper_target = self._whisper_model_name
         whisper_rev = self._whisper_revision.strip().lower()
-        if whisper_rev and whisper_rev != "main":
+        if not Path(whisper_target).is_dir() and whisper_rev and whisper_rev != "main":
             whisper_rev = _validate_hf_revision(whisper_rev, label="whisper_revision")
             from huggingface_hub import snapshot_download
 
@@ -866,6 +880,30 @@ class HybridTranscriptEngine:
         if whisper_device == "cpu":
             whisper_kwargs["cpu_threads"] = self._whisper_cpu_threads
         self._whisper = WhisperModel(whisper_target, **whisper_kwargs)
+
+        if self._vi_whisper_model_name:
+            try:
+                if Path(self._vi_whisper_model_name).is_dir():
+                    vi_target = self._vi_whisper_model_name
+                else:
+                    vi_rev = _validate_hf_revision(
+                        self._vi_whisper_revision, label="vi_whisper_revision"
+                    )
+                    from huggingface_hub import snapshot_download
+
+                    vi_target = snapshot_download(
+                        repo_id=self._vi_whisper_model_name,
+                        revision=vi_rev,
+                    )
+                self._whisper_vi = WhisperModel(vi_target, **whisper_kwargs)
+            except Exception as exc:
+                short_msg = str(exc).replace("\n", " ")[:180]
+                logger.warning(
+                    "VI ASR model failed to load (%s: %s); falling back to multilingual Whisper.",
+                    type(exc).__name__,
+                    short_msg,
+                )
+                self._whisper_vi = None
 
         # --- EN RoBERTa ---
         if self._device == "cpu" and self._roberta_onnx_path:
@@ -1074,14 +1112,21 @@ class HybridTranscriptEngine:
         else:
             whisper_lang = normalized_lang
 
-        raw_segments, info = self._whisper.transcribe(
+        use_vi_asr = self._whisper_vi is not None and whisper_lang == "vi"
+        active_whisper = self._whisper_vi if use_vi_asr else self._whisper
+
+        raw_segments, info = active_whisper.transcribe(
             audio_np,
             language=whisper_lang,
             beam_size=1,
             best_of=1,
             word_timestamps=True,
             vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 300, "speech_pad_ms": 200},
+            vad_parameters={
+                "threshold": DEFAULT_VAD_THRESHOLD,
+                "min_silence_duration_ms": DEFAULT_VAD_MIN_SILENCE_MS,
+                "speech_pad_ms": DEFAULT_VAD_SPEECH_PAD_MS,
+            },
             condition_on_previous_text=False,
         )
         detected_lang = str(getattr(info, "language", None) or whisper_lang or lang_hint).lower()

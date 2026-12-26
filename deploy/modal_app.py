@@ -65,6 +65,14 @@ _PINNED_ROBERTA_REVISION = "048c25bb1e199b98802784f96325f4840f22145d"
 _PINNED_VISOBERT_MODEL_ID = "nd-khoa/vihsd-uit-visobert"
 _PINNED_VISOBERT_REVISION = "2996d7495edae8e963581fb90985706035656475"
 
+_PINNED_WHISPER_MODEL_ID = "Systran/faster-whisper-small"
+_PINNED_WHISPER_REVISION = "536b0662742c02347bc0e980a01041f333bce120"
+_WHISPER_LOCAL_DIR = Path("/opt/hf_cache/faster-whisper-small-ct2")
+
+_PINNED_VI_WHISPER_MODEL_ID = "qbsmlabs/PhoWhisper-small"
+_PINNED_VI_WHISPER_REVISION = "644a8705b6981de92b10659b105763bdb39b61ef"
+_VI_WHISPER_LOCAL_DIR = Path("/opt/hf_cache/phowhisper-small-ct2")
+
 _LOCAL_REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -127,6 +135,22 @@ def _bake_hf_weights() -> None:
         revision=_PINNED_VISOBERT_REVISION,
         trust_remote_code=False,
     )
+
+    # Bake both pinned CTranslate2 ASR checkpoints offline and smoke-load PhoWhisper-small.
+    from faster_whisper import WhisperModel
+    from huggingface_hub import snapshot_download
+
+    snapshot_download(
+        repo_id=_PINNED_WHISPER_MODEL_ID,
+        revision=_PINNED_WHISPER_REVISION,
+        local_dir=str(_WHISPER_LOCAL_DIR),
+    )
+    snapshot_download(
+        repo_id=_PINNED_VI_WHISPER_MODEL_ID,
+        revision=_PINNED_VI_WHISPER_REVISION,
+        local_dir=str(_VI_WHISPER_LOCAL_DIR),
+    )
+    WhisperModel(str(_VI_WHISPER_LOCAL_DIR), device="cpu", compute_type="int8")
 
 
 app = modal.App("childsafe-avt-backend")
@@ -215,19 +239,25 @@ class ChildSafeBackend:
         try:
             self._transcript_engine.load()
             en_ready = bool(
-                getattr(self._transcript_engine, "is_ready", False)
+                getattr(
+                    self._transcript_engine,
+                    "en_ready",
+                    getattr(self._transcript_engine, "is_ready", False),
+                )
             )
             vi_ready = bool(
                 getattr(
                     self._transcript_engine,
-                    "is_vi_ready",
-                    getattr(self._transcript_engine, "_visobert_onnx_session", None) is not None,
+                    "vi_ready",
+                    getattr(self._transcript_engine, "_vi_onnx_session", None) is not None,
                 )
             )
+            vi_asr_ready = bool(getattr(self._transcript_engine, "vi_asr_ready", False))
             logger.info(
-                "Transcript engine load finished on CPU: en_ready=%s, vi_ready=%s",
+                "Transcript engine load finished on CPU: en_ready=%s, vi_ready=%s, vi_asr_ready=%s",
                 en_ready,
                 vi_ready,
+                vi_asr_ready,
             )
         except Exception as exc:  # noqa: BLE001
             short_msg = str(exc).replace("\n", " ")[:180]
@@ -283,7 +313,15 @@ class ChildSafeBackend:
         # 2. Construct HybridTranscriptEngine (CPU) and start background daemon loader.
         transcript_engine = HybridTranscriptEngine(
             device="cpu",
-            whisper_model=cfg.whisper_model,
+            whisper_model=(
+                str(_WHISPER_LOCAL_DIR) if _WHISPER_LOCAL_DIR.is_dir() else cfg.whisper_model
+            ),
+            vi_whisper_model=(
+                str(_VI_WHISPER_LOCAL_DIR)
+                if _VI_WHISPER_LOCAL_DIR.is_dir()
+                else cfg.vi_whisper_model
+            ),
+            vi_whisper_revision=cfg.vi_whisper_revision,
             whisper_auto_detect_lang=cfg.whisper_auto_detect_lang,
             whisper_cpu_threads=cfg.whisper_cpu_threads,
             roberta_onnx_path=cfg.roberta_onnx_path,

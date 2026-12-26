@@ -151,6 +151,7 @@ _CAPTION_FETCH_TIMEOUT_SEC = 4.0
 _CAPTION_MAX_SPANS_PER_VIDEO = 2000
 _CAPTION_CACHE_MAX_VIDEOS = 64
 _CAPTION_CIRCUIT_BREAKER_SEC = 300.0  # 5 min pause on HTTP 429
+_CAPTION_PRE_SHIFT_SEC = 0.35
 _CAPTION_ALLOWED_HOSTS = ("youtube.com", "googlevideo.com")
 _YT_MASKED_PROFANITY_RE = re.compile(r"(?<!\w)[A-Za-zÀ-ỹđĐ]\*{2,}(?!\w)")
 _CAPTION_STRICT_SINGLE_TERMS = frozenset({
@@ -959,6 +960,8 @@ def build_tr_chunk_ffmpeg_cmd(
             "-t",
             f"{safe_dur:.3f}",
             "-vn",
+            "-af",
+            "highpass=f=80,lowpass=f=7600",
             "-ac",
             "1",
             "-ar",
@@ -1973,7 +1976,9 @@ def _parse_yt_json3_beep_spans(raw_bytes: bytes) -> tuple[tuple[float, float], .
                     if next_start is not None
                     else 0.50
                 )
-                raw_spans.append((round(start_sec, 3), round(start_sec + dur, 3)))
+                shifted_start = round(max(0.0, start_sec - _CAPTION_PRE_SHIFT_SEC), 3)
+                end_sec = round(start_sec + dur, 3)
+                raw_spans.append((shifted_start, end_sec))
 
             if not norm_tok:
                 continue
@@ -1990,7 +1995,9 @@ def _parse_yt_json3_beep_spans(raw_bytes: bytes) -> tuple[tuple[float, float], .
                         if next_start is not None
                         else 0.50
                     )
-                    raw_spans.append((round(start_sec, 3), round(last_start + last_dur, 3)))
+                    shifted_start = round(max(0.0, start_sec - _CAPTION_PRE_SHIFT_SEC), 3)
+                    end_sec = round(last_start + last_dur, 3)
+                    raw_spans.append((shifted_start, end_sec))
 
     if not raw_spans:
         return ()
