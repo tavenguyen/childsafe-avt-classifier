@@ -154,6 +154,7 @@ _CAPTION_CIRCUIT_BREAKER_SEC = 300.0  # 5 min pause on HTTP 429
 _CAPTION_PRE_SHIFT_SEC = 0.35
 _CAPTION_ALLOWED_HOSTS = ("youtube.com", "googlevideo.com")
 _YT_MASKED_PROFANITY_RE = re.compile(r"(?<!\w)[A-Za-zÀ-ỹđĐ]\*{2,}(?!\w)")
+_YT_BRACKET_CENSOR_RE = re.compile(r"\[\s*__+\s*\]")
 _CAPTION_STRICT_SINGLE_TERMS = frozenset({
     "fuck",
     "fucking",
@@ -1949,7 +1950,8 @@ def _parse_yt_json3_beep_spans(raw_bytes: bytes) -> tuple[tuple[float, float], .
             ):
                 continue
             start_sec = (float(base_ms) + float(offset_ms)) / 1000.0
-            for raw_tok in utf8_text.split():
+            sanitized = _YT_BRACKET_CENSOR_RE.sub(" [__] ", utf8_text)
+            for raw_tok in sanitized.split():
                 if raw_tok:
                     all_tokens.append(
                         (start_sec, raw_tok, _normalize_caption_token(raw_tok), ev_idx)
@@ -1972,8 +1974,10 @@ def _parse_yt_json3_beep_spans(raw_bytes: bytes) -> tuple[tuple[float, float], .
     raw_spans: list[tuple[float, float]] = []
     for i in range(num_tokens):
         start_sec, raw_tok, norm_tok, _ev_idx = all_tokens[i]
-        if _YT_MASKED_PROFANITY_RE.search(raw_tok) or (
-            norm_tok in _CAPTION_STRICT_SINGLE_TERMS
+        if (
+            raw_tok == "[__]"
+            or _YT_MASKED_PROFANITY_RE.search(raw_tok)
+            or norm_tok in _CAPTION_STRICT_SINGLE_TERMS
         ):
             next_start = _next_start_after(i, all_tokens)
             dur = (

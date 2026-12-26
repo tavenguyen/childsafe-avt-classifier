@@ -189,6 +189,7 @@ childsafe_image = (
         }
     )
     .run_function(_bake_hf_weights)
+    .pip_install("nvidia-cublas-cu12")
     .run_commands(
         "find /usr/local/lib/python3.11/site-packages/nvidia -maxdepth 2 -type d -name lib "
         "> /etc/ld.so.conf.d/nvidia-pip.conf && ldconfig"

@@ -1339,12 +1339,84 @@ def test_s2_merge_subword_timestamps_and_keep_punctuation() -> None:
         WordTimestamp("!", 0.5, 0.6),
         WordTimestamp(" đ", 1.0, 1.2),
         WordTimestamp("ịt", 1.25, 1.45),
+        WordTimestamp(" đị", 2.0, 2.2),
+        WordTimestamp("t", 2.25, 2.45),
     ]
     merged = _merge_subword_timestamps(raw)
-    assert [w.word for w in merged] == [" motherfucker", "!", " địt"]
+    assert [w.word for w in merged] == [" motherfucker", "!", " địt", " địt"]
     assert (merged[0].start_sec, merged[0].end_sec) == (0.0, 0.5)
     assert (merged[1].start_sec, merged[1].end_sec) == (0.5, 0.6)
     assert (merged[2].start_sec, merged[2].end_sec) == (1.0, 1.45)
+    assert (merged[3].start_sec, merged[3].end_sec) == (2.0, 2.45)
+
+
+def test_merge_subword_timestamps_does_not_glue_complete_vi_words() -> None:
+    raw = [
+        WordTimestamp("ơ", 0.0, 0.15),
+        WordTimestamp("địt", 0.16, 0.40),
+        WordTimestamp("mẹ", 0.41, 0.65),
+        WordTimestamp("hoá", 0.66, 0.85),
+        WordTimestamp("ra", 0.86, 1.05),
+    ]
+    merged = _merge_subword_timestamps(raw)
+    assert [w.word for w in merged] == ["ơ", "địt", "mẹ", "hoá", "ra"]
+    assert _STRICT_LEXICON_MATCHER.find_matched_indices([w.word for w in merged]) == {1, 2}
+
+
+def test_build_beep_spans_deduplicates_overlap_words() -> None:
+    vi_matcher = LexiconMatcher.default("vi")
+    overlap_word_a = WordTimestamp("địt", 2.0, 2.3)
+    overlap_word_b = WordTimestamp("mẹ", 2.31, 2.6)
+    g1 = SentenceGroup(
+        text="địt mẹ",
+        start_sec=0.0,
+        end_sec=2.6,
+        words=(WordTimestamp("nói", 0.0, 0.3), overlap_word_a, overlap_word_b),
+    )
+    g2 = SentenceGroup(
+        text="địt mẹ ơi",
+        start_sec=2.0,
+        end_sec=3.0,
+        words=(overlap_word_a, overlap_word_b, WordTimestamp("ơi", 2.61, 3.0)),
+    )
+    spans, _, action = build_beep_spans(
+        [g1, g2],
+        [0.1, 0.1],
+        vi_matcher,
+        own_start=0.0,
+        own_end=5.0,
+    )
+    assert action is ActionType.SOFT_INTERVENTION
+    assert len(spans) == 2
+    assert [(round(sp.start_sec, 2), round(sp.end_sec, 2)) for sp in spans] == [
+        (2.0, 2.3),
+        (2.31, 2.6),
+    ]
+    assert all(sp.mode is BeepMode.BEEP for sp in spans)
+
+    # Near-identical duplicate prefers BEEP over SILENT_MUTE
+    g_mute = SentenceGroup(
+        text="cút đi",
+        start_sec=1.0,
+        end_sec=1.5,
+        words=(WordTimestamp("cút", 1.0, 1.2), WordTimestamp("đi", 1.2, 1.5)),
+    )
+    g_beep = SentenceGroup(
+        text="địt",
+        start_sec=1.01,
+        end_sec=1.49,
+        words=(WordTimestamp("địt", 1.01, 1.49),),
+    )
+    spans_pref, _, action_pref = build_beep_spans(
+        [g_mute, g_beep],
+        [0.9, 0.1],
+        vi_matcher,
+        own_start=0.0,
+        own_end=5.0,
+    )
+    assert action_pref is ActionType.SOFT_INTERVENTION
+    assert len(spans_pref) == 1
+    assert spans_pref[0].mode is BeepMode.BEEP
 
 
 def test_e1_s3_s5_cross_boundary_strict_beep(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1594,3 +1666,86 @@ async def test_e9_priority_gpu_lock_aging_and_timeout() -> None:
     async with lock.acquire(priority=1, timeout=0.1):
         assert lock.locked is True
     assert lock.locked is False
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_acquires_gpu_lock_only_when_whisper_on_cuda() -> None:
+    import contextlib
+    from uuid import uuid4
+
+    from childsafe_api.core.config import Settings
+    from childsafe_api.domain.models import TranscriptOutput
+    from childsafe_api.schemas.transcript import TranscriptInferRequest
+    from childsafe_api.services.transcript_orchestrator import TranscriptOrchestrator
+
+    class _FakeStore:
+        async def get_tr_cache(self, key: str) -> None:
+            return None
+
+        async def set_tr_cache(self, key: str, payload: dict[str, object], ttl: int) -> None:
+            return None
+
+    class _FakeDemoCache:
+        def has_video(self, video_id: str) -> bool:
+            return False
+
+        def get_transcript_chunk(self, video_id: str, chunk_idx: int) -> None:
+            return None
+
+    class _RecordingLock:
+        def __init__(self) -> None:
+            self.acquire_calls: list[tuple[int, float | None]] = []
+
+        @contextlib.asynccontextmanager
+        async def acquire(self, priority: int = 0, timeout: float | None = None):
+            self.acquire_calls.append((priority, timeout))
+            yield
+
+    class _FakeDeviceEngine:
+        is_ready = True
+
+        def __init__(self, whisper_device: str) -> None:
+            self.whisper_device = whisper_device
+
+        async def infer_chunk(
+            self,
+            pcm_bytes: bytes,
+            chunk_start_sec: float,
+            chunk_end_sec: float,
+            audio_lang: str | None = None,
+            *,
+            video_id: str | None = None,
+            audio_lang_source: str | None = None,
+        ) -> TranscriptOutput:
+            return TranscriptOutput(language="en", action=ActionType.ALLOW, toxic_prob=0.0)
+
+    settings = Settings(server_salt="unit-test-salt-1234567890")
+    req = TranscriptInferRequest(
+        session_id=uuid4(),
+        source="youtube",
+        video_id="dQw4w9WgXcQ",
+        chunk_start_sec=0.0,
+        chunk_end_sec=8.0,
+    )
+
+    cpu_lock = _RecordingLock()
+    orch_cpu = TranscriptOrchestrator(
+        state_store=_FakeStore(),
+        transcript_engine=_FakeDeviceEngine("cpu"),
+        demo_cache=_FakeDemoCache(),
+        settings=settings,
+        gpu_lock=cpu_lock,
+    )
+    await orch_cpu.infer_transcript(req, "203.0.113.1", predecoded_pcm=b"\x00" * 64)
+    assert cpu_lock.acquire_calls == []
+
+    cuda_lock = _RecordingLock()
+    orch_cuda = TranscriptOrchestrator(
+        state_store=_FakeStore(),
+        transcript_engine=_FakeDeviceEngine("cuda"),
+        demo_cache=_FakeDemoCache(),
+        settings=settings,
+        gpu_lock=cuda_lock,
+    )
+    await orch_cuda.infer_transcript(req, "203.0.113.1", predecoded_pcm=b"\x00" * 64)
+    assert cuda_lock.acquire_calls == [(1, 15.0)]

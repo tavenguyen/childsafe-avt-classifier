@@ -52,6 +52,13 @@ _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _NON_WORD_SPACE_RE = re.compile(r"[^\w\s]")
 _SUBWORD_SPLIT_RE = re.compile(r"[\s\-]+")
 _PURE_PUNCT_RE = re.compile(r"[^\w]+", re.UNICODE)
+_VOWEL_RE = re.compile(
+    r"[aeiouyAEIOUY"
+    r"àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợ"
+    r"ùúủũụưừứửữựỳýỷỹỵ"
+    r"ÀÁẢÃẠĂẰẮẲẴẶÂẦẤẨẪẬÈÉẺẼẸÊỀẾỂỄỆÌÍỈĨỊÒÓỎÕỌÔỒỐỔỖỘƠỜỚỞỠỢ"
+    r"ÙÚỦŨỤƯỪỨỬỮỰỲÝỶỸỴ]"
+)
 _MIN_WORD_SPAN_SEC = 0.25
 
 # Concise Whisper ISO-639-1 language allowlist.
@@ -99,14 +106,18 @@ STRICT_UNAMBIGUOUS_TERMS: frozenset[str] = frozenset(
         "bitch",
         "cunt",
         "địt",
+        "địt cụ",
         "địt mẹ",
         "địt mẹ mày",
         "địt con mẹ",
         "đụ",
+        "đụ cụ",
         "đụ má",
         "đụ mẹ",
         "đù má",
         "đù mẹ",
+        "đệt mẹ",
+        "đệt con mẹ",
         "lồn",
         "vãi lồn",
         "vãi cả lồn",
@@ -124,6 +135,7 @@ STRICT_UNAMBIGUOUS_TERMS: frozenset[str] = frozenset(
         "đĩ mẹ mày",
         "con đĩ",
         "đéo",
+        "đéo mẹ",
         "óc chó",
         "mẹ kiếp",
         "chó chết",
@@ -293,23 +305,45 @@ def _expand_tokens_with_origins(tokens: Sequence[str]) -> list[tuple[str, int]]:
     return expanded
 
 
+def _should_merge_subwords(
+    prev_word: WordTimestamp,
+    cur_word: WordTimestamp,
+    *,
+    max_gap_sec: float = 0.10,
+) -> bool:
+    """Return True only when adjacent ASR tokens form a split word/subword."""
+    if (
+        not cur_word.word
+        or cur_word.word[:1].isspace()
+        or _PURE_PUNCT_RE.fullmatch(cur_word.word.strip())
+        or (cur_word.start_sec - prev_word.end_sec) > max_gap_sec
+    ):
+        return False
+    prev_clean = _deobfuscate_token(prev_word.word)
+    cur_clean = _deobfuscate_token(cur_word.word)
+    if not prev_clean or not cur_clean:
+        return False
+    if (
+        not prev_clean.isdigit()
+        and not cur_clean.isdigit()
+        and (not _VOWEL_RE.search(prev_clean) or not _VOWEL_RE.search(cur_clean))
+    ):
+        return True
+    return (prev_clean + cur_clean) in _STRICT_LEXICON_MATCHER._single_raw_set
+
+
 def _merge_subword_timestamps(
     words: Sequence[WordTimestamp],
     *,
-    max_gap_sec: float = 0.15,
+    max_gap_sec: float = 0.10,
 ) -> tuple[WordTimestamp, ...]:
-    """Merge contiguous subword ASR tokens (no leading whitespace, non-punctuation)."""
+    """Merge contiguous subword ASR tokens without gluing complete words."""
     if not words:
         return ()
     merged: list[WordTimestamp] = [words[0]]
     for w in words[1:]:
         prev = merged[-1]
-        if (
-            w.word
-            and not w.word[:1].isspace()
-            and not _PURE_PUNCT_RE.fullmatch(w.word.strip())
-            and (w.start_sec - prev.end_sec) <= max_gap_sec
-        ):
+        if _should_merge_subwords(prev, w, max_gap_sec=max_gap_sec):
             merged[-1] = WordTimestamp(
                 word=prev.word + w.word,
                 start_sec=prev.start_sec,
@@ -646,8 +680,21 @@ def build_beep_spans(
             )
 
     clipped = clip_spans_to_range(raw_spans, own_start=own_start, own_end=own_end)
-    action = ActionType.SOFT_INTERVENTION if clipped else ActionType.ALLOW
-    return clipped, max_toxic, action
+    sorted_clipped = sorted(clipped, key=lambda sp: (sp.start_sec, sp.end_sec))
+    deduped: list[BeepSpanDomain] = []
+    for sp in sorted_clipped:
+        if (
+            deduped
+            and abs(sp.start_sec - deduped[-1].start_sec) < 0.05
+            and abs(sp.end_sec - deduped[-1].end_sec) < 0.05
+        ):
+            if sp.mode is BeepMode.BEEP and deduped[-1].mode is not BeepMode.BEEP:
+                deduped[-1] = sp
+            continue
+        deduped.append(sp)
+    result_spans = tuple(deduped)
+    action = ActionType.SOFT_INTERVENTION if result_spans else ActionType.ALLOW
+    return result_spans, max_toxic, action
 
 
 def _scan_strict_cross_boundary(

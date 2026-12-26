@@ -153,7 +153,11 @@ class TranscriptOrchestrator:
 
             engine_video_id = f"{owner_fp}:{req.video_id}" if is_client_upload else req.video_id
             async with self._semaphore:
-                if self._gpu_lock is not None:
+                use_gpu_lock = (
+                    self._gpu_lock is not None
+                    and getattr(self._transcript_engine, "whisper_device", "cpu") == "cuda"
+                )
+                if use_gpu_lock:
                     try:
                         async with self._gpu_lock.acquire(priority=1, timeout=15.0):
                             output = await self._transcript_engine.infer_chunk(

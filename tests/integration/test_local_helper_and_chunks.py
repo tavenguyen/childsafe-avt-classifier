@@ -1904,6 +1904,29 @@ def test_parse_yt_json3_cross_event_multi_word_phrase_s1() -> None:
     assert spans == ((9.65, 10.8),)
 
 
+def test_parse_yt_json3_bracket_censor_nbsp_and_ascii() -> None:
+    payload = {
+        "events": [
+            {
+                "tStartMs": 5000,
+                "segs": [
+                    {"utf8": "vãi [\u00a0__\u00a0]", "tOffsetMs": 0},  # 5.0s, NBSP
+                    {"utf8": "tiếp", "tOffsetMs": 600},  # 5.6s -> dur=0.6
+                ],
+            },
+            {
+                "tStartMs": 12000,
+                "segs": [
+                    {"utf8": "[ __ ]", "tOffsetMs": 0},  # 12.0s, ASCII spaces
+                ],
+            },
+        ]
+    }
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    spans = local_helper._parse_yt_json3_beep_spans(raw)
+    assert spans == ((4.65, 5.6), (11.65, 12.5))
+
+
 @pytest.mark.asyncio
 async def test_transcript_result_cache_dur_bucket_and_caption_timeout_e8(
     monkeypatch: pytest.MonkeyPatch,
