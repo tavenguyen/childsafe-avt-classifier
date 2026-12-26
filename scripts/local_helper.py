@@ -17,6 +17,7 @@ import asyncio
 import base64
 import contextlib
 import io
+import ipaddress
 import json
 import logging
 import logging.handlers
@@ -24,6 +25,7 @@ import os
 import re
 import shutil
 import signal
+import string
 import subprocess
 import sys
 import tempfile
@@ -37,7 +39,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 import httpx
 import uvicorn
@@ -143,6 +145,73 @@ _ALLOWED_LANG_CODES = frozenset({
 })
 _DEFAULT_AV_DURATION_SEC = 2.0
 _MAX_TR_DURATION_SEC = 10.0
+
+_CAPTION_MAX_BYTES = 2 * 1024 * 1024  # 2 MB
+_CAPTION_FETCH_TIMEOUT_SEC = 4.0
+_CAPTION_MAX_SPANS_PER_VIDEO = 2000
+_CAPTION_CACHE_MAX_VIDEOS = 64
+_CAPTION_CIRCUIT_BREAKER_SEC = 300.0  # 5 min pause on HTTP 429
+_CAPTION_ALLOWED_HOSTS = ("youtube.com", "googlevideo.com")
+_YT_MASKED_PROFANITY_RE = re.compile(r"(?<!\w)[A-Za-zÀ-ỹđĐ]\*{2,}(?!\w)")
+_CAPTION_STRICT_SINGLE_TERMS = frozenset({
+    "fuck",
+    "fucking",
+    "fucked",
+    "fucker",
+    "motherfucker",
+    "shit",
+    "bullshit",
+    "bitch",
+    "cunt",
+    "địt",
+    "đụ",
+    "lồn",
+    "cặc",
+    "buồi",
+    "đéo",
+    "đĩ",
+    "chịch",
+    "vcl",
+    "vkl",
+    "đkm",
+    "dkm",
+    "đcm",
+    "dcm",
+    "đm",
+})
+_CAPTION_STRICT_MULTI_TERMS = (
+    "địt mẹ",
+    "địt con mẹ",
+    "địt mẹ mày",
+    "đụ má",
+    "đụ mẹ",
+    "đù má",
+    "đù mẹ",
+    "vãi lồn",
+    "vãi cặc",
+    "vãi cứt",
+    "vãi đái",
+    "vãi cả lồn",
+    "hãm lồn",
+    "xạo lồn",
+    "con cặc",
+    "đầu buồi",
+    "đĩ mẹ",
+    "đĩ mẹ mày",
+    "con đĩ",
+    "óc chó",
+    "mẹ kiếp",
+    "chó chết",
+    "con mẹ mày",
+    "khốn nạn",
+    "dit me",
+    "du ma",
+    "vai lon",
+)
+_CAPTION_STRICT_MULTI_WORD_SEQUENCES = tuple(
+    tuple(phrase.split()) for phrase in _CAPTION_STRICT_MULTI_TERMS
+)
+_CAPTION_STRIP_CHARS = string.punctuation + "“”‘’…–—«»"
 
 _AGE_RESTRICTED_MARKERS = (
     "age-restricted",
@@ -914,6 +983,7 @@ class _CachedStream:
     user_agent: str | None = None
     detected_video_lang: str | None = None
     detected_lang_source: str | None = None
+    caption_json3_url: str | None = None
 
 
 class _StreamCache:
@@ -952,6 +1022,7 @@ class _StreamCache:
         user_agent: str | None = None,
         detected_video_lang: str | None = None,
         detected_lang_source: str | None = None,
+        caption_json3_url: str | None = None,
     ) -> _CachedStream:
         now = time.monotonic()
         expired = [vid for vid, item in self._entries.items() if item.expires_at <= now]
@@ -969,6 +1040,7 @@ class _StreamCache:
             user_agent=user_agent,
             detected_video_lang=detected_video_lang,
             detected_lang_source=detected_lang_source,
+            caption_json3_url=caption_json3_url,
         )
         self._entries[video_id] = entry
         if session_id:
@@ -1755,6 +1827,356 @@ def _extract_trusted_video_lang(
     return None, None
 
 
+def _is_allowed_caption_url(raw_url: str) -> bool:
+    """Strictly validate YouTube timedtext caption URL (SSRF-safe, no tlang)."""
+    if not isinstance(raw_url, str) or not raw_url:
+        return False
+    if any(ch in raw_url for ch in ("\r", "\n", "\0")) or any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_url
+    ):
+        return False
+    try:
+        parsed = urlsplit(raw_url)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return False
+    if not any(host == allowed or host.endswith("." + allowed) for allowed in _CAPTION_ALLOWED_HOSTS):
+        return False
+    query_params = parse_qs(parsed.query, keep_blank_values=True)
+    return "tlang" not in query_params
+
+
+def _extract_native_caption_json3_url(
+    info: dict[str, Any],
+    preferred_lang: str | None = None,
+) -> str | None:
+    """Extract a native (non-translated) json3 URL strictly from automatic_captions."""
+    auto_caps = info.get("automatic_captions")
+    if not isinstance(auto_caps, dict):
+        return None
+
+    lower_caps: dict[str, Any] = {}
+    for key, val in auto_caps.items():
+        if isinstance(key, str):
+            lower_caps[key.strip().lower()] = val
+
+    priority: list[str] = []
+    for lang in (preferred_lang, "vi", "en"):
+        if not isinstance(lang, str):
+            continue
+        cleaned = lang.strip().lower()
+        if cleaned and cleaned not in priority:
+            priority.append(cleaned)
+
+    for lang in priority:
+        for candidate_key in (lang, f"{lang}-orig"):
+            formats = lower_caps.get(candidate_key)
+            if not isinstance(formats, list):
+                continue
+            for fmt in formats:
+                if not isinstance(fmt, dict):
+                    continue
+                if str(fmt.get("ext") or "").strip().lower() != "json3":
+                    continue
+                url = fmt.get("url")
+                if isinstance(url, str) and _is_allowed_caption_url(url):
+                    return url
+    return None
+
+
+def _normalize_caption_token(token: str) -> str:
+    """Lowercase and strip outer punctuation from a caption word token."""
+    return token.lower().strip(_CAPTION_STRIP_CHARS)
+
+
+def _parse_yt_json3_beep_spans(raw_bytes: bytes) -> tuple[tuple[float, float], ...]:
+    """Parse YouTube json3 automatic captions into merged (start_sec, end_sec) beep spans."""
+    if not raw_bytes or len(raw_bytes) > _CAPTION_MAX_BYTES:
+        return ()
+    try:
+        data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+    except (ValueError, TypeError):
+        return ()
+    if not isinstance(data, dict):
+        return ()
+
+    events = data.get("events")
+    if not isinstance(events, list):
+        return ()
+
+    raw_spans: list[tuple[float, float]] = []
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        base_ms = ev.get("tStartMs")
+        if not isinstance(base_ms, (int, float)) or isinstance(base_ms, bool) or base_ms < 0:
+            continue
+        segs = ev.get("segs")
+        if not isinstance(segs, list) or not segs:
+            continue
+
+        event_tokens: list[tuple[float, str, str]] = []
+        for idx, seg in enumerate(segs):
+            if not isinstance(seg, dict):
+                continue
+            utf8_text = seg.get("utf8")
+            if not isinstance(utf8_text, str) or not utf8_text.strip():
+                continue
+            if idx == 0:
+                offset_ms = seg.get("tOffsetMs", 0)
+            else:
+                if "tOffsetMs" not in seg:
+                    continue
+                offset_ms = seg.get("tOffsetMs")
+            if (
+                not isinstance(offset_ms, (int, float))
+                or isinstance(offset_ms, bool)
+                or offset_ms < 0
+            ):
+                continue
+            start_sec = (float(base_ms) + float(offset_ms)) / 1000.0
+            for raw_tok in utf8_text.split():
+                if raw_tok:
+                    event_tokens.append((start_sec, raw_tok, _normalize_caption_token(raw_tok)))
+
+        num_tokens = len(event_tokens)
+        if num_tokens == 0:
+            continue
+
+        def _next_start_after(tok_idx: int, tokens: list[tuple[float, str, str]]) -> float | None:
+            cur_s = tokens[tok_idx][0]
+            for j in range(tok_idx + 1, len(tokens)):
+                if tokens[j][0] > cur_s:
+                    return tokens[j][0]
+            return None
+
+        for i in range(num_tokens):
+            start_sec, raw_tok, norm_tok = event_tokens[i]
+            if _YT_MASKED_PROFANITY_RE.search(raw_tok) or (
+                norm_tok in _CAPTION_STRICT_SINGLE_TERMS
+            ):
+                next_start = _next_start_after(i, event_tokens)
+                dur = (
+                    max(0.35, min(1.00, next_start - start_sec))
+                    if next_start is not None
+                    else 0.50
+                )
+                raw_spans.append((round(start_sec, 3), round(start_sec + dur, 3)))
+
+            if not norm_tok:
+                continue
+            for seq in _CAPTION_STRICT_MULTI_WORD_SEQUENCES:
+                seq_len = len(seq)
+                if i + seq_len > num_tokens:
+                    continue
+                if all(event_tokens[i + j][2] == seq[j] for j in range(seq_len)):
+                    last_idx = i + seq_len - 1
+                    last_start = event_tokens[last_idx][0]
+                    next_start = _next_start_after(last_idx, event_tokens)
+                    last_dur = (
+                        max(0.35, min(1.00, next_start - last_start))
+                        if next_start is not None
+                        else 0.50
+                    )
+                    raw_spans.append((round(start_sec, 3), round(last_start + last_dur, 3)))
+
+    if not raw_spans:
+        return ()
+
+    raw_spans.sort()
+    merged: list[tuple[float, float]] = [raw_spans[0]]
+    for start_s, end_s in raw_spans[1:]:
+        prev_s, prev_e = merged[-1]
+        if start_s <= prev_e + 0.05:
+            merged[-1] = (prev_s, max(prev_e, end_s))
+        else:
+            merged.append((start_s, end_s))
+            if len(merged) >= _CAPTION_MAX_SPANS_PER_VIDEO:
+                break
+    return tuple(merged[:_CAPTION_MAX_SPANS_PER_VIDEO])
+
+
+class _CaptionSpanStore:
+    """Bounded LRU + SingleFlight lazy fetcher for YouTube native json3 beep spans."""
+
+    def __init__(
+        self,
+        *,
+        max_videos: int = _CAPTION_CACHE_MAX_VIDEOS,
+        timeout_sec: float = _CAPTION_FETCH_TIMEOUT_SEC,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._max_videos = max(1, max_videos)
+        self._timeout_sec = timeout_sec
+        self._transport = transport
+        self._cache: OrderedDict[str, tuple[tuple[float, float], ...]] = OrderedDict()
+        self._inflight: dict[str, asyncio.Task[tuple[tuple[float, float], ...]]] = {}
+        self._circuit_open_until: float = 0.0
+
+    def _put_cache(self, video_id: str, spans: tuple[tuple[float, float], ...]) -> None:
+        self._cache.pop(video_id, None)
+        while len(self._cache) >= self._max_videos:
+            self._cache.popitem(last=False)
+        self._cache[video_id] = spans
+
+    async def get_spans(
+        self,
+        video_id: str,
+        url: str | None,
+        user_agent: str | None = None,
+    ) -> tuple[tuple[float, float], ...]:
+        if not url or time.monotonic() < self._circuit_open_until:
+            return ()
+        if not _is_allowed_caption_url(url):
+            return ()
+        if video_id in self._cache:
+            self._cache.move_to_end(video_id)
+            return self._cache[video_id]
+
+        existing_task = self._inflight.get(video_id)
+        if existing_task is not None:
+            return await existing_task
+
+        task = asyncio.create_task(self._fetch_and_parse(video_id, url, user_agent))
+        self._inflight[video_id] = task
+        try:
+            return await task
+        finally:
+            if self._inflight.get(video_id) is task:
+                self._inflight.pop(video_id, None)
+
+    async def _fetch_and_parse(
+        self,
+        video_id: str,
+        url: str,
+        user_agent: str | None,
+    ) -> tuple[tuple[float, float], ...]:
+        headers: dict[str, str] = {}
+        safe_ua = _sanitize_user_agent(user_agent)
+        if safe_ua is not None:
+            headers["User-Agent"] = safe_ua
+
+        try:
+            async with (
+                httpx.AsyncClient(
+                    follow_redirects=False,
+                    timeout=httpx.Timeout(self._timeout_sec),
+                    trust_env=False,
+                    transport=self._transport,
+                ) as client,
+                client.stream("GET", url, headers=headers) as resp,
+            ):
+                if resp.status_code == 429:
+                    self._circuit_open_until = time.monotonic() + _CAPTION_CIRCUIT_BREAKER_SEC
+                    logger.warning(
+                        "YouTube caption fetch hit HTTP 429; circuit breaker open for %.0fs",
+                        _CAPTION_CIRCUIT_BREAKER_SEC,
+                    )
+                    self._put_cache(video_id, ())
+                    return ()
+                if resp.status_code != 200:
+                    self._put_cache(video_id, ())
+                    return ()
+
+                buf = bytearray()
+                async for chunk in resp.aiter_bytes(_STREAM_CHUNK_BYTES):
+                    if not chunk:
+                        continue
+                    buf.extend(chunk)
+                    if len(buf) > _CAPTION_MAX_BYTES:
+                        self._put_cache(video_id, ())
+                        return ()
+
+            spans = _parse_yt_json3_beep_spans(bytes(buf))
+            self._put_cache(video_id, spans)
+            logger.info("Cached yt caption spans: video_id=%s count=%d", video_id, len(spans))
+            return spans
+        except (TimeoutError, httpx.HTTPError, OSError):
+            self._put_cache(video_id, ())
+            return ()
+
+
+def _merge_caption_spans_into_payload(
+    payload_bytes: bytes,
+    caption_spans: tuple[tuple[float, float], ...],
+    chunk_start_sec: float,
+    chunk_end_sec: float,
+) -> bytes:
+    """Merge overlapping YouTube caption beep spans into a Modal transcript JSON payload."""
+    if not caption_spans:
+        return payload_bytes
+    overlapping = [
+        (s, e)
+        for s, e in caption_spans
+        if e >= chunk_start_sec and s <= chunk_end_sec
+    ]
+    if not overlapping:
+        return payload_bytes
+
+    try:
+        data = json.loads(payload_bytes)
+    except (ValueError, TypeError):
+        return payload_bytes
+    if not isinstance(data, dict):
+        return payload_bytes
+
+    existing_raw = data.get("beep_spans")
+    beep_spans: list[dict[str, Any]] = list(existing_raw) if isinstance(existing_raw, list) else []
+    existing_ranges: list[tuple[float, float]] = []
+    for item in beep_spans:
+        if not isinstance(item, dict):
+            continue
+        es = item.get("start_sec")
+        ee = item.get("end_sec")
+        if (
+            isinstance(es, (int, float))
+            and not isinstance(es, bool)
+            and isinstance(ee, (int, float))
+            and not isinstance(ee, bool)
+        ):
+            existing_ranges.append((float(es), float(ee)))
+
+    added = 0
+    for s, e in overlapping:
+        s_clamped = round(max(chunk_start_sec, s), 3)
+        e_clamped = round(max(s_clamped, min(chunk_end_sec, e)), 3)
+        if e_clamped <= s_clamped:
+            continue
+        if any(abs(ex_s - s_clamped) < 0.10 or (ex_s <= s_clamped <= ex_e) for ex_s, ex_e in existing_ranges):
+            continue
+        beep_spans.append(
+            {
+                "start_sec": s_clamped,
+                "end_sec": e_clamped,
+                "mode": "beep",
+                "word": "[REDACTED]",
+            }
+        )
+        existing_ranges.append((s_clamped, e_clamped))
+        added += 1
+
+    if added == 0:
+        return payload_bytes
+
+    beep_spans.sort(key=lambda sp: float(sp.get("start_sec", 0.0)))
+    data["beep_spans"] = beep_spans
+    if data.get("action") == ActionType.ALLOW.value:
+        data["action"] = ActionType.SOFT_INTERVENTION.value
+    return json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
 def _extract_stream_details_from_info(
     info: dict[str, Any],
     *,
@@ -2142,6 +2564,7 @@ def create_helper_app(
     cache = _StreamCache()
     neg_unavailable_cache = _NegativeUnavailableCache()
     result_cache = _LocalResultCache()
+    caption_store = _CaptionSpanStore()
     local_buffer = _LocalMediaBuffer()
     rolling_segments = _RollingSegmentCache()
     scene_tracker = _StaticSceneTracker()
@@ -2558,6 +2981,9 @@ def create_helper_app(
             detected_video_lang, detected_lang_source = _extract_trusted_video_lang(
                 info, selected_audio_fmt
             )
+            caption_json3_url = _extract_native_caption_json3_url(
+                info, preferred_lang=detected_video_lang
+            )
             duration_raw = info.get("duration")
             duration_sec = float(duration_raw) if isinstance(duration_raw, (int, float)) else None
             return cache.put(
@@ -2570,6 +2996,7 @@ def create_helper_app(
                 user_agent=user_agent,
                 detected_video_lang=detected_video_lang,
                 detected_lang_source=detected_lang_source,
+                caption_json3_url=caption_json3_url,
             )
 
         if force_refresh:
@@ -3147,6 +3574,21 @@ def create_helper_app(
                         )
 
             chunk_bytes = b""
+            caption_task: asyncio.Task[tuple[tuple[float, float], ...]] | None = None
+            pre_cached_entry = cache.get(req.video_id)
+            if (
+                req.source == "youtube"
+                and pre_cached_entry is not None
+                and pre_cached_entry.caption_json3_url
+            ):
+                caption_task = asyncio.create_task(
+                    caption_store.get_spans(
+                        req.video_id,
+                        pre_cached_entry.caption_json3_url,
+                        pre_cached_entry.user_agent,
+                    )
+                )
+
             local_pair = local_buffer.get_pair(req.video_id) if req.source == "youtube" else None
             local_path = (local_pair[1] or local_pair[0]) if local_pair is not None else None
             local_start = req.chunk_start_sec
@@ -3327,6 +3769,19 @@ def create_helper_app(
 
             meta = req.model_dump(mode="json")
             cached_entry = cache.get(req.video_id)
+            if (
+                caption_task is None
+                and req.source == "youtube"
+                and cached_entry is not None
+                and cached_entry.caption_json3_url
+            ):
+                caption_task = asyncio.create_task(
+                    caption_store.get_spans(
+                        req.video_id,
+                        cached_entry.caption_json3_url,
+                        cached_entry.user_agent,
+                    )
+                )
             lang_source: str | None = None
             if (
                 cached_entry is not None
@@ -3347,11 +3802,26 @@ def create_helper_app(
                         lang_source=lang_source,
                     ),
                 )
-                if not req.is_ad and resp.status_code == 200:
-                    content_type = resp.headers.get("content-type", "")
-                    if "json" in content_type.lower():
-                        result_cache.put(cache_key, resp.content)
-                return _httpx_response_payload(resp)
+                status_code, final_content, media_type = _httpx_response_payload(resp)
+                if resp.status_code == 200 and "json" in media_type.lower():
+                    if caption_task is not None:
+                        try:
+                            caption_spans = await asyncio.wait_for(
+                                asyncio.shield(caption_task),
+                                timeout=_CAPTION_FETCH_TIMEOUT_SEC,
+                            )
+                        except (TimeoutError, Exception):  # noqa: BLE001
+                            caption_spans = ()
+                        if caption_spans:
+                            final_content = _merge_caption_spans_into_payload(
+                                final_content,
+                                caption_spans,
+                                req.chunk_start_sec,
+                                req.chunk_end_sec,
+                            )
+                    if not req.is_ad:
+                        result_cache.put(cache_key, final_content)
+                return status_code, final_content, media_type
             except httpx.HTTPError:
                 return _error_payload(502, "UPSTREAM_UNREACHABLE", "Backend is unreachable")
 

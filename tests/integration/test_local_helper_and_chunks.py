@@ -1548,3 +1548,174 @@ def test_upstream_headers_lang_source(
         lang_source=lang_source,
     )
     assert headers.get("X-ChildSafe-Lang-Source") == expected_header
+
+
+# ---------------------------------------------------------------------------
+# 4. YouTube automatic captions JSON3 union helpers
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected"),
+    [
+        ("https://www.youtube.com/api/timedtext?v=kfbiwQ2Hdg8&lang=vi&fmt=json3", True),
+        ("https://rr1---sn-test.googlevideo.com/timedtext?lang=vi&fmt=json3", True),
+        ("http://www.youtube.com/api/timedtext?v=kfbiwQ2Hdg8&lang=vi&fmt=json3", False),
+        ("https://127.0.0.1/api/timedtext?v=kfbiwQ2Hdg8&lang=vi&fmt=json3", False),
+        ("https://evil.example.com/api/timedtext?v=kfbiwQ2Hdg8&lang=vi&fmt=json3", False),
+        ("https://user:pass@www.youtube.com/api/timedtext?v=kfbiwQ2Hdg8&lang=vi", False),
+        ("https://www.youtube.com/api/timedtext?v=kfbiwQ2Hdg8&lang=en&tlang=vi&fmt=json3", False),
+    ],
+)
+def test_is_allowed_caption_url(raw_url: str, expected: bool) -> None:
+    assert local_helper._is_allowed_caption_url(raw_url) is expected
+
+
+def test_extract_native_caption_json3_url_prefers_native_vi_auto_captions() -> None:
+    subtitles_url = "https://www.youtube.com/api/timedtext?v=kfbiwQ2Hdg8&lang=vi&fmt=json3&src=sub"
+    translated_url = "https://www.youtube.com/api/timedtext?v=kfbiwQ2Hdg8&lang=en&tlang=vi&fmt=json3"
+    native_vi_url = "https://www.youtube.com/api/timedtext?v=kfbiwQ2Hdg8&lang=vi&fmt=json3&src=auto"
+    info = {
+        "subtitles": {
+            "vi": [{"ext": "json3", "url": subtitles_url}],
+        },
+        "automatic_captions": {
+            "vi": [
+                {"ext": "vtt", "url": "https://www.youtube.com/api/timedtext?v=kfbiwQ2Hdg8&lang=vi&fmt=vtt"},
+                {"ext": "json3", "url": translated_url},
+                {"ext": "json3", "url": native_vi_url},
+            ],
+        },
+    }
+    assert local_helper._extract_native_caption_json3_url(info, preferred_lang="vi") == native_vi_url
+    assert local_helper._extract_native_caption_json3_url({"subtitles": info["subtitles"]}) is None
+
+
+def test_parse_yt_json3_beep_spans_kfbiwq2hdg8_style() -> None:
+    payload = {
+        "events": [
+            {
+                "tStartMs": 16000,
+                "segs": [
+                    {"utf8": "chào"},
+                    {"utf8": "đ*****", "tOffsetMs": 400},
+                    {"utf8": "bạn", "tOffsetMs": 600},  # dur 0.20 -> clamped to 0.35
+                ],
+            },
+            {
+                "tStartMs": 19000,
+                "segs": [
+                    {"utf8": "đ*****", "tOffsetMs": 380},
+                    {"utf8": "rồi", "tOffsetMs": 2000},  # dur 1.62 -> clamped to 1.00
+                ],
+            },
+            {
+                "tStartMs": 140000,
+                "segs": [
+                    {"utf8": "địt", "tOffsetMs": 1100},  # last word -> 0.50
+                ],
+            },
+            {
+                "tStartMs": 200000,
+                "segs": [
+                    {"utf8": "bình"},
+                    {"utf8": "địt"},  # idx > 0 missing tOffsetMs -> must be skipped
+                ],
+            },
+            {
+                "tStartMs": 210000,
+                "segs": [
+                    {"utf8": "vãi", "tOffsetMs": 0},  # ambiguous single word -> ignored
+                    {"utf8": "lắm", "tOffsetMs": 400},
+                ],
+            },
+        ]
+    }
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    spans = local_helper._parse_yt_json3_beep_spans(raw)
+    assert spans == (
+        (16.4, 16.75),
+        (19.38, 20.38),
+        (141.1, 141.6),
+    )
+
+
+@pytest.mark.asyncio
+async def test_caption_span_store_singleflight_429_and_oversize() -> None:
+    caption_url = "https://www.youtube.com/api/timedtext?v=kfbiwQ2Hdg8&lang=vi&fmt=json3"
+    valid_json3 = json.dumps(
+        {"events": [{"tStartMs": 16400, "segs": [{"utf8": "đ*****"}]}]},
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+    call_count = 0
+
+    async def _singleflight_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        assert str(request.url) == caption_url
+        await asyncio.sleep(0.02)
+        return httpx.Response(200, content=valid_json3)
+
+    store = local_helper._CaptionSpanStore(transport=httpx.MockTransport(_singleflight_handler))
+    res_a, res_b = await asyncio.gather(
+        store.get_spans("kfbiwQ2Hdg8", caption_url),
+        store.get_spans("kfbiwQ2Hdg8", caption_url),
+    )
+    assert call_count == 1
+    assert res_a == ((16.4, 16.9),)
+    assert res_b == res_a
+
+    # 429 opens circuit breaker and prevents subsequent fetches.
+    cb_calls = 0
+
+    def _rate_limit_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal cb_calls
+        cb_calls += 1
+        return httpx.Response(429, text="rate limited")
+
+    cb_store = local_helper._CaptionSpanStore(transport=httpx.MockTransport(_rate_limit_handler))
+    assert await cb_store.get_spans("vid11111111", caption_url) == ()
+    assert await cb_store.get_spans("vid22222222", caption_url) == ()
+    assert cb_calls == 1
+
+    # Payload exceeding 2 MB is rejected.
+    huge_bytes = b" " * (local_helper._CAPTION_MAX_BYTES + 10)
+    huge_store = local_helper._CaptionSpanStore(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, content=huge_bytes))
+    )
+    assert await huge_store.get_spans("vid33333333", caption_url) == ()
+
+
+def test_merge_caption_spans_into_payload_upgrades_and_dedups() -> None:
+    modal_payload = json.dumps(
+        {
+            "source": "youtube",
+            "video_id": "kfbiwQ2Hdg8",
+            "chunk_start_sec": 12.0,
+            "chunk_end_sec": 22.0,
+            "language": "vi",
+            "action": "ALLOW",
+            "toxic_prob": 0.1,
+            "beep_spans": [
+                {"start_sec": 16.42, "end_sec": 16.80, "mode": "beep", "word": "[REDACTED]"},
+            ],
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    merged_bytes = local_helper._merge_caption_spans_into_payload(
+        modal_payload,
+        ((16.4, 16.75), (19.38, 20.38), (141.1, 141.6)),
+        12.0,
+        22.0,
+    )
+    merged = json.loads(merged_bytes)
+    assert merged["action"] == "SOFT_INTERVENTION"
+    assert len(merged["beep_spans"]) == 2
+    assert merged["beep_spans"][0]["start_sec"] == 16.42
+    assert merged["beep_spans"][1] == {
+        "start_sec": 19.38,
+        "end_sec": 20.38,
+        "mode": "beep",
+        "word": "[REDACTED]",
+    }
