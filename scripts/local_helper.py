@@ -24,6 +24,7 @@ import os
 import re
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -360,6 +361,46 @@ class _StaticSceneTracker:
         self._entries.pop(video_id, None)
 
 
+_YTDLP_NO_WINDOW_LOCK = threading.Lock()
+_YTDLP_NO_WINDOW_INSTALLED = False
+
+
+def _windows_no_window_kwargs() -> dict[str, int]:
+    """Return subprocess creationflags to prevent console flashes on Windows."""
+    if os.name == "nt":
+        return {"creationflags": int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))}
+    return {}
+
+
+def _install_windows_no_window_for_ytdlp() -> None:
+    """Patch yt-dlp's Popen wrapper to pass CREATE_NO_WINDOW under headless pythonw.exe."""
+    global _YTDLP_NO_WINDOW_INSTALLED  # noqa: PLW0603
+    if os.name != "nt" or sys.stdout is not None:
+        return
+    with _YTDLP_NO_WINDOW_LOCK:
+        if _YTDLP_NO_WINDOW_INSTALLED:
+            return
+        try:
+            from yt_dlp.utils import _utils as ytdlp_utils  # type: ignore[import-not-found]
+        except ImportError:
+            return
+        popen_cls = getattr(ytdlp_utils, "Popen", None)
+        if popen_cls is None:
+            return
+        orig_init = popen_cls.__init__
+        create_new_console = int(getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010))
+        create_no_window = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+
+        def _patched_popen_init(self: Any, *args: Any, **kwargs: Any) -> Any:
+            flags = int(kwargs.get("creationflags", 0) or 0)
+            if not (flags & create_new_console):
+                kwargs["creationflags"] = flags | create_no_window
+            return orig_init(self, *args, **kwargs)
+
+        popen_cls.__init__ = _patched_popen_init
+        _YTDLP_NO_WINDOW_INSTALLED = True
+
+
 async def _run_ffmpeg_to_stdout(
     cmd: list[str],
     *,
@@ -372,6 +413,7 @@ async def _run_ffmpeg_to_stdout(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
         start_new_session=(os.name != "nt"),
+        **_windows_no_window_kwargs(),
     )
     try:
         stdout_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
@@ -1832,6 +1874,7 @@ async def _run_ffmpeg_to_bytes(
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.PIPE,
         start_new_session=(os.name != "nt"),
+        **_windows_no_window_kwargs(),
     )
     if proc_registry is not None:
         proc_registry.add(proc)
@@ -1892,6 +1935,7 @@ async def _run_ffmpeg_to_file(
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.PIPE,
         start_new_session=(os.name != "nt"),
+        **_windows_no_window_kwargs(),
     )
     if proc_registry is not None:
         proc_registry.add(proc)
@@ -3348,6 +3392,9 @@ def _configure_logging(log_file: Path | None = None) -> logging.Handler | None:
         uv_logger.propagate = True
         uv_logger.setLevel(logging.INFO)
 
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+
     return selected_handler
 
 
@@ -3397,6 +3444,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> None:
     args = _parse_args(argv)
     _configure_logging(args.log_file)
+    _install_windows_no_window_for_ytdlp()
 
     if args.env_file is not None:
         try:

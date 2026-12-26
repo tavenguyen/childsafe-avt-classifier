@@ -159,6 +159,7 @@ Modal runs in a US datacenter whose shared IP YouTube often blocks (`Sign in to 
      cd childsafe-avt-classifier
      powershell -ExecutionPolicy Bypass -File .\scripts\install_helper.ps1 -ModalUrl https://tavenguyen--childsafe-avt-backend-childsafebackend-web.us-east.modal.run
      ```
+     *(`-ExecutionPolicy Bypass` applies only to the current PowerShell process and does not change the system ExecutionPolicy. Add `-WhatIf` to preview changes or `-PromptDemoCode` to enter a demo access code without saving it to shell history.)*
    - **Linux / macOS:**
      ```bash
      git clone https://github.com/tavenguyen/childsafe-avt-classifier.git
@@ -171,15 +172,19 @@ Modal runs in a US datacenter whose shared IP YouTube often blocks (`Sign in to 
 
 From then on, just turn on your PC and open YouTube — the helper runs automatically in the background.
 
-### Uninstall (1 command)
+### Manage & uninstall
 
 - **Windows:**
   ```powershell
-  powershell -ExecutionPolicy Bypass -File .\scripts\install_helper.ps1 -Uninstall
+  powershell -ExecutionPolicy Bypass -File .\scripts\install_helper.ps1 -Status     # check service & /healthz
+  powershell -ExecutionPolicy Bypass -File .\scripts\install_helper.ps1 -Stop       # stop without removing config
+  powershell -ExecutionPolicy Bypass -File .\scripts\install_helper.ps1 -Uninstall  # remove task/shortcut
   ```
 - **Linux / macOS:**
   ```bash
-  ./scripts/install_helper.sh --uninstall
+  ./scripts/install_helper.sh --status     # check service & /healthz
+  ./scripts/install_helper.sh --stop       # stop without removing config
+  ./scripts/install_helper.sh --uninstall  # remove systemd unit / LaunchAgent
   ```
 
 ### Quick manual run (optional, no auto-start)
@@ -205,12 +210,15 @@ uv run python scripts/local_helper.py --modal-url https://tavenguyen--childsafe-
 | Modal cold-start timeout | Container sleeps after `180 s` idle (`~24.1 s` wake time); click **Wake server** in the popup first. |
 | `DEMO_ACCESS_CODE` mismatch | Re-run the installer or manual command with the same access code configured on Modal. |
 
+For detailed diagnosis (port conflicts, proxy/VPN, Group Policy, WSL, macOS Apple Silicon, `yt-dlp` updates, and logs), see [docs/local-helper-troubleshooting.md](docs/local-helper-troubleshooting.md) (Vietnamese).
+
 ## Documentation (Vietnamese)
 
 | Document | Topic |
 |---|---|
 | [00-idea.md](docs/00-idea.md) | Problem specification, datasets, system architecture, and design decisions |
 | [datasets-and-citations.md](docs/datasets-and-citations.md) | Dataset copyright protection rules, protocols, and full citations |
+| [local-helper-troubleshooting.md](docs/local-helper-troubleshooting.md) | Troubleshooting guide for Local Helper on Windows, Linux, and macOS |
 | [00-architecture-overview.md](docs/concepts/architecture/00-architecture-overview.md) | End-to-end Audio-Visual-Transcript architecture map & 7 concept docs |
 | [00-training-pipeline-overview.md](docs/concepts/training/00-training-pipeline-overview.md) | End-to-end Colab training & feature extraction blueprint |
 | [01-window-size-and-frame-sampling.md](docs/concepts/architecture/01-window-size-and-frame-sampling.md) | Window size $W$, frame sampling $N / N_{\text{CLIP}}$, $224 \times 224$ normalization, and tensor flow |

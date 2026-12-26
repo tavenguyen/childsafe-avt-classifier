@@ -1473,3 +1473,35 @@ def test_configure_logging_pythonw_none_stdio_writes_rotating_file(
         if handler is not None:
             root.removeHandler(handler)
             handler.close()
+
+
+def test_windows_no_window_kwargs(monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    expected_flag = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+    monkeypatch.setattr(local_helper.os, "name", "nt")
+    assert local_helper._windows_no_window_kwargs() == {"creationflags": expected_flag}
+
+    monkeypatch.setattr(local_helper.os, "name", "posix")
+    assert local_helper._windows_no_window_kwargs() == {}
+
+
+def test_configure_logging_quiets_httpx_and_httpcore(tmp_path: Path) -> None:
+    httpx_logger = logging.getLogger("httpx")
+    httpcore_logger = logging.getLogger("httpcore")
+    orig_httpx_level = httpx_logger.level
+    orig_httpcore_level = httpcore_logger.level
+    root = logging.getLogger()
+    handler: logging.Handler | None = None
+    try:
+        httpx_logger.setLevel(logging.INFO)
+        httpcore_logger.setLevel(logging.INFO)
+        handler = local_helper._configure_logging(tmp_path / "quiet.log")
+        assert httpx_logger.level == logging.WARNING
+        assert httpcore_logger.level == logging.WARNING
+    finally:
+        httpx_logger.setLevel(orig_httpx_level)
+        httpcore_logger.setLevel(orig_httpcore_level)
+        if handler is not None:
+            root.removeHandler(handler)
+            handler.close()

@@ -159,6 +159,7 @@ Modal chạy trong datacenter tại Mỹ nên IP dùng chung thường bị YouT
      cd childsafe-avt-classifier
      powershell -ExecutionPolicy Bypass -File .\scripts\install_helper.ps1 -ModalUrl https://tavenguyen--childsafe-avt-backend-childsafebackend-web.us-east.modal.run
      ```
+     *(`-ExecutionPolicy Bypass` chỉ áp dụng cho phiên PowerShell hiện tại, không thay đổi `ExecutionPolicy` của hệ thống. Thêm `-WhatIf` để xem trước thay đổi hoặc `-PromptDemoCode` để nhập mã demo mà không lưu vào lịch sử lệnh.)*
    - **Linux / macOS:**
      ```bash
      git clone https://github.com/tavenguyen/childsafe-avt-classifier.git
@@ -171,15 +172,19 @@ Modal chạy trong datacenter tại Mỹ nên IP dùng chung thường bị YouT
 
 Từ lần sau, chỉ cần bật máy và mở YouTube — helper sẽ tự chạy ngầm.
 
-### Gỡ cài đặt (1 lệnh)
+### Quản lý & gỡ cài đặt
 
 - **Windows:**
   ```powershell
-  powershell -ExecutionPolicy Bypass -File .\scripts\install_helper.ps1 -Uninstall
+  powershell -ExecutionPolicy Bypass -File .\scripts\install_helper.ps1 -Status     # kiểm tra service & /healthz
+  powershell -ExecutionPolicy Bypass -File .\scripts\install_helper.ps1 -Stop       # dừng tạm, giữ cấu hình
+  powershell -ExecutionPolicy Bypass -File .\scripts\install_helper.ps1 -Uninstall  # gỡ task/shortcut
   ```
 - **Linux / macOS:**
   ```bash
-  ./scripts/install_helper.sh --uninstall
+  ./scripts/install_helper.sh --status     # kiểm tra service & /healthz
+  ./scripts/install_helper.sh --stop       # dừng tạm, giữ cấu hình
+  ./scripts/install_helper.sh --uninstall  # gỡ systemd unit / LaunchAgent
   ```
 
 ### Chạy thủ công nhanh (tùy chọn, không tự khởi động)
@@ -205,12 +210,15 @@ uv run python scripts/local_helper.py --modal-url https://tavenguyen--childsafe-
 | Modal cold-start timeout | Container ngủ sau `180 s` rảnh (thức dậy mất `~24.1 s`); bấm **Đánh thức server** trong Popup trước. |
 | Lệch `DEMO_ACCESS_CODE` | Chạy lại installer hoặc lệnh thủ công với đúng mã truy cập đã cấu hình trên Modal. |
 
+Xem hướng dẫn chi tiết (trùng cổng, proxy/VPN, Group Policy, WSL, macOS Apple Silicon, cập nhật `yt-dlp` và xem log) tại [docs/local-helper-troubleshooting.md](docs/local-helper-troubleshooting.md).
+
 ## Tài liệu kỹ thuật
 
 | Tài liệu | Nội dung |
 |---|---|
 | [00-idea.md](docs/00-idea.md) | Đặc tả bài toán, dữ liệu, kiến trúc hệ thống và nhật ký quyết định |
 | [datasets-and-citations.md](docs/datasets-and-citations.md) | Quy định bảo vệ dữ liệu, cấu trúc kỹ thuật và trích dẫn 4 bộ dữ liệu |
+| [local-helper-troubleshooting.md](docs/local-helper-troubleshooting.md) | Hướng dẫn kiểm tra và khắc phục sự cố Local Helper (Windows, Linux, macOS) |
 | [00-architecture-overview.md](docs/concepts/architecture/00-architecture-overview.md) | Bản đồ kiến trúc tổng thể Audio-Visual-Transcript & danh mục 7 tài liệu kiến trúc |
 | [00-training-pipeline-overview.md](docs/concepts/training/00-training-pipeline-overview.md) | Chiến lược trích xuất & huấn luyện End-to-End (Local Tunnel → Colab T4 → Drive 5TB) |
 | [01-window-size-and-frame-sampling.md](docs/concepts/architecture/01-window-size-and-frame-sampling.md) | Chọn cửa sổ $W$, lấy mẫu $N / N_{\text{CLIP}}$, chuẩn hóa $224 \times 224$ và biến đổi Tensor |
