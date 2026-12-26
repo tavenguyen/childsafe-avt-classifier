@@ -8,6 +8,7 @@ buồi
 cặc
 chịch
 chó chết
+chó má
 con chó
 con đĩ
 con mẹ mày
@@ -15,7 +16,9 @@ cục cứt
 cứt
 đần độn
 đê tiện
+đếch
 đéo
+đệt
 đĩ
 đĩ mẹ
 đĩ mẹ mày
@@ -23,16 +26,21 @@ cứt
 địt con mẹ
 địt mẹ
 địt mẹ mày
+đồ điên
 đồ ngu
 đụ
 đụ má
 đụ mẹ
+đù má
+đù mẹ
 hãm lồn
 khốn nạn
 lồn
+má mày
 mất dạy
 mẹ kiếp
 mẹ mày
+ngu học
 ngu si
 óc chó
 phế vật
@@ -43,6 +51,7 @@ thằng điên
 thằng ngu
 vãi
 vãi cặc
+vãi chưởng
 vãi lồn
 xạo lồn
 

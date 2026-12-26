@@ -15,6 +15,8 @@
 
   const PAD_SEC = 0.15;
   const MERGE_GAP_SEC = 0.25;
+  const SHORT_SPAN_BEEP_MAX_SEC = 1.5;
+  const BG_TICK_INTERVAL_MS = 80;
   const BEEP_ASSET_PATH = "assets/censor_beep.ogg";
   const BEEP_SAMPLE_GAIN = 0.20;
   const BEEP_FREQ_HZ = 1000;
@@ -80,6 +82,7 @@
       this._globalMode = "beep"; // "beep" | "silent_mute"
 
       this._rafId = null;
+      this._bgTimerId = null;
       this._adPaused = false;
       this._isActive = false;
       this._activeMode = null;
@@ -91,6 +94,9 @@
       this._beepBuffer = null;
       this._bufferPromise = null;
       this._bufferLoadFailed = false;
+      this._resumePending = false;
+      this._gestureListenersAttached = false;
+      this._visibilityListenerAttached = false;
       this._sourceNode = null;
       this._gainNode = null;
       this._stopTimer = null;
@@ -99,6 +105,8 @@
       this._onTick = this._tick.bind(this);
       this._onStartLoop = this._startLoop.bind(this);
       this._onStopImmediate = this.stopImmediate.bind(this);
+      this._onUserGesture = this._handleUserGesture.bind(this);
+      this._onVisibilityChange = this._handleVisibilityChange.bind(this);
     }
 
     /**
@@ -122,6 +130,8 @@
       this._video.addEventListener("seeking", this._onStopImmediate);
       this._video.addEventListener("ended", this._onStopImmediate);
 
+      this._attachGestureListeners();
+      this._attachVisibilityListener();
       this._preloadBeepBuffer();
 
       if (!this._video.paused && this._spans.length > 0) {
@@ -132,6 +142,8 @@
 
     detach() {
       this.stopImmediate();
+      this._detachGestureListeners();
+      this._detachVisibilityListener();
       if (this._video) {
         this._video.removeEventListener("play", this._onStartLoop);
         this._video.removeEventListener("playing", this._onStartLoop);
@@ -140,6 +152,48 @@
         this._video.removeEventListener("ended", this._onStopImmediate);
         this._video = null;
       }
+    }
+
+    _attachGestureListeners() {
+      if (this._gestureListenersAttached) return;
+      if (this._audioCtx && this._audioCtx.state === "running") return;
+      window.addEventListener("pointerdown", this._onUserGesture, { capture: true, passive: true });
+      window.addEventListener("keydown", this._onUserGesture, { capture: true, passive: true });
+      this._gestureListenersAttached = true;
+    }
+
+    _detachGestureListeners() {
+      if (!this._gestureListenersAttached) return;
+      window.removeEventListener("pointerdown", this._onUserGesture, { capture: true });
+      window.removeEventListener("keydown", this._onUserGesture, { capture: true });
+      this._gestureListenersAttached = false;
+    }
+
+    _handleUserGesture() {
+      this.resumeAudioContext();
+      if (this._audioCtx && this._audioCtx.state === "running") {
+        this._detachGestureListeners();
+      }
+    }
+
+    _attachVisibilityListener() {
+      if (this._visibilityListenerAttached || typeof document === "undefined") return;
+      document.addEventListener("visibilitychange", this._onVisibilityChange);
+      this._visibilityListenerAttached = true;
+    }
+
+    _detachVisibilityListener() {
+      if (!this._visibilityListenerAttached || typeof document === "undefined") return;
+      document.removeEventListener("visibilitychange", this._onVisibilityChange);
+      this._visibilityListenerAttached = false;
+    }
+
+    _handleVisibilityChange() {
+      if (!this._video || this._video.paused || this._spans.length === 0 || this._adPaused) {
+        return;
+      }
+      this._stopLoop();
+      this._startLoop();
     }
 
     setGlobalMode(mode) {
@@ -194,10 +248,30 @@
     resumeAudioContext() {
       const ctx = this._ensureAudioContext();
       if (!ctx) return;
-      if (ctx.state === "suspended") {
-        ctx.resume().catch(() => {
-          // Autoplay policy blocked resume; fall back silently to mute-only.
-        });
+      if (ctx.state === "running") {
+        this._detachGestureListeners();
+        return;
+      }
+      if (ctx.state === "suspended" && !this._resumePending) {
+        this._resumePending = true;
+        ctx.resume()
+          .then(() => {
+            this._resumePending = false;
+            if (ctx.state === "running") {
+              this._detachGestureListeners();
+              if (
+                this._isActive &&
+                this._activeMode === "beep" &&
+                !this._sourceNode &&
+                !this._userWasMuted
+              ) {
+                this._startTone();
+              }
+            }
+          })
+          .catch(() => {
+            this._resumePending = false;
+          });
       }
     }
 
@@ -216,15 +290,23 @@
 
     _startLoop() {
       if (this._adPaused) return;
-      if (this._rafId !== null) return;
+      if (this._rafId !== null || this._bgTimerId !== null) return;
       if (!this._video || this._video.paused || this._spans.length === 0) return;
-      this._rafId = window.requestAnimationFrame(this._onTick);
+      if (typeof document !== "undefined" && document.hidden) {
+        this._bgTimerId = window.setInterval(this._onTick, BG_TICK_INTERVAL_MS);
+      } else {
+        this._rafId = window.requestAnimationFrame(this._onTick);
+      }
     }
 
     _stopLoop() {
       if (this._rafId !== null) {
         window.cancelAnimationFrame(this._rafId);
         this._rafId = null;
+      }
+      if (this._bgTimerId !== null) {
+        window.clearInterval(this._bgTimerId);
+        this._bgTimerId = null;
       }
     }
 
@@ -243,7 +325,10 @@
     }
 
     _tick() {
-      this._rafId = null;
+      const fromBgTimer = this._bgTimerId !== null;
+      if (!fromBgTimer) {
+        this._rafId = null;
+      }
       if (this._adPaused) {
         this.stopImmediate();
         return;
@@ -255,14 +340,25 @@
 
       const activeSpan = this._findActiveSpan(this._video.currentTime);
       if (activeSpan) {
+        const spanDur = activeSpan.end_sec - activeSpan.start_sec;
         const effectiveMode =
-          this._globalMode === "silent_mute" ? "silent_mute" : activeSpan.mode;
+          this._globalMode === "silent_mute"
+            ? "silent_mute"
+            : activeSpan.mode === "silent_mute" && spanDur <= SHORT_SPAN_BEEP_MAX_SEC
+              ? "beep"
+              : activeSpan.mode;
         this._enterIntervention(effectiveMode);
       } else if (this._isActive) {
         this._exitIntervention();
       }
 
-      this._rafId = window.requestAnimationFrame(this._onTick);
+      if (!fromBgTimer) {
+        if (typeof document !== "undefined" && document.hidden) {
+          this._bgTimerId = window.setInterval(this._onTick, BG_TICK_INTERVAL_MS);
+        } else {
+          this._rafId = window.requestAnimationFrame(this._onTick);
+        }
+      }
     }
 
     _enterIntervention(mode) {
@@ -425,9 +521,9 @@
       if (!ctx) return;
 
       if (ctx.state === "suspended") {
-        // U4: Attempt resume; if still suspended due to autoplay policy, stay Silent Mute.
-        ctx.resume().catch(() => {});
-        if (ctx.state === "suspended") return;
+        // U4: Attempt async resume once; start tone only if AudioContext actually reaches "running".
+        this.resumeAudioContext();
+        return;
       }
 
       const volumeScale =
