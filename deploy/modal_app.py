@@ -189,6 +189,10 @@ childsafe_image = (
         }
     )
     .run_function(_bake_hf_weights)
+    .run_commands(
+        "find /usr/local/lib/python3.11/site-packages/nvidia -maxdepth 2 -type d -name lib "
+        "> /etc/ld.so.conf.d/nvidia-pip.conf && ldconfig"
+    )
     .add_local_dir(
         _LOCAL_REPO_ROOT / "src" / "childsafe_api",
         remote_path="/app/src/childsafe_api",
@@ -233,7 +237,7 @@ def _preload_nvidia_cuda_libs() -> None:
 
     for lib_dir in lib_dirs:
         base = Path(lib_dir)
-        for pattern in ("libcublas.so.12*", "libcudnn*.so.9*"):
+        for pattern in ("libcublasLt.so.12*", "libcublas.so.12*", "libcudnn*.so.9*"):
             for so_path in sorted(base.glob(pattern)):
                 with contextlib.suppress(OSError):
                     ctypes.CDLL(str(so_path), mode=ctypes.RTLD_GLOBAL)

@@ -866,11 +866,25 @@ class HybridTranscriptEngine:
         def _load_whisper_with_cpu_fallback(target: str, label: str) -> Any:
             if self._whisper_device == "cuda":
                 try:
-                    return WhisperModel(
+                    model = WhisperModel(
                         target,
                         device="cuda",
                         compute_type="int8_float16",
                     )
+                    # Force CTranslate2 to load cuBLAS/cuDNN now so missing libs fail over
+                    # to CPU during startup instead of raising 500 on live user requests.
+                    import numpy as np
+
+                    silence = np.zeros(8_000, dtype=np.float32)
+                    probe_segments, _ = model.transcribe(
+                        silence,
+                        language="vi" if label == "vi" else "en",
+                        beam_size=1,
+                        best_of=1,
+                        vad_filter=False,
+                    )
+                    next(iter(probe_segments), None)
+                    return model
                 except (RuntimeError, OSError, ValueError) as exc:
                     short_msg = str(exc).replace("\n", " ")[:180]
                     logger.warning(
