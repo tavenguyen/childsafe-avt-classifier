@@ -73,9 +73,10 @@ _WHISPER_LANG_ALLOWLIST: frozenset[str] = frozenset(
 
 DEFAULT_NO_SPEECH_PROB_THRESHOLD = 0.7
 DEFAULT_MAX_REPETITION_RATIO = 0.6
-DEFAULT_VAD_THRESHOLD = 0.35
+DEFAULT_VAD_THRESHOLD = 0.20
 DEFAULT_VAD_MIN_SILENCE_MS = 400
-DEFAULT_VAD_SPEECH_PAD_MS = 300
+DEFAULT_VAD_SPEECH_PAD_MS = 500
+DEFAULT_VAD_MIN_SPEECH_MS = 120
 DEFAULT_SENTENCE_GAP_SEC = 0.5
 DEFAULT_MAX_WORDS_PER_SENTENCE = 12
 DEFAULT_TOXIC_BEEP_THRESHOLD = 0.5
@@ -1318,6 +1319,7 @@ class HybridTranscriptEngine:
                     "threshold": DEFAULT_VAD_THRESHOLD,
                     "min_silence_duration_ms": DEFAULT_VAD_MIN_SILENCE_MS,
                     "speech_pad_ms": DEFAULT_VAD_SPEECH_PAD_MS,
+                    "min_speech_duration_ms": DEFAULT_VAD_MIN_SPEECH_MS,
                 },
                 condition_on_previous_text=False,
             )

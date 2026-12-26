@@ -19,6 +19,7 @@ from childsafe_api.adapters.transcript_engine import (
     _STRICT_LEXICON_MATCHER,
     DEFAULT_STICKY_LANG_MAX_VIDEOS,
     DEFAULT_VAD_MIN_SILENCE_MS,
+    DEFAULT_VAD_MIN_SPEECH_MS,
     DEFAULT_VAD_SPEECH_PAD_MS,
     DEFAULT_VAD_THRESHOLD,
     DEFAULT_VI_LEXICON_PATH,
@@ -1056,8 +1057,11 @@ def test_dual_asr_routing_and_vad_parameters(monkeypatch: pytest.MonkeyPatch) ->
         "threshold": DEFAULT_VAD_THRESHOLD,
         "min_silence_duration_ms": DEFAULT_VAD_MIN_SILENCE_MS,
         "speech_pad_ms": DEFAULT_VAD_SPEECH_PAD_MS,
+        "min_speech_duration_ms": DEFAULT_VAD_MIN_SPEECH_MS,
     }
-    assert expected_vad["threshold"] == pytest.approx(0.35)
+    assert expected_vad["threshold"] == pytest.approx(0.20)
+    assert expected_vad["speech_pad_ms"] == 500
+    assert expected_vad["min_speech_duration_ms"] == 120
 
     # 1. whisper_lang == "vi" (metadata hint) routes to _whisper_vi with updated VAD params
     out_vi = engine._infer_chunk_sync(
@@ -1135,7 +1139,9 @@ def test_dual_asr_fallback_when_vi_asr_is_none(monkeypatch: pytest.MonkeyPatch) 
     assert out.language == "vi"
     assert len(whisper_multi.calls) == 1
     assert whisper_multi.calls[0]["language"] == "vi"
-    assert whisper_multi.calls[0]["vad_parameters"]["threshold"] == pytest.approx(0.35)
+    assert whisper_multi.calls[0]["vad_parameters"]["threshold"] == pytest.approx(0.20)
+    assert whisper_multi.calls[0]["vad_parameters"]["speech_pad_ms"] == 500
+    assert whisper_multi.calls[0]["vad_parameters"]["min_speech_duration_ms"] == 120
 
 
 def test_load_vi_asr_local_dir_and_fail_open(
