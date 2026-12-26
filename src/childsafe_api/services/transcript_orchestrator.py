@@ -23,7 +23,7 @@ from childsafe_api.schemas.transcript import (
 )
 from childsafe_api.services.single_flight import SingleFlight
 
-_TR_VERSION = "tr_v4"
+_TR_VERSION = "tr_v5"
 _TR_STRIDE_SEC = 6.0
 _TR_CHUNK_SEC = 8
 
@@ -153,21 +153,36 @@ class TranscriptOrchestrator:
 
             engine_video_id = f"{owner_fp}:{req.video_id}" if is_client_upload else req.video_id
             async with self._semaphore:
-                use_gpu_lock = (
-                    self._gpu_lock is not None
-                    and getattr(self._transcript_engine, "whisper_device", "cpu") == "cuda"
-                )
+                use_gpu_lock = False
+                if self._gpu_lock is not None:
+                    uses_gpu_fn = getattr(self._transcript_engine, "uses_gpu_for_lang", None)
+                    if callable(uses_gpu_fn):
+                        use_gpu_lock = bool(uses_gpu_fn(req.audio_lang))
+                    else:
+                        use_gpu_lock = (
+                            getattr(self._transcript_engine, "whisper_device", "cpu") == "cuda"
+                        )
                 if use_gpu_lock:
                     try:
                         async with self._gpu_lock.acquire(priority=1, timeout=15.0):
-                            output = await self._transcript_engine.infer_chunk(
-                                pcm_bytes,
-                                req.chunk_start_sec,
-                                req.chunk_end_sec,
-                                audio_lang=req.audio_lang,
-                                audio_lang_source=audio_lang_source,
-                                video_id=engine_video_id,
-                            )
+                            try:
+                                output = await asyncio.wait_for(
+                                    self._transcript_engine.infer_chunk(
+                                        pcm_bytes,
+                                        req.chunk_start_sec,
+                                        req.chunk_end_sec,
+                                        audio_lang=req.audio_lang,
+                                        audio_lang_source=audio_lang_source,
+                                        video_id=engine_video_id,
+                                    ),
+                                    timeout=12.0,
+                                )
+                            except TimeoutError as exc:
+                                raise AppError(
+                                    "Transcript inference timed out; retry shortly",
+                                    error_code="TRANSCRIPT_BUSY",
+                                    status_code=503,
+                                ) from exc
                     except TimeoutError as exc:
                         raise AppError(
                             "Transcript GPU queue is busy; retry shortly",
@@ -175,14 +190,24 @@ class TranscriptOrchestrator:
                             status_code=503,
                         ) from exc
                 else:
-                    output = await self._transcript_engine.infer_chunk(
-                        pcm_bytes,
-                        req.chunk_start_sec,
-                        req.chunk_end_sec,
-                        audio_lang=req.audio_lang,
-                        audio_lang_source=audio_lang_source,
-                        video_id=engine_video_id,
-                    )
+                    try:
+                        output = await asyncio.wait_for(
+                            self._transcript_engine.infer_chunk(
+                                pcm_bytes,
+                                req.chunk_start_sec,
+                                req.chunk_end_sec,
+                                audio_lang=req.audio_lang,
+                                audio_lang_source=audio_lang_source,
+                                video_id=engine_video_id,
+                            ),
+                            timeout=12.0,
+                        )
+                    except TimeoutError as exc:
+                        raise AppError(
+                            "Transcript inference timed out; retry shortly",
+                            error_code="TRANSCRIPT_BUSY",
+                            status_code=503,
+                        ) from exc
 
             payload: dict[str, Any] = {
                 "language": output.language,

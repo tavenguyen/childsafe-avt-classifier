@@ -23,11 +23,13 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import math
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 import wave
 from dataclasses import asdict, dataclass
@@ -56,9 +58,17 @@ from childsafe_api.adapters.transcript_engine import (  # noqa: E402
     DEFAULT_VAD_THRESHOLD,
     DEFAULT_VI_WHISPER_MODEL_ID,
     DEFAULT_VI_WHISPER_REVISION,
+    DEFAULT_WHISPER_COMPRESSION_RATIO_THRESHOLD,
+    DEFAULT_WHISPER_MAX_DECODE_SEC_CPU,
+    DEFAULT_WHISPER_MAX_SEEK_PASSES,
+    DEFAULT_WHISPER_MAX_SEGMENTS,
+    DEFAULT_WHISPER_NO_REPEAT_NGRAM_SIZE,
+    DEFAULT_WHISPER_REPETITION_PENALTY,
     LexiconMatcher,
     TranscriptSegment,
     WordTimestamp,
+    _collect_bounded_segments,
+    _compute_max_new_tokens,
     _merge_subword_timestamps,
     filter_hallucinated_segments,
     split_words_into_sentences,
@@ -78,6 +88,20 @@ from local_helper import (  # noqa: E402
 
 _PINNED_EN_WHISPER_MODEL_ID = "Systran/faster-whisper-small"
 _PINNED_EN_WHISPER_REVISION = "536b0662742c02347bc0e980a01041f333bce120"
+
+# Allowlisted pinned CTranslate2 models for --model / --benchmark-models (supply-chain safe).
+_BENCHMARK_MODEL_REGISTRY: dict[str, tuple[str, str]] = {
+    "phowhisper-small": (DEFAULT_VI_WHISPER_MODEL_ID, DEFAULT_VI_WHISPER_REVISION),
+    "phowhisper-medium": (
+        "qbsmlabs/PhoWhisper-medium",
+        "bcca5d7ad7ef68ab871e771111e4e79e56316e6d",
+    ),
+    "large-v3-turbo": (
+        "dropbox-dash/faster-whisper-large-v3-turbo",
+        "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf",
+    ),
+    "whisper-small": (_PINNED_EN_WHISPER_MODEL_ID, _PINNED_EN_WHISPER_REVISION),
+}
 
 _ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _CHUNK_DURATION_SEC = 8.0
@@ -352,8 +376,12 @@ def _resolve_youtube_metadata(video_id: str) -> tuple[dict[str, Any], dict[str, 
     ]
     selected_audio: dict[str, Any] | None = None
     if audio_candidates:
-        audio_candidates.sort(key=_hls_audio_sort_key)
-        selected_audio = audio_candidates[0]
+        non_visionos = [
+            f for f in audio_candidates if "c=VISIONOS" not in str(f.get("url") or "")
+        ]
+        pool = non_visionos if non_visionos else audio_candidates
+        pool.sort(key=_hls_audio_sort_key)
+        selected_audio = pool[0]
     return info, selected_audio
 
 
@@ -414,11 +442,12 @@ def _call_local_helper_transcript(
 def _download_audio_window_to_numpy(
     audio_url: str,
     *,
+    video_id: str,
     window_start_sec: float,
     window_end_sec: float,
     user_agent: str | None,
 ) -> np.ndarray:
-    """Download [window_start_sec, window_end_sec] once via ffmpeg into float32 PCM."""
+    """Download [window_start_sec, window_end_sec] once via ffmpeg (or yt-dlp fallback) into float32 PCM."""
     dur = max(0.5, window_end_sec - window_start_sec)
     if dur > _MAX_TOTAL_AUDIO_WINDOW_SEC:
         raise ValueError(
@@ -428,7 +457,8 @@ def _download_audio_window_to_numpy(
     is_hls = ".m3u8" in audio_url.lower()
     proto = "https,tls,tcp,crypto,data" if is_hls else "https,tls,tcp"
     with tempfile.TemporaryDirectory(prefix="childsafe_eval_tr_") as tmpdir:
-        wav_path = Path(tmpdir) / "window.wav"
+        tmp_root = Path(tmpdir)
+        wav_path = tmp_root / "window.wav"
         cmd = [
             "ffmpeg",
             "-nostdin",
@@ -474,8 +504,59 @@ def _download_audio_window_to_numpy(
             check=False,
         )
         if proc.returncode != 0 or not wav_path.is_file():
-            err = proc.stderr.decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"ffmpeg download failed (rc={proc.returncode}): {err}")
+            # Fallback: let yt-dlp download the exact time section safely, then filter locally.
+            import yt_dlp  # type: ignore[import-not-found]
+            from yt_dlp.utils import download_range_func  # type: ignore[import-not-found]
+
+            raw_tpl = str(tmp_root / "raw_section.%(ext)s")
+            ydl_opts: dict[str, Any] = {
+                "quiet": True,
+                "no_warnings": True,
+                "noplaylist": True,
+                "format": "bestaudio/best",
+                "outtmpl": raw_tpl,
+                "download_ranges": download_range_func(None, [(window_start_sec, window_end_sec)]),
+                "allowed_extractors": ["youtube"],
+            }
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.download([build_youtube_watch_url(video_id)])
+            downloaded = [p for p in tmp_root.glob("raw_section.*") if p.is_file()]
+            if not downloaded:
+                err = proc.stderr.decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"ffmpeg + yt-dlp fallback failed (rc={proc.returncode}): {err}")
+            local_cmd = [
+                "ffmpeg",
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-protocol_whitelist",
+                "file",
+                "-i",
+                str(downloaded[0]),
+                "-vn",
+                "-af",
+                "highpass=f=80,lowpass=f=7600",
+                "-ac",
+                "1",
+                "-ar",
+                str(_SAMPLE_RATE),
+                "-c:a",
+                "pcm_s16le",
+                "-f",
+                "wav",
+                str(wav_path),
+            ]
+            proc2 = subprocess.run(  # noqa: S603
+                local_cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=120,
+                check=False,
+            )
+            if proc2.returncode != 0 or not wav_path.is_file():
+                err2 = proc2.stderr.decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"local ffmpeg filter failed (rc={proc2.returncode}): {err2}")
 
         with wave.open(str(wav_path), "rb") as wf:
             raw_pcm = wf.readframes(wf.getnframes())
@@ -483,12 +564,23 @@ def _download_audio_window_to_numpy(
     return samples
 
 
-def _load_local_whisper_model(lang: str | None) -> tuple[Any, str]:
-    """Load pinned PhoWhisper-small (VI) or faster-whisper-small (EN/other) on CPU int8."""
+def _load_local_whisper_model(
+    lang: str | None,
+    *,
+    model_preset: str | None = None,
+) -> tuple[Any, str]:
+    """Load an allowlisted pinned CTranslate2 Whisper model on CPU int8."""
     from faster_whisper import WhisperModel  # type: ignore[import-not-found]
     from huggingface_hub import snapshot_download  # type: ignore[import-not-found]
 
-    if (lang or "").lower().startswith("vi"):
+    if model_preset:
+        key = model_preset.strip().lower()
+        if key not in _BENCHMARK_MODEL_REGISTRY:
+            raise ValueError(
+                f"Unknown --model preset {model_preset!r}; allowed: {sorted(_BENCHMARK_MODEL_REGISTRY)}"
+            )
+        repo_id, revision = _BENCHMARK_MODEL_REGISTRY[key]
+    elif (lang or "").lower().startswith("vi"):
         repo_id = DEFAULT_VI_WHISPER_MODEL_ID
         revision = DEFAULT_VI_WHISPER_REVISION
     else:
@@ -508,13 +600,21 @@ def _run_asr_pass(
     chunk_start_sec: float,
     vad_filter: bool,
     matcher: LexiconMatcher,
+    beam_size: int = 1,
 ) -> tuple[str, str, list[str], list[str], list[str], float]:
     """Run Whisper + exact production post-processing on one float32 chunk."""
     kwargs: dict[str, Any] = {
         "language": lang if lang else None,
         "word_timestamps": True,
         "vad_filter": vad_filter,
-        "beam_size": 1,
+        "beam_size": max(1, int(beam_size)),
+        "best_of": 1,
+        "temperature": 0.0,
+        "max_new_tokens": _compute_max_new_tokens(len(audio_slice) / _SAMPLE_RATE),
+        "repetition_penalty": DEFAULT_WHISPER_REPETITION_PENALTY,
+        "no_repeat_ngram_size": DEFAULT_WHISPER_NO_REPEAT_NGRAM_SIZE,
+        "compression_ratio_threshold": DEFAULT_WHISPER_COMPRESSION_RATIO_THRESHOLD,
+        "condition_on_previous_text": False,
     }
     if vad_filter:
         kwargs["vad_parameters"] = {
@@ -525,8 +625,14 @@ def _run_asr_pass(
         }
 
     segments_iter, info = model.transcribe(audio_slice, **kwargs)
+    segments = _collect_bounded_segments(
+        segments_iter,
+        max_seek_passes=DEFAULT_WHISPER_MAX_SEEK_PASSES,
+        max_segments=DEFAULT_WHISPER_MAX_SEGMENTS,
+        max_decode_sec=DEFAULT_WHISPER_MAX_DECODE_SEC_CPU,
+    )
     raw_segments: list[TranscriptSegment] = []
-    for seg in segments_iter:
+    for seg in segments:
         raw_words: list[WordTimestamp] = []
         for w in getattr(seg, "words", None) or ():
             raw_words.append(
@@ -544,6 +650,7 @@ def _run_asr_pass(
                 end_sec=chunk_start_sec + float(getattr(seg, "end", 0.0)),
                 no_speech_prob=float(getattr(seg, "no_speech_prob", 0.0)),
                 avg_logprob=float(getattr(seg, "avg_logprob", 0.0)),
+                compression_ratio=float(getattr(seg, "compression_ratio", 0.0)),
                 words=merged_words,
             )
         )
@@ -716,6 +823,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Run pinned PhoWhisper-small / faster-whisper-small locally on CPU to inspect raw ASR",
     )
     parser.add_argument(
+        "--model",
+        default=None,
+        choices=sorted(_BENCHMARK_MODEL_REGISTRY),
+        help="Optional pinned Whisper model preset for --local-asr",
+    )
+    parser.add_argument(
+        "--beam-size",
+        type=int,
+        default=1,
+        help="Whisper beam_size for --local-asr / --benchmark-models (default: 1)",
+    )
+    parser.add_argument(
+        "--benchmark-models",
+        default="",
+        help=(
+            "Comma-separated model presets to A/B benchmark on the same downloaded audio, "
+            "e.g. phowhisper-small,phowhisper-medium,large-v3-turbo"
+        ),
+    )
+    parser.add_argument(
         "--helper-url",
         default="http://127.0.0.1:8000",
         help="Loopback Local Helper URL (default: http://127.0.0.1:8000)",
@@ -779,7 +906,125 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: no chunks to inspect in the requested range.", file=sys.stderr)
         return 2
 
-    audio_samples: np.ndarray | None = None
+    bench_models = [
+        m.strip().lower()
+        for m in args.benchmark_models.split(",")
+        if m.strip()
+    ]
+    for bm in bench_models:
+        if bm not in _BENCHMARK_MODEL_REGISTRY:
+            print(
+                f"ERROR: unknown benchmark model {bm!r}; allowed: {sorted(_BENCHMARK_MODEL_REGISTRY)}",
+                file=sys.stderr,
+            )
+            return 2
+
+    if bench_models:
+        if not selected_audio or not isinstance(selected_audio.get("url"), str):
+            print("ERROR: no playable audio stream found for --benchmark-models", file=sys.stderr)
+            return 2
+        audio_window_start = chunks[0].start_sec
+        audio_window_end = chunks[-1].end_sec
+        print(
+            f"[3/4] Downloading audio window {format_mmss(audio_window_start)}-"
+            f"{format_mmss(audio_window_end)} once for {len(bench_models)} model(s) ..."
+        )
+        audio_samples = _download_audio_window_to_numpy(
+            selected_audio["url"],
+            video_id=video_id,
+            window_start_sec=audio_window_start,
+            window_end_sec=audio_window_end,
+            user_agent=user_agent,
+        )
+        matcher = LexiconMatcher.default(lang or "en")
+        print(
+            f"[4/4] Benchmarking {bench_models} on {len(chunks)} chunk(s) "
+            f"(beam_size={args.beam_size}, lang={lang or 'auto'}) ..."
+        )
+        per_model_rows: dict[str, list[dict[str, Any]]] = {}
+        for bm in bench_models:
+            print(f"\n>>> Loading {bm} ...")
+            model_obj, model_id = _load_local_whisper_model(lang, model_preset=bm)
+            rows: list[dict[str, Any]] = []
+            for chunk in chunks:
+                rel_start = max(
+                    0, int(round((chunk.start_sec - audio_window_start) * _SAMPLE_RATE))
+                )
+                rel_end = max(
+                    rel_start + 1,
+                    int(round((chunk.end_sec - audio_window_start) * _SAMPLE_RATE)),
+                )
+                chunk_audio = audio_samples[rel_start:rel_end]
+                t0 = time.perf_counter()
+                _rt, kept_t, _dr, s_hits, c_hits, vad_cut = _run_asr_pass(
+                    model_obj,
+                    chunk_audio,
+                    lang=lang,
+                    chunk_start_sec=chunk.start_sec,
+                    vad_filter=True,
+                    matcher=matcher,
+                    beam_size=args.beam_size,
+                )
+                lat_ms = (time.perf_counter() - t0) * 1000.0
+                rows.append(
+                    {
+                        "chunk_index": chunk.index,
+                        "range": f"{format_mmss(chunk.start_sec)}-{format_mmss(chunk.end_sec)}",
+                        "model_id": model_id,
+                        "lat_ms": round(lat_ms, 1),
+                        "vad_cut": vad_cut,
+                        "strict_hits": s_hits,
+                        "contextual_hits": c_hits,
+                        "text": kept_t,
+                    }
+                )
+            per_model_rows[bm] = rows
+            del model_obj
+            gc.collect()
+
+        print("\n" + "=" * 100)
+        print(
+            f"A/B BENCHMARK | video_id={video_id} | lang={lang or 'auto'} | "
+            f"beam_size={args.beam_size}"
+        )
+        print(f"Title: {title}")
+        print("=" * 100)
+        for idx_pos, chunk in enumerate(chunks):
+            yt_text = _slice_json3_text(all_json3_tokens, chunk.start_sec, chunk.end_sec)
+            yt_spans = [
+                (round(max(chunk.start_sec, s), 3), round(min(chunk.end_sec, e), 3))
+                for s, e in all_json3_spans
+                if e > chunk.start_sec and s < chunk.end_sec
+            ]
+            print(
+                f"\n[Chunk #{chunk.index} {format_mmss(chunk.start_sec)}-{format_mmss(chunk.end_sec)}] "
+                f"YT json3={_fmt_spans(yt_spans)}"
+            )
+            if yt_text:
+                print(f"  YT json3          : {yt_text}")
+            for bm in bench_models:
+                row = per_model_rows[bm][idx_pos]
+                print(
+                    f"  {bm:<17} : lat={row['lat_ms']:>6.0f}ms "
+                    f"strict={row['strict_hits'] or '-'} ctx={row['contextual_hits'] or '-'}"
+                )
+                print(f"    text            : {row['text'] or '(empty)'}")
+
+        print("\n" + "=" * 100)
+        print("BENCHMARK SUMMARY")
+        for bm in bench_models:
+            rows = per_model_rows[bm]
+            strict_chunks = sum(1 for r in rows if r["strict_hits"])
+            any_lex_chunks = sum(1 for r in rows if r["strict_hits"] or r["contextual_hits"])
+            avg_lat = sum(r["lat_ms"] for r in rows) / max(1, len(rows))
+            print(
+                f"  {bm:<18} | strict_chunks={strict_chunks}/{len(rows)} "
+                f"| any_lex_chunks={any_lex_chunks}/{len(rows)} | avg_cpu_lat={avg_lat:.0f}ms"
+            )
+        print("=" * 100)
+        return 0
+
+    audio_samples = None
     audio_window_start = chunks[0].start_sec
     whisper_model: Any = None
     whisper_model_id = ""
@@ -796,12 +1041,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         audio_samples = _download_audio_window_to_numpy(
             selected_audio["url"],
+            video_id=video_id,
             window_start_sec=audio_window_start,
             window_end_sec=audio_window_end,
             user_agent=user_agent,
         )
         print(f"      Loading pinned local Whisper model for lang={lang or 'auto'} ...")
-        whisper_model, whisper_model_id = _load_local_whisper_model(lang)
+        whisper_model, whisper_model_id = _load_local_whisper_model(lang, model_preset=args.model)
     else:
         print("[3/4] Skipping local ASR (pass --local-asr for deep 5-stage inspection).")
 
@@ -864,6 +1110,7 @@ def main(argv: list[str] | None = None) -> int:
                 chunk_start_sec=chunk.start_sec,
                 vad_filter=True,
                 matcher=matcher,
+                beam_size=args.beam_size,
             )
             local_analysis = LocalAsrAnalysis(
                 model_id=whisper_model_id,
@@ -887,6 +1134,7 @@ def main(argv: list[str] | None = None) -> int:
                     chunk_start_sec=chunk.start_sec,
                     vad_filter=False,
                     matcher=matcher,
+                    beam_size=args.beam_size,
                 )
                 local_analysis.vad_off_checked = True
                 local_analysis.vad_off_text = kept_t2

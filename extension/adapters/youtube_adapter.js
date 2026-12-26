@@ -45,7 +45,7 @@
   ]);
 
   const SAFE_CACHE_KEY = "localSafeSeenCache";
-  const SAFE_CACHE_VERSION = "av_v3+tr_v4:causal_fusion_v3";
+  const SAFE_CACHE_VERSION = "av_v3+tr_v5:causal_fusion_v3";
   const SAFE_CACHE_TTL_MS = 72 * 60 * 60 * 1000; // 72 giờ
   const SAFE_CACHE_MAX_ENTRIES = 200;
 

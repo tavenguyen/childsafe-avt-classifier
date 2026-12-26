@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import hashlib
 import hmac
 import logging
 import math
 import re
 import threading
+import time
 import unicodedata
 from collections import OrderedDict
 from collections.abc import Iterable, Sequence
@@ -37,8 +39,8 @@ DEFAULT_EN_LEXICON_PATH = DEFAULT_ASSETS_DIR / "ldnoobw_en.txt"
 DEFAULT_VI_LEXICON_PATH = DEFAULT_ASSETS_DIR / "ldnoobw_vi.txt"
 DEFAULT_WHISPER_MODEL = "small"
 DEFAULT_WHISPER_REVISION = "main"
-DEFAULT_VI_WHISPER_MODEL_ID = "qbsmlabs/PhoWhisper-small"
-DEFAULT_VI_WHISPER_REVISION = "644a8705b6981de92b10659b105763bdb39b61ef"
+DEFAULT_VI_WHISPER_MODEL_ID = "qbsmlabs/PhoWhisper-medium"
+DEFAULT_VI_WHISPER_REVISION = "bcca5d7ad7ef68ab871e771111e4e79e56316e6d"
 DEFAULT_ROBERTA_MODEL_ID = "s-nlp/roberta_toxicity_classifier"
 DEFAULT_ROBERTA_REVISION = "048c25bb1e199b98802784f96325f4840f22145d"
 DEFAULT_VISOBERT_MODEL_ID = "nd-khoa/vihsd-uit-visobert"
@@ -94,6 +96,20 @@ DEFAULT_STICKY_LANG_RESET_STREAK = 2
 DEFAULT_METADATA_LANG_RESET_STREAK = 3
 DEFAULT_MIN_LANG_CONFIDENCE = 0.50
 
+# Anti-loop / bounded decoding defaults calibrated for PhoWhisper-medium (E1-E4).
+DEFAULT_WHISPER_BEAM_SIZE_CUDA = 2
+DEFAULT_WHISPER_BEAM_SIZE_CPU = 1
+DEFAULT_WHISPER_TOKENS_PER_SEC = 18
+DEFAULT_WHISPER_MIN_MAX_NEW_TOKENS = 128
+DEFAULT_WHISPER_MAX_NEW_TOKENS_CAP = 256
+DEFAULT_WHISPER_REPETITION_PENALTY = 1.1
+DEFAULT_WHISPER_NO_REPEAT_NGRAM_SIZE = 8
+DEFAULT_WHISPER_COMPRESSION_RATIO_THRESHOLD = 2.2
+DEFAULT_WHISPER_MAX_SEEK_PASSES = 3
+DEFAULT_WHISPER_MAX_SEGMENTS = 12
+DEFAULT_WHISPER_MAX_DECODE_SEC_CUDA = 4.0
+DEFAULT_WHISPER_MAX_DECODE_SEC_CPU = 15.0
+
 # Unambiguous EN + VI profanity terms used for fallback-only redaction (Beep only, never Mute).
 STRICT_UNAMBIGUOUS_TERMS: frozenset[str] = frozenset(
     {
@@ -121,6 +137,7 @@ STRICT_UNAMBIGUOUS_TERMS: frozenset[str] = frozenset(
         "đệt con mẹ",
         "lồn",
         "vãi lồn",
+        "vãi lộn",
         "vãi cả lồn",
         "vãi cặc",
         "vãi cứt",
@@ -257,6 +274,7 @@ class TranscriptSegment:
     end_sec: float
     no_speech_prob: float = 0.0
     avg_logprob: float = 0.0
+    compression_ratio: float = 0.0
     words: tuple[WordTimestamp, ...] = ()
 
 
@@ -510,11 +528,72 @@ def _repetition_ratio(text: str) -> float:
 _STRICT_LEXICON_MATCHER = LexiconMatcher(STRICT_UNAMBIGUOUS_TERMS, languages=("en", "vi"))
 
 
+def _compute_max_new_tokens(chunk_duration_sec: float) -> int:
+    """Scale Whisper max_new_tokens dynamically to chunk duration while staying bounded."""
+    scaled = math.ceil(max(0.0, chunk_duration_sec) * DEFAULT_WHISPER_TOKENS_PER_SEC)
+    return min(
+        DEFAULT_WHISPER_MAX_NEW_TOKENS_CAP,
+        max(DEFAULT_WHISPER_MIN_MAX_NEW_TOKENS, scaled),
+    )
+
+
+def _collect_bounded_segments(
+    segments_iter: Any,
+    *,
+    max_seek_passes: int = DEFAULT_WHISPER_MAX_SEEK_PASSES,
+    max_segments: int = DEFAULT_WHISPER_MAX_SEGMENTS,
+    max_decode_sec: float = DEFAULT_WHISPER_MAX_DECODE_SEC_CUDA,
+) -> list[Any]:
+    """Collect faster-whisper segments with seek-pass, count, and wall-clock bounds."""
+    collected: list[Any] = []
+    seen_seeks: set[int] = set()
+    t0 = time.perf_counter()
+    try:
+        for seg in segments_iter:
+            elapsed = time.perf_counter() - t0
+            if elapsed > max_decode_sec:
+                logger.warning(
+                    "Whisper segment stream truncated (truncated_reason=max_decode_sec, "
+                    "elapsed=%.2fs, max=%.2fs, collected=%d).",
+                    elapsed,
+                    max_decode_sec,
+                    len(collected),
+                )
+                break
+            if len(collected) >= max_segments:
+                logger.warning(
+                    "Whisper segment stream truncated (truncated_reason=max_segments, "
+                    "collected=%d, max=%d).",
+                    len(collected),
+                    max_segments,
+                )
+                break
+            seg_seek = int(getattr(seg, "seek", 0))
+            if seg_seek not in seen_seeks and len(seen_seeks) + 1 > max_seek_passes:
+                logger.warning(
+                    "Whisper segment stream truncated (truncated_reason=max_seek_passes, "
+                    "seeks=%d, max=%d, collected=%d).",
+                    len(seen_seeks) + 1,
+                    max_seek_passes,
+                    len(collected),
+                )
+                break
+            seen_seeks.add(seg_seek)
+            collected.append(seg)
+    finally:
+        close_fn = getattr(segments_iter, "close", None)
+        if callable(close_fn):
+            with contextlib.suppress(Exception):
+                close_fn()
+    return collected
+
+
 def filter_hallucinated_segments(
     segments: Sequence[TranscriptSegment],
     *,
     no_speech_prob_threshold: float = DEFAULT_NO_SPEECH_PROB_THRESHOLD,
     max_repetition_ratio: float = DEFAULT_MAX_REPETITION_RATIO,
+    max_compression_ratio: float = DEFAULT_WHISPER_COMPRESSION_RATIO_THRESHOLD,
 ) -> list[TranscriptSegment]:
     """T3: Drop Whisper hallucination segments (boilerplate, repetition, high no_speech_prob)."""
     kept: list[TranscriptSegment] = []
@@ -534,6 +613,11 @@ def filter_hallucinated_segments(
             continue
         if (
             _repetition_ratio(cleaned) > max_repetition_ratio
+            and not _STRICT_LEXICON_MATCHER.matches_text(seg.text)
+        ):
+            continue
+        if (
+            seg.compression_ratio > max_compression_ratio
             and not _STRICT_LEXICON_MATCHER.matches_text(seg.text)
         ):
             continue
@@ -835,6 +919,7 @@ class HybridTranscriptEngine:
             if whisper_device and whisper_device.strip()
             else self._device
         )
+        self._whisper_vi_device: str = "cpu"
         self._whisper_model_name = whisper_model
         self._whisper_revision = whisper_revision
         self._vi_whisper_model_name = vi_whisper_model.strip()
@@ -897,6 +982,20 @@ class HybridTranscriptEngine:
     @property
     def whisper_device(self) -> str:
         return self._whisper_device
+
+    def uses_gpu_for_lang(
+        self, audio_lang: str | None, *, video_id: str | None = None
+    ) -> bool:
+        """Return True when the Whisper model active for `audio_lang` runs on CUDA."""
+        sticky_lang = (
+            self._get_sticky_lang(video_id)
+            if video_id and self._whisper_auto_detect_lang
+            else None
+        )
+        effective_lang = (sticky_lang or audio_lang or "").strip().lower()
+        if self._whisper_vi is not None and effective_lang.startswith("vi"):
+            return self._whisper_vi_device == "cuda"
+        return self._whisper_device == "cuda"
 
     def _get_sticky_lang(self, video_id: str | None) -> str | None:
         if not video_id:
@@ -1013,7 +1112,7 @@ class HybridTranscriptEngine:
         from faster_whisper import WhisperModel
         from transformers import AutoTokenizer
 
-        def _load_whisper_with_cpu_fallback(target: str, label: str) -> Any:
+        def _load_whisper_with_cpu_fallback(target: str, label: str) -> tuple[Any, str]:
             if self._whisper_device == "cuda":
                 try:
                     model = WhisperModel(
@@ -1034,7 +1133,7 @@ class HybridTranscriptEngine:
                         vad_filter=False,
                     )
                     next(iter(probe_segments), None)
-                    return model
+                    return model, "cuda"
                 except (RuntimeError, OSError, ValueError) as exc:
                     short_msg = str(exc).replace("\n", " ")[:180]
                     logger.warning(
@@ -1043,13 +1142,14 @@ class HybridTranscriptEngine:
                         type(exc).__name__,
                         short_msg,
                     )
-                    if label == "multilingual":
-                        self._whisper_device = "cpu"
-            return WhisperModel(
-                target,
-                device="cpu",
-                compute_type="int8",
-                cpu_threads=self._whisper_cpu_threads,
+            return (
+                WhisperModel(
+                    target,
+                    device="cpu",
+                    compute_type="int8",
+                    cpu_threads=self._whisper_cpu_threads,
+                ),
+                "cpu",
             )
 
         whisper_target = self._whisper_model_name
@@ -1065,7 +1165,10 @@ class HybridTranscriptEngine:
             )
             whisper_target = snapshot_download(repo_id=repo_id, revision=whisper_rev)
 
-        self._whisper = _load_whisper_with_cpu_fallback(whisper_target, "multilingual")
+        self._whisper, self._whisper_device = _load_whisper_with_cpu_fallback(
+            whisper_target, "multilingual"
+        )
+        gc.collect()
 
         if self._vi_whisper_model_name:
             try:
@@ -1081,7 +1184,10 @@ class HybridTranscriptEngine:
                         repo_id=self._vi_whisper_model_name,
                         revision=vi_rev,
                     )
-                self._whisper_vi = _load_whisper_with_cpu_fallback(vi_target, "vi")
+                self._whisper_vi, self._whisper_vi_device = _load_whisper_with_cpu_fallback(
+                    vi_target, "vi"
+                )
+                gc.collect()
             except Exception as exc:
                 short_msg = str(exc).replace("\n", " ")[:180]
                 logger.warning(
@@ -1090,6 +1196,7 @@ class HybridTranscriptEngine:
                     short_msg,
                 )
                 self._whisper_vi = None
+                self._whisper_vi_device = "cpu"
 
         # --- EN RoBERTa ---
         if self._device == "cpu" and self._roberta_onnx_path:
@@ -1306,13 +1413,30 @@ class HybridTranscriptEngine:
 
         use_vi_asr = self._whisper_vi is not None and whisper_lang == "vi"
         active_whisper = self._whisper_vi if use_vi_asr else self._whisper
+        active_device = self._whisper_vi_device if use_vi_asr else self._whisper_device
+        beam_size = (
+            DEFAULT_WHISPER_BEAM_SIZE_CUDA
+            if active_device == "cuda"
+            else DEFAULT_WHISPER_BEAM_SIZE_CPU
+        )
+        max_decode_sec = (
+            DEFAULT_WHISPER_MAX_DECODE_SEC_CUDA
+            if active_device == "cuda"
+            else DEFAULT_WHISPER_MAX_DECODE_SEC_CPU
+        )
+        max_new_tokens = _compute_max_new_tokens(chunk_end_sec - chunk_start_sec)
 
         try:
             raw_segments, info = active_whisper.transcribe(
                 audio_np,
                 language=whisper_lang,
-                beam_size=1,
+                beam_size=beam_size,
                 best_of=1,
+                temperature=0.0,
+                max_new_tokens=max_new_tokens,
+                repetition_penalty=DEFAULT_WHISPER_REPETITION_PENALTY,
+                no_repeat_ngram_size=DEFAULT_WHISPER_NO_REPEAT_NGRAM_SIZE,
+                compression_ratio_threshold=DEFAULT_WHISPER_COMPRESSION_RATIO_THRESHOLD,
                 word_timestamps=True,
                 vad_filter=True,
                 vad_parameters={
@@ -1323,10 +1447,15 @@ class HybridTranscriptEngine:
                 },
                 condition_on_previous_text=False,
             )
-            raw_segments = list(raw_segments)
+            raw_segments = _collect_bounded_segments(
+                raw_segments,
+                max_seek_passes=DEFAULT_WHISPER_MAX_SEEK_PASSES,
+                max_segments=DEFAULT_WHISPER_MAX_SEGMENTS,
+                max_decode_sec=max_decode_sec,
+            )
         except RuntimeError as exc:
             msg = str(exc).lower()
-            if self._whisper_device == "cuda" and (
+            if active_device == "cuda" and (
                 "out of memory" in msg or "cuda" in msg or "cublas" in msg
             ):
                 logger.warning(
@@ -1359,6 +1488,7 @@ class HybridTranscriptEngine:
                     end_sec=chunk_start_sec + float(getattr(seg, "end", 0.0)),
                     no_speech_prob=float(getattr(seg, "no_speech_prob", 0.0)),
                     avg_logprob=float(getattr(seg, "avg_logprob", 0.0)),
+                    compression_ratio=float(getattr(seg, "compression_ratio", 0.0)),
                     words=words,
                 )
             )

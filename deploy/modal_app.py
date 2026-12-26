@@ -72,9 +72,9 @@ _PINNED_WHISPER_MODEL_ID = "Systran/faster-whisper-small"
 _PINNED_WHISPER_REVISION = "536b0662742c02347bc0e980a01041f333bce120"
 _WHISPER_LOCAL_DIR = Path("/opt/hf_cache/faster-whisper-small-ct2")
 
-_PINNED_VI_WHISPER_MODEL_ID = "qbsmlabs/PhoWhisper-small"
-_PINNED_VI_WHISPER_REVISION = "644a8705b6981de92b10659b105763bdb39b61ef"
-_VI_WHISPER_LOCAL_DIR = Path("/opt/hf_cache/phowhisper-small-ct2")
+_PINNED_VI_WHISPER_MODEL_ID = "qbsmlabs/PhoWhisper-medium"
+_PINNED_VI_WHISPER_REVISION = "bcca5d7ad7ef68ab871e771111e4e79e56316e6d"
+_VI_WHISPER_LOCAL_DIR = Path("/opt/hf_cache/phowhisper-medium-ct2")
 
 _LOCAL_REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -139,7 +139,9 @@ def _bake_hf_weights() -> None:
         trust_remote_code=False,
     )
 
-    # Bake both pinned CTranslate2 ASR checkpoints offline and smoke-load PhoWhisper-small.
+    # Bake both pinned CTranslate2 ASR checkpoints offline and smoke-load PhoWhisper-medium.
+    import gc
+
     from faster_whisper import WhisperModel
     from huggingface_hub import snapshot_download
 
@@ -153,7 +155,14 @@ def _bake_hf_weights() -> None:
         revision=_PINNED_VI_WHISPER_REVISION,
         local_dir=str(_VI_WHISPER_LOCAL_DIR),
     )
-    WhisperModel(str(_VI_WHISPER_LOCAL_DIR), device="cpu", compute_type="int8")
+    probe_model = WhisperModel(
+        str(_VI_WHISPER_LOCAL_DIR),
+        device="cpu",
+        compute_type="int8",
+        cpu_threads=2,
+    )
+    del probe_model
+    gc.collect()
 
 
 app = modal.App("childsafe-avt-backend")

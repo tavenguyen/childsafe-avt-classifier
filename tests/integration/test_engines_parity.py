@@ -30,6 +30,8 @@ from childsafe_api.adapters.transcript_engine import (
     TranscriptSegment,
     WordTimestamp,
     _build_ort_session_options,
+    _collect_bounded_segments,
+    _compute_max_new_tokens,
     _merge_subword_timestamps,
     _scan_strict_cross_boundary,
     _softmax_prob_toxic,
@@ -871,7 +873,7 @@ def test_verify_label_order_sanity_and_tr_version() -> None:
     with pytest.raises(RuntimeError, match="Label order sanity check failed"):
         verify_label_order_sanity([0.9], [0.1])
 
-    assert _TR_VERSION == "tr_v4"
+    assert _TR_VERSION == "tr_v5"
 
 
 def test_split_words_into_sentences_punctuation_and_max_words() -> None:
@@ -1755,3 +1757,278 @@ async def test_orchestrator_acquires_gpu_lock_only_when_whisper_on_cuda() -> Non
     )
     await orch_cuda.infer_transcript(req, "203.0.113.1", predecoded_pcm=b"\x00" * 64)
     assert cuda_lock.acquire_calls == [(1, 15.0)]
+
+
+def test_collect_bounded_segments_seek_passes_max_segments_and_timeout() -> None:
+    import time
+
+    def _make_gen(*, distinct_seek: bool, sleep_sec: float = 0.0):
+        state = {"closed": False}
+
+        def _gen():
+            idx = 0
+            try:
+                while True:
+                    if sleep_sec > 0.0:
+                        time.sleep(sleep_sec)
+                    seek_val = idx * 100 if distinct_seek else 0
+                    yield types.SimpleNamespace(text=f"seg {idx}", seek=seek_val)
+                    idx += 1
+            finally:
+                state["closed"] = True
+
+        return _gen(), state
+
+    # 1. Cuts infinite generator at max_seek_passes=3 and calls .close()
+    gen_seek, state_seek = _make_gen(distinct_seek=True)
+    out_seek = _collect_bounded_segments(
+        gen_seek,
+        max_seek_passes=3,
+        max_segments=50,
+        max_decode_sec=5.0,
+    )
+    assert len(out_seek) == 3
+    assert state_seek["closed"] is True
+
+    # 2. Cuts infinite generator at max_segments=12 and calls .close()
+    gen_segs, state_segs = _make_gen(distinct_seek=False)
+    out_segs = _collect_bounded_segments(
+        gen_segs,
+        max_seek_passes=10,
+        max_segments=12,
+        max_decode_sec=5.0,
+    )
+    assert len(out_segs) == 12
+    assert state_segs["closed"] is True
+
+    # 3. Cuts infinite generator when max_decode_sec is exceeded and calls .close()
+    gen_time, state_time = _make_gen(distinct_seek=False, sleep_sec=0.01)
+    out_time = _collect_bounded_segments(
+        gen_time,
+        max_seek_passes=10,
+        max_segments=100,
+        max_decode_sec=0.025,
+    )
+    assert len(out_time) < 100
+    assert state_time["closed"] is True
+
+
+def test_compute_max_new_tokens_scales_with_chunk_duration() -> None:
+    assert _compute_max_new_tokens(8.0) == 144
+    assert _compute_max_new_tokens(20.0) == 256
+    assert _compute_max_new_tokens(2.0) == 128
+
+
+def test_filter_hallucinated_segments_compression_ratio_and_strict_exemption() -> None:
+    segments = [
+        TranscriptSegment(
+            text="hôm nay trời đẹp quá mọi người ơi",
+            start_sec=0.0,
+            end_sec=3.0,
+            no_speech_prob=0.1,
+            compression_ratio=2.5,
+        ),
+        TranscriptSegment(
+            text="địt mẹ địt mẹ địt mẹ",
+            start_sec=3.0,
+            end_sec=6.0,
+            no_speech_prob=0.1,
+            compression_ratio=2.5,
+        ),
+    ]
+    kept = filter_hallucinated_segments(segments)
+    assert [s.text for s in kept] == ["địt mẹ địt mẹ địt mẹ"]
+
+
+def test_strict_lexicon_vai_lon_vs_lon_nguoc() -> None:
+    assert _STRICT_LEXICON_MATCHER.matches_text("vãi lộn") is True
+    assert _STRICT_LEXICON_MATCHER.matches_text("lộn ngược") is False
+
+
+def test_partial_cuda_fallback_vi_cpu_and_multilingual_cuda(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    en_onnx = tmp_path / "en_model.onnx"
+    en_onnx.write_bytes(b"fake-en-onnx-bytes")
+    en_sha = hashlib.sha256(b"fake-en-onnx-bytes").hexdigest()
+
+    vi_asr_dir = tmp_path / "phowhisper-medium-ct2"
+    vi_asr_dir.mkdir()
+
+    class _FakeSessionOptions:
+        def __init__(self) -> None:
+            self.intra_op_num_threads = 0
+            self.inter_op_num_threads = 0
+            self.enable_mem_pattern = False
+
+    fake_ort = types.SimpleNamespace(
+        SessionOptions=_FakeSessionOptions,
+        InferenceSession=lambda *args, **kwargs: types.SimpleNamespace(args=args, kwargs=kwargs),
+    )
+    fake_transformers = types.SimpleNamespace(
+        AutoTokenizer=types.SimpleNamespace(
+            from_pretrained=lambda *args, **kwargs: types.SimpleNamespace()
+        )
+    )
+
+    def _multi_cuda_vi_fallback(target: str, **kwargs: object) -> object:
+        if target == str(vi_asr_dir) and kwargs.get("device") == "cuda":
+            raise RuntimeError("CUDA out of memory for PhoWhisper-medium")
+        return types.SimpleNamespace(
+            target=target,
+            kwargs=kwargs,
+            transcribe=lambda *a, **kw: (iter(()), types.SimpleNamespace(language="en", language_probability=1.0)),
+        )
+
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+    monkeypatch.setitem(
+        sys.modules,
+        "faster_whisper",
+        types.SimpleNamespace(WhisperModel=_multi_cuda_vi_fallback),
+    )
+
+    engine = HybridTranscriptEngine(
+        device="cpu",
+        whisper_device="cuda",
+        roberta_onnx_path=str(en_onnx),
+        roberta_onnx_sha256=en_sha,
+        vi_whisper_model=str(vi_asr_dir),
+    )
+    engine.load()
+    assert engine.uses_gpu_for_lang("vi") is False
+    assert engine.uses_gpu_for_lang("en") is True
+
+    whisper_vi = _FakeWhisper(
+        [
+            (
+                [_make_segment("xin chào bạn", [("xin", 0.1, 0.3), (" chào", 0.3, 0.6), (" bạn", 0.6, 0.9)])],
+                _make_info("vi", 0.98),
+            )
+        ]
+    )
+    engine._whisper_vi = whisper_vi
+    engine._vi_ready = True
+    monkeypatch.setattr(engine, "_score_vi_sync", lambda texts: [0.05] * len(texts))
+
+    pcm = _make_nonzero_pcm()
+    out = engine._infer_chunk_sync(
+        pcm,
+        0.0,
+        8.0,
+        audio_lang="vi",
+        video_id="vid-partial-cuda",
+        audio_lang_source="metadata",
+    )
+    assert out.language == "vi"
+    assert len(whisper_vi.calls) == 1
+    assert whisper_vi.calls[0]["beam_size"] == 1
+
+
+def test_infer_chunk_sync_passes_antiloop_whisper_params(monkeypatch: pytest.MonkeyPatch) -> None:
+    pcm = _make_nonzero_pcm()
+    whisper_multi = _FakeWhisper(
+        [
+            (
+                [_make_segment("hello world", [("hello", 0.1, 0.4), (" world", 0.4, 0.8)])],
+                _make_info("en", 0.95),
+            )
+        ]
+    )
+
+    engine = HybridTranscriptEngine(device="cpu", whisper_auto_detect_lang=True)
+    engine._whisper = whisper_multi
+    engine._en_ready = True
+    monkeypatch.setattr(engine, "_score_en_sync", lambda texts: [0.05] * len(texts))
+
+    engine._infer_chunk_sync(
+        pcm,
+        0.0,
+        8.0,
+        audio_lang="en",
+        video_id="vid-antiloop-params",
+        audio_lang_source="metadata",
+    )
+    assert len(whisper_multi.calls) == 1
+    call = whisper_multi.calls[0]
+    assert call["temperature"] == 0.0
+    assert call["best_of"] == 1
+    assert call["repetition_penalty"] == pytest.approx(1.1)
+    assert call["no_repeat_ngram_size"] == 8
+    assert call["compression_ratio_threshold"] == pytest.approx(2.2)
+    assert call["max_new_tokens"] == 144
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_maps_infer_timeout_to_503_transcript_busy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from uuid import uuid4
+
+    from childsafe_api.core.config import Settings
+    from childsafe_api.core.errors import AppError
+    from childsafe_api.domain.models import TranscriptOutput
+    from childsafe_api.schemas.transcript import TranscriptInferRequest
+    from childsafe_api.services.transcript_orchestrator import TranscriptOrchestrator
+
+    class _FakeStore:
+        async def get_tr_cache(self, key: str) -> None:
+            return None
+
+        async def set_tr_cache(self, key: str, payload: dict[str, object], ttl: int) -> None:
+            return None
+
+    class _FakeDemoCache:
+        def has_video(self, video_id: str) -> bool:
+            return False
+
+        def get_transcript_chunk(self, video_id: str, chunk_idx: int) -> None:
+            return None
+
+    class _SlowEngine:
+        is_ready = True
+
+        async def infer_chunk(
+            self,
+            pcm_bytes: bytes,
+            chunk_start_sec: float,
+            chunk_end_sec: float,
+            audio_lang: str | None = None,
+            *,
+            video_id: str | None = None,
+            audio_lang_source: str | None = None,
+        ) -> TranscriptOutput:
+            raise TimeoutError("simulated ASR stall")
+
+    recorded_timeouts: list[float | None] = []
+
+    async def _timeout_wait_for(awaitable: object, timeout: float | None = None) -> object:
+        recorded_timeouts.append(timeout)
+        close = getattr(awaitable, "close", None)
+        if callable(close):
+            close()
+        raise TimeoutError("simulated wait_for timeout")
+
+    monkeypatch.setattr(asyncio, "wait_for", _timeout_wait_for)
+
+    orch = TranscriptOrchestrator(
+        state_store=_FakeStore(),
+        transcript_engine=_SlowEngine(),
+        demo_cache=_FakeDemoCache(),
+        settings=Settings(server_salt="unit-test-salt-1234567890"),
+    )
+    req = TranscriptInferRequest(
+        session_id=uuid4(),
+        source="youtube",
+        video_id="dQw4w9WgXcQ",
+        chunk_start_sec=0.0,
+        chunk_end_sec=8.0,
+    )
+    with pytest.raises(AppError) as exc_info:
+        await orch.infer_transcript(req, "203.0.113.1", predecoded_pcm=b"\x00" * 64)
+
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.error_code == "TRANSCRIPT_BUSY"
+    assert recorded_timeouts == [12.0]
