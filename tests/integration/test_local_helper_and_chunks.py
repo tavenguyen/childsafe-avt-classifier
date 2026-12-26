@@ -8,6 +8,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
+import logging.handlers
+import os
 import socket
 import sys
 import time
@@ -1324,3 +1327,149 @@ async def test_local_helper_single_flight_deduplicates_concurrent_prepare_and_av
         )
         assert all(r.status_code == 200 for r in av_resps)
         assert ffmpeg_calls == 1
+
+
+# ---------------------------------------------------------------------------
+# 4. Safe env-file loading & pythonw.exe-safe rotating file logging
+# ---------------------------------------------------------------------------
+
+
+def test_load_env_file_safe_loads_allowlisted_keys_and_ignores_disallowed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for key in local_helper._ENV_ALLOWLIST:
+        monkeypatch.delenv(key, raising=False)
+    for key in ("PYTHONPATH", "LD_PRELOAD", "FOO"):
+        monkeypatch.delenv(key, raising=False)
+    orig_path = os.environ.get("PATH")
+
+    env_file = tmp_path / "helper.env"
+    env_file.write_bytes(
+        (
+            "CHILDSAFE_MODAL_URL=https://test-app.modal.run\n"
+            "CHILDSAFE_HELPER_PORT=8123\n"
+            "CHILDSAFE_DEMO_ACCESS_CODE=demo-secret-123\n"
+            "CHILDSAFE_ALLOWED_EXTENSION_ID=abcdefghijklmnopqrstuvwxyzabcdef\n"
+            "PYTHONPATH=/tmp/evil\n"
+            "LD_PRELOAD=/tmp/evil.so\n"
+            "PATH=/tmp/evil-bin\n"
+            "FOO=bar\n"
+        ).encode("utf-8")
+    )
+
+    loaded = local_helper.load_env_file_safe(env_file)
+    assert loaded == {
+        "CHILDSAFE_MODAL_URL": "https://test-app.modal.run",
+        "CHILDSAFE_HELPER_PORT": "8123",
+        "CHILDSAFE_DEMO_ACCESS_CODE": "demo-secret-123",
+        "CHILDSAFE_ALLOWED_EXTENSION_ID": "abcdefghijklmnopqrstuvwxyzabcdef",
+    }
+    for key, expected in loaded.items():
+        assert os.environ[key] == expected
+    assert "PYTHONPATH" not in os.environ
+    assert "LD_PRELOAD" not in os.environ
+    assert "FOO" not in os.environ
+    assert os.environ.get("PATH") == orig_path
+
+
+def test_load_env_file_safe_does_not_overwrite_existing_env_var(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CHILDSAFE_HELPER_PORT", "9001")
+    monkeypatch.delenv("CHILDSAFE_MODAL_URL", raising=False)
+
+    env_file = tmp_path / "helper.env"
+    env_file.write_text(
+        "CHILDSAFE_HELPER_PORT=8123\nCHILDSAFE_MODAL_URL=https://override.modal.run\n",
+        encoding="utf-8",
+    )
+
+    loaded = local_helper.load_env_file_safe(env_file)
+    assert loaded["CHILDSAFE_HELPER_PORT"] == "8123"
+    assert os.environ["CHILDSAFE_HELPER_PORT"] == "9001"
+    assert os.environ["CHILDSAFE_MODAL_URL"] == "https://override.modal.run"
+
+
+def test_load_env_file_safe_handles_bom_crlf_comments_blanks_and_quotes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for key in local_helper._ENV_ALLOWLIST:
+        monkeypatch.delenv(key, raising=False)
+
+    env_file = tmp_path / "helper_win.env"
+    content = (
+        "\r\n"
+        "# comment line\r\n"
+        "NOT_A_PAIR\r\n"
+        "CHILDSAFE_MODAL_URL=\"https://quoted.modal.run\"\r\n"
+        "CHILDSAFE_DEMO_ACCESS_CODE='single-quoted-code'\r\n"
+        "  CHILDSAFE_HELPER_PORT = 8088  \r\n"
+    )
+    env_file.write_bytes(b"\xef\xbb\xbf" + content.encode("utf-8"))
+
+    loaded = local_helper.load_env_file_safe(env_file)
+    assert loaded == {
+        "CHILDSAFE_MODAL_URL": "https://quoted.modal.run",
+        "CHILDSAFE_DEMO_ACCESS_CODE": "single-quoted-code",
+        "CHILDSAFE_HELPER_PORT": "8088",
+    }
+    assert os.environ["CHILDSAFE_MODAL_URL"] == "https://quoted.modal.run"
+    assert os.environ["CHILDSAFE_DEMO_ACCESS_CODE"] == "single-quoted-code"
+    assert os.environ["CHILDSAFE_HELPER_PORT"] == "8088"
+
+
+def test_load_env_file_safe_rejects_oversized_file(tmp_path: Path) -> None:
+    env_file = tmp_path / "huge.env"
+    env_file.write_bytes(b"#" + b"a" * (16 * 1024))
+    with pytest.raises(ValueError, match="maximum allowed size"):
+        local_helper.load_env_file_safe(env_file)
+
+
+def test_load_env_file_safe_rejects_symlink(tmp_path: Path) -> None:
+    target = tmp_path / "real.env"
+    target.write_text("CHILDSAFE_HELPER_PORT=8080\n", encoding="utf-8")
+    link = tmp_path / "link.env"
+    try:
+        link.symlink_to(target)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    with pytest.raises(ValueError, match="symlink"):
+        local_helper.load_env_file_safe(link)
+
+
+def test_load_env_file_safe_rejects_nul_byte(tmp_path: Path) -> None:
+    env_file = tmp_path / "nul.env"
+    env_file.write_bytes(b"CHILDSAFE_HELPER_PORT=8080\x00\n")
+    with pytest.raises(ValueError, match="NUL"):
+        local_helper.load_env_file_safe(env_file)
+
+
+def test_configure_logging_pythonw_none_stdio_writes_rotating_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+
+    log_path = tmp_path / "logs" / "helper.log"
+    root = logging.getLogger()
+    handler: logging.Handler | None = None
+    try:
+        handler = local_helper._configure_logging(log_path)
+        assert isinstance(handler, logging.handlers.RotatingFileHandler)
+        assert handler.maxBytes == 2 * 1024 * 1024
+        assert handler.backupCount == 2
+
+        test_logger = logging.getLogger("childsafe.test_pythonw")
+        test_logger.info("pythonw log smoke test")
+        handler.flush()
+
+        text = log_path.read_text(encoding="utf-8")
+        assert "pythonw log smoke test" in text
+    finally:
+        if handler is not None:
+            root.removeHandler(handler)
+            handler.close()

@@ -19,6 +19,7 @@ import contextlib
 import io
 import json
 import logging
+import logging.handlers
 import os
 import re
 import shutil
@@ -69,6 +70,16 @@ DEFAULT_HELPER_PORT = 8000
 _ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _ALLOWED_MODAL_SUFFIXES = (".modal.run", ".trycloudflare.com")
 _EXTENSION_ID_RE = re.compile(r"^[a-p]{32}$")
+_ENV_ALLOWLIST = frozenset({
+    "CHILDSAFE_MODAL_URL",
+    "CHILDSAFE_HELPER_PORT",
+    "CHILDSAFE_DEMO_ACCESS_CODE",
+    "CHILDSAFE_ALLOWED_EXTENSION_ID",
+})
+_ENV_MAX_BYTES = 16 * 1024
+_LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+_LOG_MAX_BYTES = 2 * 1024 * 1024
+_LOG_BACKUP_COUNT = 2
 
 _MAX_AV_CHUNK_BYTES = 2 * 1024 * 1024  # 2 MB
 _MAX_TR_CHUNK_BYTES = 1 * 1024 * 1024  # 1 MB
@@ -3250,8 +3261,110 @@ def _check_local_dependencies() -> None:
         raise SystemExit(1)
 
 
+def load_env_file_safe(path: Path) -> dict[str, str]:
+    """Parse an allowlisted KEY=VALUE env file safely without eval or shell execution."""
+    if path.is_symlink():
+        raise ValueError(f"Refusing to load env file via symlink: {path}")
+    if not path.is_file():
+        raise FileNotFoundError(f"Env file not found: {path}")
+    if path.stat().st_size > _ENV_MAX_BYTES:
+        raise ValueError(f"Env file exceeds maximum allowed size ({_ENV_MAX_BYTES} bytes)")
+
+    raw_bytes = path.read_bytes()
+    if len(raw_bytes) > _ENV_MAX_BYTES:
+        raise ValueError(f"Env file exceeds maximum allowed size ({_ENV_MAX_BYTES} bytes)")
+    if b"\x00" in raw_bytes:
+        raise ValueError("Env file must not contain NUL bytes")
+
+    text = raw_bytes.decode("utf-8-sig")
+    if "\0" in text:
+        raise ValueError("Env file must not contain NUL bytes")
+
+    loaded: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "=" not in stripped:
+            continue
+        key_raw, val_raw = stripped.split("=", 1)
+        key = key_raw.strip()
+        value = val_raw.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        if key not in _ENV_ALLOWLIST:
+            logger.debug("Ignoring disallowed env key in env file: %s", key)
+            continue
+        if "\r" in value or "\n" in value or "\0" in value:
+            raise ValueError(f"Invalid control character in env value for key {key}")
+        loaded[key] = value
+        if key not in os.environ:
+            os.environ[key] = value
+    return loaded
+
+
+def _configure_logging(log_file: Path | None = None) -> logging.Handler | None:
+    """Configure root and uvicorn loggers safely (handles pythonw.exe where stdio is None)."""
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    formatter = logging.Formatter(_LOG_FORMAT)
+
+    selected_handler: logging.Handler | None = None
+    if log_file is not None:
+        target = log_file.expanduser()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        resolved_target = target.resolve()
+        for existing in root.handlers:
+            if (
+                isinstance(existing, logging.handlers.RotatingFileHandler)
+                and Path(existing.baseFilename).resolve() == resolved_target
+            ):
+                selected_handler = existing
+                break
+        if selected_handler is None:
+            file_handler = logging.handlers.RotatingFileHandler(
+                target,
+                maxBytes=_LOG_MAX_BYTES,
+                backupCount=_LOG_BACKUP_COUNT,
+                encoding="utf-8",
+            )
+            file_handler.setFormatter(formatter)
+            root.addHandler(file_handler)
+            selected_handler = file_handler
+    else:
+        stream = sys.stderr if sys.stderr is not None else sys.stdout
+        if not root.handlers:
+            if stream is not None:
+                stream_handler = logging.StreamHandler(stream)
+                stream_handler.setFormatter(formatter)
+                root.addHandler(stream_handler)
+                selected_handler = stream_handler
+            else:
+                root.addHandler(logging.NullHandler())
+
+    for uv_name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        uv_logger = logging.getLogger(uv_name)
+        uv_logger.handlers.clear()
+        uv_logger.propagate = True
+        uv_logger.setLevel(logging.INFO)
+
+    return selected_handler
+
+
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="ChildSafe AVT Local Helper Service")
+    parser.add_argument(
+        "--env-file",
+        type=Path,
+        default=None,
+        help="Optional path to allowlisted KEY=VALUE env file loaded before config resolution",
+    )
+    parser.add_argument(
+        "--log-file",
+        type=Path,
+        default=None,
+        help="Optional path to rotating log file (safe for pythonw.exe with no console)",
+    )
     parser.add_argument(
         "--host",
         default="127.0.0.1",
@@ -3260,50 +3373,79 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--port",
         type=int,
-        default=int(os.environ.get("CHILDSAFE_HELPER_PORT", str(DEFAULT_HELPER_PORT))),
+        default=None,
         help="Port to listen on (default: $CHILDSAFE_HELPER_PORT or 8000)",
     )
     parser.add_argument(
         "--modal-url",
-        default=os.environ.get("CHILDSAFE_MODAL_URL", DEFAULT_MODAL_URL),
+        default=None,
         help="Modal GPU backend URL (default: $CHILDSAFE_MODAL_URL)",
     )
     parser.add_argument(
         "--demo-code",
-        default=os.environ.get("CHILDSAFE_DEMO_ACCESS_CODE", ""),
+        default=None,
         help="Optional X-Demo-Code forwarded to Modal (default: $CHILDSAFE_DEMO_ACCESS_CODE)",
     )
     parser.add_argument(
         "--extension-id",
-        default=os.environ.get("CHILDSAFE_ALLOWED_EXTENSION_ID", DEFAULT_EXTENSION_ID),
+        default=None,
         help="Allowed Chrome extension ID for CORS (default: $CHILDSAFE_ALLOWED_EXTENSION_ID)",
     )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     args = _parse_args(argv)
+    _configure_logging(args.log_file)
+
+    if args.env_file is not None:
+        try:
+            load_env_file_safe(args.env_file)
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            logger.error("Failed to load env file %s: %s", args.env_file, exc)
+            raise SystemExit(2) from exc
+
+    raw_port = (
+        str(args.port)
+        if args.port is not None
+        else os.environ.get("CHILDSAFE_HELPER_PORT", str(DEFAULT_HELPER_PORT))
+    )
+    raw_modal_url = (
+        args.modal_url
+        if args.modal_url is not None
+        else os.environ.get("CHILDSAFE_MODAL_URL", DEFAULT_MODAL_URL)
+    )
+    demo_code = (
+        args.demo_code
+        if args.demo_code is not None
+        else os.environ.get("CHILDSAFE_DEMO_ACCESS_CODE", "")
+    )
+    extension_id = (
+        args.extension_id
+        if args.extension_id is not None
+        else os.environ.get("CHILDSAFE_ALLOWED_EXTENSION_ID", DEFAULT_EXTENSION_ID)
+    )
 
     try:
+        port = int(raw_port)
         host = validate_loopback_host(args.host)
-        modal_url = validate_modal_url(args.modal_url)
+        modal_url = validate_modal_url(raw_modal_url)
     except ValueError as exc:
         logger.error("Configuration error: %s", exc)
         raise SystemExit(2) from exc
 
-    if not (1024 <= args.port <= 65535):
+    if not (1024 <= port <= 65535):
         logger.error("Port must be between 1024 and 65535")
         raise SystemExit(2)
 
     _check_local_dependencies()
     app = create_helper_app(
         modal_url,
-        demo_code=args.demo_code,
-        allowed_extension_id=args.extension_id,
+        demo_code=demo_code,
+        allowed_extension_id=extension_id,
     )
-    logger.info("Starting ChildSafe Local Helper on http://%s:%d -> %s", host, args.port, modal_url)
-    uvicorn.run(app, host=host, port=args.port, log_level="info")
+    logger.info("Starting ChildSafe Local Helper on http://%s:%d -> %s", host, port, modal_url)
+    uvicorn.run(app, host=host, port=port, log_level="info", log_config=None)
 
 
 if __name__ == "__main__":
