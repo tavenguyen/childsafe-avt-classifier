@@ -85,6 +85,7 @@
       this.isLivestreamBypassed = false;
       this.usingLocalSafeCache = false;
       this.safeCachePromoted = false;
+      this.captionsPreloadSettled = false;
       this.serverReady = false;
       this.lastReadyAt = 0;
       this.consecutiveAvErrors = 0;
@@ -400,6 +401,7 @@
       this.isLivestreamBypassed = false;
       this.usingLocalSafeCache = false;
       this.safeCachePromoted = false;
+      this.captionsPreloadSettled = false;
       this.consecutiveAvErrors = 0;
       this.bootstrapRetryCount = 0;
     }
@@ -531,6 +533,7 @@
       if (
         !this.videoId ||
         this.safeCachePromoted ||
+        !this.captionsPreloadSettled ||
         this.usingLocalSafeCache ||
         this.isLivestream ||
         this.isLivestreamBypassed ||
@@ -1618,6 +1621,11 @@
         }
       } catch {
         // Fail-open silently; real-time Whisper transcript path still protects audio.
+      } finally {
+        if (gen === this.navigationGen) {
+          this.captionsPreloadSettled = true;
+          this._maybePromoteToSafeCache(this.videoEl);
+        }
       }
     }
   }

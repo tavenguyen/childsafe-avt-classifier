@@ -147,16 +147,17 @@ class TranscriptOrchestrator:
                     req.chunk_end_sec,
                 )
 
+            engine_video_id = f"{owner_fp}:{req.video_id}" if is_client_upload else req.video_id
             async with self._semaphore:
                 if self._gpu_lock is not None:
-                    async with self._gpu_lock.acquire(priority=1):
+                    async with self._gpu_lock.acquire(priority=1, timeout=15.0):
                         output = await self._transcript_engine.infer_chunk(
                             pcm_bytes,
                             req.chunk_start_sec,
                             req.chunk_end_sec,
                             audio_lang=req.audio_lang,
                             audio_lang_source=audio_lang_source,
-                            video_id=req.video_id,
+                            video_id=engine_video_id,
                         )
                 else:
                     output = await self._transcript_engine.infer_chunk(
@@ -165,7 +166,7 @@ class TranscriptOrchestrator:
                         req.chunk_end_sec,
                         audio_lang=req.audio_lang,
                         audio_lang_source=audio_lang_source,
-                        video_id=req.video_id,
+                        video_id=engine_video_id,
                     )
 
             payload: dict[str, Any] = {

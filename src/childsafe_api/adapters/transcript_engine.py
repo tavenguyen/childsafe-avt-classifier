@@ -9,6 +9,7 @@ T1–T6 directly without installing `ml` extras.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import logging
@@ -49,6 +50,9 @@ MAX_SENTENCES_PER_CHUNK = 128
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _NON_WORD_SPACE_RE = re.compile(r"[^\w\s]")
+_SUBWORD_SPLIT_RE = re.compile(r"[\s\-]+")
+_PURE_PUNCT_RE = re.compile(r"[^\w]+", re.UNICODE)
+_MIN_WORD_SPAN_SEC = 0.25
 
 # Concise Whisper ISO-639-1 language allowlist.
 _WHISPER_LANG_ALLOWLIST: frozenset[str] = frozenset(
@@ -268,7 +272,7 @@ def _strip_accents(text: str) -> str:
 
 def _deobfuscate_token(token: str) -> str:
     """Apply basic leetspeak normalization while preserving `*` mask characters."""
-    cleaned = token.lower().strip().strip(_EDGE_STRIP_CHARS)
+    cleaned = unicodedata.normalize("NFKC", token).lower().strip().strip(_EDGE_STRIP_CHARS)
     out_chars: list[str] = []
     for ch in cleaned:
         if ch in _MASK_CHARS:
@@ -276,6 +280,44 @@ def _deobfuscate_token(token: str) -> str:
         else:
             out_chars.append(_LEET_MAP.get(ch, ch))
     return "".join(out_chars)
+
+
+def _expand_tokens_with_origins(tokens: Sequence[str]) -> list[tuple[str, int]]:
+    """Split compound tokens on whitespace/hyphens and track original indices."""
+    expanded: list[tuple[str, int]] = []
+    for orig_idx, raw in enumerate(tokens):
+        for part in _SUBWORD_SPLIT_RE.split(raw):
+            tok = _deobfuscate_token(part)
+            if tok:
+                expanded.append((tok, orig_idx))
+    return expanded
+
+
+def _merge_subword_timestamps(
+    words: Sequence[WordTimestamp],
+    *,
+    max_gap_sec: float = 0.15,
+) -> tuple[WordTimestamp, ...]:
+    """Merge contiguous subword ASR tokens (no leading whitespace, non-punctuation)."""
+    if not words:
+        return ()
+    merged: list[WordTimestamp] = [words[0]]
+    for w in words[1:]:
+        prev = merged[-1]
+        if (
+            w.word
+            and not w.word[:1].isspace()
+            and not _PURE_PUNCT_RE.fullmatch(w.word.strip())
+            and (w.start_sec - prev.end_sec) <= max_gap_sec
+        ):
+            merged[-1] = WordTimestamp(
+                word=prev.word + w.word,
+                start_sec=prev.start_sec,
+                end_sec=max(prev.end_sec, w.end_sec),
+            )
+        else:
+            merged.append(w)
+    return tuple(merged)
 
 
 def _matches_masked_term(token_norm: str, term: str) -> bool:
@@ -397,8 +439,9 @@ class LexiconMatcher:
 
     def find_matched_indices(self, tokens: Sequence[str]) -> set[int]:
         """Return indices of tokens participating in a single-word or phrase match."""
-        norm_tokens = [_deobfuscate_token(t) for t in tokens]
-        matched: set[int] = set()
+        expanded = _expand_tokens_with_origins(tokens)
+        norm_tokens = [tok for tok, _ in expanded]
+        matched_sub: set[int] = set()
         n = len(norm_tokens)
 
         for phrase in self._multi_terms:
@@ -408,13 +451,13 @@ class LexiconMatcher:
             for idx in range(n - plen + 1):
                 window = tuple(norm_tokens[idx : idx + plen])
                 if window == phrase:
-                    matched.update(range(idx, idx + plen))
+                    matched_sub.update(range(idx, idx + plen))
 
         for idx, tok in enumerate(norm_tokens):
-            if idx not in matched and tok and self._is_single_match(tok):
-                matched.add(idx)
+            if idx not in matched_sub and self._is_single_match(tok):
+                matched_sub.add(idx)
 
-        return matched
+        return {expanded[sub_idx][1] for sub_idx in matched_sub}
 
     def has_match_in_words(self, words: Sequence[WordTimestamp]) -> bool:
         return bool(self.find_matched_indices([w.word for w in words]))
@@ -467,6 +510,7 @@ def split_words_into_sentences(
     words: Sequence[WordTimestamp],
     gap_sec: float = DEFAULT_SENTENCE_GAP_SEC,
     max_words: int = DEFAULT_MAX_WORDS_PER_SENTENCE,
+    overlap_words: int = 2,
 ) -> list[SentenceGroup]:
     """T4: Split ASR word timestamps on silence gaps, sentence punctuation, or max word count."""
     if not words:
@@ -476,11 +520,10 @@ def split_words_into_sentences(
 
     for word in words[1:]:
         prev = current[-1]
-        if (
-            (word.start_sec - prev.end_sec) > gap_sec
-            or prev.word.strip().endswith((".", "!", "?"))
-            or len(current) >= max_words
-        ):
+        is_gap = (word.start_sec - prev.end_sec) > gap_sec
+        is_punct = prev.word.strip().endswith((".", "!", "?"))
+        is_max_words = len(current) >= max_words
+        if is_gap or is_punct or is_max_words:
             groups.append(
                 SentenceGroup(
                     text=" ".join(w.word.strip() for w in current if w.word.strip()),
@@ -489,7 +532,10 @@ def split_words_into_sentences(
                     words=tuple(current),
                 )
             )
-            current = [word]
+            if is_max_words and not is_gap and not is_punct and overlap_words > 0:
+                current = [*current[-overlap_words:], word]
+            else:
+                current = [word]
         else:
             current.append(word)
 
@@ -584,7 +630,7 @@ def build_beep_spans(
                 raw_spans.append(
                     BeepSpanDomain(
                         start_sec=w.start_sec,
-                        end_sec=w.end_sec,
+                        end_sec=max(w.end_sec, w.start_sec + _MIN_WORD_SPAN_SEC),
                         mode=BeepMode.BEEP,
                         word="[REDACTED]",
                     )
@@ -602,6 +648,62 @@ def build_beep_spans(
     clipped = clip_spans_to_range(raw_spans, own_start=own_start, own_end=own_end)
     action = ActionType.SOFT_INTERVENTION if clipped else ActionType.ALLOW
     return clipped, max_toxic, action
+
+
+def _scan_strict_cross_boundary(
+    words: Sequence[WordTimestamp],
+    strict_matcher: LexiconMatcher,
+    *,
+    max_gap_sec: float = 1.0,
+    own_start: float,
+    own_end: float,
+) -> tuple[BeepSpanDomain, ...]:
+    """Scan full word stream for strict terms spanning sentence/punctuation boundaries."""
+    if not words:
+        return ()
+    expanded = _expand_tokens_with_origins([w.word for w in words])
+    if not expanded:
+        return ()
+    norm_tokens = [tok for tok, _ in expanded]
+    n = len(norm_tokens)
+    matched_orig: set[int] = set()
+
+    for phrase in strict_matcher._multi_terms:
+        plen = len(phrase)
+        if plen > n:
+            continue
+        for idx in range(n - plen + 1):
+            if tuple(norm_tokens[idx : idx + plen]) != phrase:
+                continue
+            gap_ok = True
+            for j in range(1, plen):
+                prev_orig = expanded[idx + j - 1][1]
+                curr_orig = expanded[idx + j][1]
+                if curr_orig != prev_orig and (
+                    words[curr_orig].start_sec - words[prev_orig].end_sec > max_gap_sec
+                ):
+                    gap_ok = False
+                    break
+            if gap_ok:
+                for j in range(plen):
+                    matched_orig.add(expanded[idx + j][1])
+
+    for tok, orig_idx in expanded:
+        if orig_idx not in matched_orig and strict_matcher._is_single_match(tok):
+            matched_orig.add(orig_idx)
+
+    if not matched_orig:
+        return ()
+    raw_spans = [
+        BeepSpanDomain(
+            start_sec=words[orig_idx].start_sec,
+            end_sec=max(words[orig_idx].end_sec, words[orig_idx].start_sec + _MIN_WORD_SPAN_SEC),
+            mode=BeepMode.BEEP,
+            word="[REDACTED]",
+        )
+        for orig_idx in sorted(matched_orig)
+    ]
+    return clip_spans_to_range(raw_spans, own_start=own_start, own_end=own_end)
 
 
 def _softmax_prob_toxic(logits: Sequence[float]) -> float:
@@ -1129,7 +1231,13 @@ class HybridTranscriptEngine:
         if self._whisper is None:
             raise RuntimeError("HybridTranscriptEngine is not loaded. Call load() first.")
 
+        if len(pcm_bytes) % 4 != 0:
+            pcm_bytes = pcm_bytes[: len(pcm_bytes) - (len(pcm_bytes) % 4)]
+        if not pcm_bytes:
+            return TranscriptOutput(language=lang_hint, action=ActionType.ALLOW, toxic_prob=0.0)
         audio_np = np.frombuffer(pcm_bytes, dtype=np.float32)
+        if not np.all(np.isfinite(audio_np)):
+            audio_np = np.nan_to_num(audio_np, nan=0.0, posinf=0.0, neginf=0.0)
         if audio_np.size == 0 or float(np.max(np.abs(audio_np))) < 1e-5:
             return TranscriptOutput(language=lang_hint, action=ActionType.ALLOW, toxic_prob=0.0)
 
@@ -1151,26 +1259,42 @@ class HybridTranscriptEngine:
         use_vi_asr = self._whisper_vi is not None and whisper_lang == "vi"
         active_whisper = self._whisper_vi if use_vi_asr else self._whisper
 
-        raw_segments, info = active_whisper.transcribe(
-            audio_np,
-            language=whisper_lang,
-            beam_size=1,
-            best_of=1,
-            word_timestamps=True,
-            vad_filter=True,
-            vad_parameters={
-                "threshold": DEFAULT_VAD_THRESHOLD,
-                "min_silence_duration_ms": DEFAULT_VAD_MIN_SILENCE_MS,
-                "speech_pad_ms": DEFAULT_VAD_SPEECH_PAD_MS,
-            },
-            condition_on_previous_text=False,
-        )
+        try:
+            raw_segments, info = active_whisper.transcribe(
+                audio_np,
+                language=whisper_lang,
+                beam_size=1,
+                best_of=1,
+                word_timestamps=True,
+                vad_filter=True,
+                vad_parameters={
+                    "threshold": DEFAULT_VAD_THRESHOLD,
+                    "min_silence_duration_ms": DEFAULT_VAD_MIN_SILENCE_MS,
+                    "speech_pad_ms": DEFAULT_VAD_SPEECH_PAD_MS,
+                },
+                condition_on_previous_text=False,
+            )
+            raw_segments = list(raw_segments)
+        except RuntimeError as exc:
+            msg = str(exc).lower()
+            if self._whisper_device == "cuda" and (
+                "out of memory" in msg or "cuda" in msg or "cublas" in msg
+            ):
+                logger.warning(
+                    "Whisper CUDA runtime error (%s); clearing CUDA cache.",
+                    str(exc).replace("\n", " ")[:180],
+                )
+                with contextlib.suppress(Exception):
+                    import torch
+
+                    torch.cuda.empty_cache()
+            raise
         detected_lang = str(getattr(info, "language", None) or whisper_lang or lang_hint).lower()
         lang_prob = float(getattr(info, "language_probability", 1.0))
 
         segments: list[TranscriptSegment] = []
         for seg in raw_segments:
-            words = tuple(
+            raw_words = tuple(
                 WordTimestamp(
                     word=str(w.word),
                     start_sec=chunk_start_sec + float(w.start),
@@ -1178,6 +1302,7 @@ class HybridTranscriptEngine:
                 )
                 for w in (getattr(seg, "words", None) or ())
             )
+            words = _merge_subword_timestamps(raw_words)
             segments.append(
                 TranscriptSegment(
                     text=str(getattr(seg, "text", "")),
@@ -1245,6 +1370,21 @@ class HybridTranscriptEngine:
             toxic_beep_threshold=beep_thr,
             toxic_mute_threshold=mute_thr,
         )
+        cross_spans = _scan_strict_cross_boundary(
+            all_words,
+            self._matchers["strict"],
+            max_gap_sec=1.0,
+            own_start=chunk_start_sec,
+            own_end=chunk_end_sec,
+        )
+        if cross_spans:
+            merged_spans = list(spans)
+            for csp in cross_spans:
+                if not any(abs(csp.start_sec - sp.start_sec) < 0.05 for sp in merged_spans):
+                    merged_spans.append(csp)
+            merged_spans.sort(key=lambda sp: (sp.start_sec, sp.end_sec))
+            spans = tuple(merged_spans)
+            action = ActionType.SOFT_INTERVENTION
         return TranscriptOutput(
             language=detected_lang,
             action=action,

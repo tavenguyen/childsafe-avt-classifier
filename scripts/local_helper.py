@@ -1919,8 +1919,8 @@ def _parse_yt_json3_beep_spans(raw_bytes: bytes) -> tuple[tuple[float, float], .
     if not isinstance(events, list):
         return ()
 
-    raw_spans: list[tuple[float, float]] = []
-    for ev in events:
+    all_tokens: list[tuple[float, str, str, int]] = []
+    for ev_idx, ev in enumerate(events):
         if not isinstance(ev, dict):
             continue
         base_ms = ev.get("tStartMs")
@@ -1930,7 +1930,6 @@ def _parse_yt_json3_beep_spans(raw_bytes: bytes) -> tuple[tuple[float, float], .
         if not isinstance(segs, list) or not segs:
             continue
 
-        event_tokens: list[tuple[float, str, str]] = []
         for idx, seg in enumerate(segs):
             if not isinstance(seg, dict):
                 continue
@@ -1952,52 +1951,61 @@ def _parse_yt_json3_beep_spans(raw_bytes: bytes) -> tuple[tuple[float, float], .
             start_sec = (float(base_ms) + float(offset_ms)) / 1000.0
             for raw_tok in utf8_text.split():
                 if raw_tok:
-                    event_tokens.append((start_sec, raw_tok, _normalize_caption_token(raw_tok)))
+                    all_tokens.append(
+                        (start_sec, raw_tok, _normalize_caption_token(raw_tok), ev_idx)
+                    )
 
-        num_tokens = len(event_tokens)
-        if num_tokens == 0:
+    if not all_tokens:
+        return ()
+
+    all_tokens.sort(key=lambda item: item[0])
+    num_tokens = len(all_tokens)
+
+    def _next_start_after(tok_idx: int, tokens: list[tuple[float, str, str, int]]) -> float | None:
+        cur_s = tokens[tok_idx][0]
+        cur_ev = tokens[tok_idx][3]
+        for j in range(tok_idx + 1, len(tokens)):
+            if tokens[j][3] == cur_ev and tokens[j][0] > cur_s:
+                return tokens[j][0]
+        return None
+
+    raw_spans: list[tuple[float, float]] = []
+    for i in range(num_tokens):
+        start_sec, raw_tok, norm_tok, _ev_idx = all_tokens[i]
+        if _YT_MASKED_PROFANITY_RE.search(raw_tok) or (
+            norm_tok in _CAPTION_STRICT_SINGLE_TERMS
+        ):
+            next_start = _next_start_after(i, all_tokens)
+            dur = (
+                max(0.35, min(1.00, next_start - start_sec))
+                if next_start is not None
+                else 0.50
+            )
+            shifted_start = round(max(0.0, start_sec - _CAPTION_PRE_SHIFT_SEC), 3)
+            end_sec = round(start_sec + dur, 3)
+            raw_spans.append((shifted_start, end_sec))
+
+        if not norm_tok:
             continue
-
-        def _next_start_after(tok_idx: int, tokens: list[tuple[float, str, str]]) -> float | None:
-            cur_s = tokens[tok_idx][0]
-            for j in range(tok_idx + 1, len(tokens)):
-                if tokens[j][0] > cur_s:
-                    return tokens[j][0]
-            return None
-
-        for i in range(num_tokens):
-            start_sec, raw_tok, norm_tok = event_tokens[i]
-            if _YT_MASKED_PROFANITY_RE.search(raw_tok) or (
-                norm_tok in _CAPTION_STRICT_SINGLE_TERMS
+        for seq in _CAPTION_STRICT_MULTI_WORD_SEQUENCES:
+            seq_len = len(seq)
+            if i + seq_len > num_tokens:
+                continue
+            if all(all_tokens[i + j][2] == seq[j] for j in range(seq_len)) and all(
+                all_tokens[i + j][0] - all_tokens[i + j - 1][0] <= 1.2
+                for j in range(1, seq_len)
             ):
-                next_start = _next_start_after(i, event_tokens)
-                dur = (
-                    max(0.35, min(1.00, next_start - start_sec))
+                last_idx = i + seq_len - 1
+                last_start = all_tokens[last_idx][0]
+                next_start = _next_start_after(last_idx, all_tokens)
+                last_dur = (
+                    max(0.35, min(1.00, next_start - last_start))
                     if next_start is not None
                     else 0.50
                 )
                 shifted_start = round(max(0.0, start_sec - _CAPTION_PRE_SHIFT_SEC), 3)
-                end_sec = round(start_sec + dur, 3)
+                end_sec = round(last_start + last_dur, 3)
                 raw_spans.append((shifted_start, end_sec))
-
-            if not norm_tok:
-                continue
-            for seq in _CAPTION_STRICT_MULTI_WORD_SEQUENCES:
-                seq_len = len(seq)
-                if i + seq_len > num_tokens:
-                    continue
-                if all(event_tokens[i + j][2] == seq[j] for j in range(seq_len)):
-                    last_idx = i + seq_len - 1
-                    last_start = event_tokens[last_idx][0]
-                    next_start = _next_start_after(last_idx, event_tokens)
-                    last_dur = (
-                        max(0.35, min(1.00, next_start - last_start))
-                        if next_start is not None
-                        else 0.50
-                    )
-                    shifted_start = round(max(0.0, start_sec - _CAPTION_PRE_SHIFT_SEC), 3)
-                    end_sec = round(last_start + last_dur, 3)
-                    raw_spans.append((shifted_start, end_sec))
 
     if not raw_spans:
         return ()
@@ -3577,7 +3585,8 @@ def create_helper_app(
                 return _error_response(400, exc.error_code, exc.detail)
 
         tr_chunk_idx = int(req.chunk_start_sec // _TR_BUCKET_SEC)
-        cache_key = ("tr", req.video_id, tr_chunk_idx)
+        tr_dur_bucket = round(req.chunk_end_sec - req.chunk_start_sec)
+        cache_key = ("tr", req.video_id, tr_chunk_idx, tr_dur_bucket)
         if not req.is_ad:
             cached_json = result_cache.get(cache_key)
             if cached_json is not None:
@@ -3831,13 +3840,17 @@ def create_helper_app(
                 )
                 status_code, final_content, media_type = _httpx_response_payload(resp)
                 if resp.status_code == 200 and "json" in media_type.lower():
+                    caption_timed_out = False
                     if caption_task is not None:
                         try:
                             caption_spans = await asyncio.wait_for(
                                 asyncio.shield(caption_task),
                                 timeout=_CAPTION_FETCH_TIMEOUT_SEC,
                             )
-                        except (TimeoutError, Exception):  # noqa: BLE001
+                        except TimeoutError:
+                            caption_timed_out = True
+                            caption_spans = ()
+                        except Exception:  # noqa: BLE001
                             caption_spans = ()
                         if caption_spans:
                             final_content = _merge_caption_spans_into_payload(
@@ -3846,7 +3859,7 @@ def create_helper_app(
                                 req.chunk_start_sec,
                                 req.chunk_end_sec,
                             )
-                    if not req.is_ad:
+                    if not req.is_ad and not caption_timed_out:
                         result_cache.put(cache_key, final_content)
                 return status_code, final_content, media_type
             except httpx.HTTPError:

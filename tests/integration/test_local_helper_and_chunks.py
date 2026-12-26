@@ -1867,3 +1867,170 @@ async def test_video_captions_cached_returns_redacted_beep_spans(
         assert len(called_args) == 1
         assert called_args[0][0] == video_id
         assert called_args[0][1] == caption_url
+
+
+def test_parse_yt_json3_cross_event_multi_word_phrase_s1() -> None:
+    payload = {
+        "events": [
+            {
+                "tStartMs": 9500,
+                "segs": [
+                    {"utf8": "nói", "tOffsetMs": 0},
+                    {"utf8": "đù", "tOffsetMs": 500},  # 10.0s
+                ],
+            },
+            {
+                "tStartMs": 10300,
+                "segs": [
+                    {"utf8": "má", "tOffsetMs": 0},  # 10.3s (gap 0.3s <= 1.2s -> match)
+                ],
+            },
+            {
+                "tStartMs": 20000,
+                "segs": [
+                    {"utf8": "đù", "tOffsetMs": 0},  # 20.0s
+                ],
+            },
+            {
+                "tStartMs": 23000,
+                "segs": [
+                    {"utf8": "má", "tOffsetMs": 0},  # 23.0s (gap 3.0s > 1.2s -> no match)
+                ],
+            },
+        ]
+    }
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    spans = local_helper._parse_yt_json3_beep_spans(raw)
+    assert spans == ((9.65, 10.8),)
+
+
+@pytest.mark.asyncio
+async def test_transcript_result_cache_dur_bucket_and_caption_timeout_e8(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    video_id = "dQw4w9WgXcQ"
+    caption_url = f"https://www.youtube.com/api/timedtext?v={video_id}&lang=vi&fmt=json3"
+    modal_calls: list[tuple[float, float]] = []
+
+    def _mock_modal(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/infer/transcript-chunk":
+            raw_meta = request.headers["x-childsafe-meta"]
+            meta = json.loads(base64.urlsafe_b64decode(raw_meta + "==="))
+            start_s = float(meta["chunk_start_sec"])
+            end_s = float(meta["chunk_end_sec"])
+            modal_calls.append((start_s, end_s))
+            return httpx.Response(
+                200,
+                json={
+                    "source": "youtube",
+                    "video_id": video_id,
+                    "chunk_start_sec": start_s,
+                    "chunk_end_sec": end_s,
+                    "language": "vi",
+                    "action": "ALLOW",
+                    "toxic_prob": 0.05,
+                    "beep_spans": [],
+                },
+            )
+        return httpx.Response(404)
+
+    def _fake_ytdlp(watch_url: str, timeout_sec: float) -> dict[str, Any]:
+        _ = (watch_url, timeout_sec)
+        return {
+            "is_live": False,
+            "age_limit": 0,
+            "duration": 120,
+            "url": _FAKE_CDN_URL,
+            "automatic_captions": {
+                "vi": [{"ext": "json3", "url": caption_url}],
+            },
+        }
+
+    async def _fake_ffmpeg(
+        cmd: list[str],
+        out_path: Path,
+        *,
+        max_bytes: int,
+        timeout_sec: float,
+    ) -> bytes:
+        _ = (cmd, out_path, max_bytes, timeout_sec)
+        return _VALID_WAV_BYTES
+
+    caption_attempt = 0
+
+    async def _flaky_get_spans(
+        _self: local_helper._CaptionSpanStore,
+        vid: str,
+        url: str | None,
+        user_agent: str | None = None,
+    ) -> tuple[tuple[float, float], ...]:
+        nonlocal caption_attempt
+        _ = (vid, url, user_agent)
+        caption_attempt += 1
+        if caption_attempt == 1:
+            await asyncio.sleep(5.0)
+            return ()
+        return ((1.0, 1.8),)
+
+    monkeypatch.setattr(local_helper, "_CAPTION_FETCH_TIMEOUT_SEC", 0.05)
+    monkeypatch.setattr(local_helper, "_extract_ytdlp_info_sync", _fake_ytdlp)
+    monkeypatch.setattr(local_helper, "_run_ffmpeg_to_bytes", _fake_ffmpeg)
+    monkeypatch.setattr(local_helper, "is_silent_wav_bytes", lambda _b: False)
+    monkeypatch.setattr(local_helper, "compress_wav_to_m4a_bytes", lambda *_a, **_kw: asyncio.sleep(0, result=None))
+    monkeypatch.setattr(local_helper._CaptionSpanStore, "get_spans", _flaky_get_spans)
+
+    app = local_helper.create_helper_app(
+        "https://demo.modal.run",
+        transport=httpx.MockTransport(_mock_modal),
+        dns_resolver=_fake_public_dns,
+    )
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8000",
+        ) as client,
+    ):
+        prep = await client.post(
+            "/api/v1/video/prepare",
+            json={"video_id": video_id, "session_id": str(uuid4())},
+        )
+        assert prep.status_code == 200
+
+        # 1) First 0..8s request hits caption timeout -> un-merged Modal payload must NOT be cached.
+        resp_timeout = await client.post(
+            "/api/v1/infer/transcript",
+            json=_tr_meta(video_id=video_id, chunk_start_sec=0.0, chunk_end_sec=8.0),
+        )
+        assert resp_timeout.status_code == 200
+        assert resp_timeout.json()["beep_spans"] == []
+
+        # 2) Short 0..2s request must NOT collide with 0..8s bucket.
+        resp_short = await client.post(
+            "/api/v1/infer/transcript",
+            json=_tr_meta(video_id=video_id, chunk_start_sec=0.0, chunk_end_sec=2.0),
+        )
+        assert resp_short.status_code == 200
+        assert resp_short.json()["chunk_end_sec"] == 2.0
+        assert len(resp_short.json()["beep_spans"]) == 1
+
+        # 3) Retry 0..8s request -> must re-hit Modal (not poisoned by timeout or 0..2s) and merge caption spans.
+        resp_retry = await client.post(
+            "/api/v1/infer/transcript",
+            json=_tr_meta(video_id=video_id, chunk_start_sec=0.0, chunk_end_sec=8.0),
+        )
+        assert resp_retry.status_code == 200
+        assert resp_retry.json()["chunk_end_sec"] == 8.0
+        assert resp_retry.json()["action"] == "SOFT_INTERVENTION"
+        assert len(resp_retry.json()["beep_spans"]) == 1
+
+        # 4) Subsequent 0..8s request hits cache (no extra Modal call).
+        resp_cached = await client.post(
+            "/api/v1/infer/transcript",
+            json=_tr_meta(video_id=video_id, chunk_start_sec=0.0, chunk_end_sec=8.0),
+        )
+        assert resp_cached.status_code == 200
+        assert resp_cached.json()["beep_spans"] == resp_retry.json()["beep_spans"]
+
+    assert modal_calls == [(0.0, 8.0), (0.0, 2.0), (0.0, 8.0)]

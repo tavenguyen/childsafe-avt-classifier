@@ -16,6 +16,7 @@ from scripts.export_roberta_onnx import verify_label_order_sanity
 
 from childsafe_api.adapters.av_engine import forward_causal_with_start_pos
 from childsafe_api.adapters.transcript_engine import (
+    _STRICT_LEXICON_MATCHER,
     DEFAULT_STICKY_LANG_MAX_VIDEOS,
     DEFAULT_VAD_MIN_SILENCE_MS,
     DEFAULT_VAD_SPEECH_PAD_MS,
@@ -28,6 +29,8 @@ from childsafe_api.adapters.transcript_engine import (
     TranscriptSegment,
     WordTimestamp,
     _build_ort_session_options,
+    _merge_subword_timestamps,
+    _scan_strict_cross_boundary,
     _softmax_prob_toxic,
     build_beep_spans,
     clip_spans_to_range,
@@ -880,12 +883,14 @@ def test_split_words_into_sentences_punctuation_and_max_words() -> None:
     punct_groups = split_words_into_sentences(punct_words, gap_sec=0.5)
     assert [g.text for g in punct_groups] == ["Hello.", "Wait!", "Really?", "Yes"]
 
-    # 30-word rapid-fire monologue with zero silence gap -> split into 12, 12, 6
+    # 30-word rapid-fire monologue with zero silence gap and overlap_words=2 -> 12, 12, 10
     rapid_words = [
         WordTimestamp(f"w{i}", round(i * 0.1, 2), round((i + 1) * 0.1, 2)) for i in range(30)
     ]
     rapid_groups = split_words_into_sentences(rapid_words, gap_sec=0.5, max_words=12)
-    assert [len(g.words) for g in rapid_groups] == [12, 12, 6]
+    assert [len(g.words) for g in rapid_groups] == [12, 12, 10]
+    assert [w.word for w in rapid_groups[1].words[:2]] == ["w10", "w11"]
+    assert [w.word for w in rapid_groups[2].words[:2]] == ["w20", "w21"]
 
 
 def test_build_beep_spans_strict_bypass_vs_contextual_terms() -> None:
@@ -1325,3 +1330,267 @@ def test_hybrid_transcript_engine_whisper_device_split_and_cpu_fallback(
     assert whisper_calls[2]["target"] == str(vi_asr_dir)
     assert whisper_calls[2]["device"] == "cpu"
     assert whisper_calls[2]["compute_type"] == "int8"
+
+
+def test_s2_merge_subword_timestamps_and_keep_punctuation() -> None:
+    raw = [
+        WordTimestamp(" mother", 0.0, 0.2),
+        WordTimestamp("fucker", 0.2, 0.5),
+        WordTimestamp("!", 0.5, 0.6),
+        WordTimestamp(" đ", 1.0, 1.2),
+        WordTimestamp("ịt", 1.25, 1.45),
+    ]
+    merged = _merge_subword_timestamps(raw)
+    assert [w.word for w in merged] == [" motherfucker", "!", " địt"]
+    assert (merged[0].start_sec, merged[0].end_sec) == (0.0, 0.5)
+    assert (merged[1].start_sec, merged[1].end_sec) == (0.5, 0.6)
+    assert (merged[2].start_sec, merged[2].end_sec) == (1.0, 1.45)
+
+
+def test_e1_s3_s5_cross_boundary_strict_beep(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 1. "đù má" spanning word #12 / #13 (max_words=12 with overlap_words=2)
+    words_max = [
+        WordTimestamp(f"t{i}", round(i * 0.2, 2), round((i + 1) * 0.2, 2)) for i in range(11)
+    ] + [
+        WordTimestamp(" đù", 2.2, 2.4),
+        WordTimestamp(" má", 2.4, 2.6),
+    ]
+    groups = split_words_into_sentences(words_max, gap_sec=0.5, max_words=12, overlap_words=2)
+    assert len(groups) == 2
+    assert [w.word.strip() for w in groups[1].words] == ["t10", "đù", "má"]
+    spans, _, action = build_beep_spans(
+        groups,
+        [0.0, 0.0],
+        LexiconMatcher.default("vi"),
+        own_start=0.0,
+        own_end=5.0,
+    )
+    assert action is ActionType.SOFT_INTERVENTION
+    assert len(spans) == 2
+    assert all(sp.mode is BeepMode.BEEP for sp in spans)
+
+    # 2. "đù." + 0.6s gap + "má" caught by _scan_strict_cross_boundary
+    words_punct_gap = [
+        WordTimestamp("đù.", 0.2, 0.5),
+        WordTimestamp("má", 1.1, 1.4),  # gap = 0.6 <= 1.0
+    ]
+    cross = _scan_strict_cross_boundary(
+        words_punct_gap,
+        _STRICT_LEXICON_MATCHER,
+        max_gap_sec=1.0,
+        own_start=0.0,
+        own_end=3.0,
+    )
+    assert len(cross) == 2
+    assert all(sp.mode is BeepMode.BEEP for sp in cross)
+
+    # Also verify full _infer_chunk_sync merges cross-boundary spans
+    pcm = _make_nonzero_pcm()
+    engine = HybridTranscriptEngine(device="cpu")
+    engine._en_ready = True
+    engine._vi_ready = True
+    engine._whisper = _FakeWhisper(
+        [
+            (
+                [_make_segment("đù. má", [("đù.", 0.2, 0.5), (" má", 1.1, 1.4)])],
+                _make_info("vi", 0.95),
+            )
+        ]
+    )
+    monkeypatch.setattr(engine, "_score_vi_sync", lambda texts: [0.05] * len(texts))
+    out = engine._infer_chunk_sync(pcm, 0.0, 3.0)
+    assert out.action is ActionType.SOFT_INTERVENTION
+    assert len(out.beep_spans) == 2
+    assert all(sp.mode is BeepMode.BEEP for sp in out.beep_spans)
+
+
+def test_e2_zero_duration_word_timestamp_expanded() -> None:
+    sent = SentenceGroup(
+        text="fuck",
+        start_sec=1.0,
+        end_sec=1.0,
+        words=(WordTimestamp("fuck", 1.0, 1.0),),
+    )
+    spans, _, action = build_beep_spans(
+        [sent],
+        [0.1],
+        LexiconMatcher.default("en"),
+        own_start=0.0,
+        own_end=5.0,
+    )
+    assert action is ActionType.SOFT_INTERVENTION
+    assert len(spans) == 1
+    assert spans[0].start_sec == pytest.approx(1.0)
+    assert spans[0].end_sec == pytest.approx(1.25)
+    assert spans[0].mode is BeepMode.BEEP
+
+
+def test_e3_s4_compound_and_hyphenated_tokens_match() -> None:
+    vi_matcher = LexiconMatcher.default("vi")
+    assert vi_matcher.find_matched_indices(["địt-mẹ"]) == {0}
+    assert vi_matcher.find_matched_indices(["vãi lồn"]) == {0}
+    assert vi_matcher.find_matched_indices(["bình-thường"]) == set()
+
+
+@pytest.mark.asyncio
+async def test_e6_orchestrator_isolates_client_upload_video_id() -> None:
+    from uuid import uuid4
+
+    from childsafe_api.core.config import Settings
+    from childsafe_api.core.security import compute_owner_fingerprint
+    from childsafe_api.domain.models import TranscriptOutput
+    from childsafe_api.schemas.transcript import TranscriptInferRequest
+    from childsafe_api.services.transcript_orchestrator import TranscriptOrchestrator
+
+    seen_video_ids: list[str | None] = []
+
+    class _FakeStore:
+        async def get_tr_cache(self, key: str) -> None:
+            return None
+
+        async def set_tr_cache(self, key: str, payload: dict[str, object], ttl: int) -> None:
+            return None
+
+    class _FakeDemoCache:
+        def has_video(self, video_id: str) -> bool:
+            return False
+
+        def get_transcript_chunk(self, video_id: str, chunk_idx: int) -> None:
+            return None
+
+    class _FakeEngine:
+        is_ready = True
+
+        async def infer_chunk(
+            self,
+            pcm_bytes: bytes,
+            chunk_start_sec: float,
+            chunk_end_sec: float,
+            audio_lang: str | None = None,
+            *,
+            video_id: str | None = None,
+            audio_lang_source: str | None = None,
+        ) -> TranscriptOutput:
+            seen_video_ids.append(video_id)
+            return TranscriptOutput(language="en", action=ActionType.ALLOW, toxic_prob=0.0)
+
+    settings = Settings(server_salt="unit-test-salt-1234567890")
+    orch = TranscriptOrchestrator(
+        state_store=_FakeStore(),
+        transcript_engine=_FakeEngine(),
+        demo_cache=_FakeDemoCache(),
+        settings=settings,
+    )
+    req = TranscriptInferRequest(
+        session_id=uuid4(),
+        source="youtube",
+        video_id="dQw4w9WgXcQ",
+        chunk_start_sec=0.0,
+        chunk_end_sec=8.0,
+    )
+    await orch.infer_transcript(req, "203.0.113.1", predecoded_pcm=b"\x00" * 64)
+    await orch.infer_transcript(req, "203.0.113.2", predecoded_pcm=b"\x00" * 64)
+
+    salt = settings.server_salt.get_secret_value()
+    fp1 = compute_owner_fingerprint("203.0.113.1", salt)
+    fp2 = compute_owner_fingerprint("203.0.113.2", salt)
+    assert seen_video_ids == [f"{fp1}:dQw4w9WgXcQ", f"{fp2}:dQw4w9WgXcQ"]
+    assert seen_video_ids[0] != seen_video_ids[1]
+
+
+def test_e7_chunk_duration_limit_and_pcm_safety(monkeypatch: pytest.MonkeyPatch) -> None:
+    from uuid import uuid4
+
+    from pydantic import ValidationError
+
+    from childsafe_api.schemas.transcript import TranscriptInferRequest
+
+    with pytest.raises(ValidationError, match="<= 20.0 seconds"):
+        TranscriptInferRequest(
+            session_id=uuid4(),
+            source="youtube",
+            video_id="dQw4w9WgXcQ",
+            chunk_start_sec=0.0,
+            chunk_end_sec=20.1,
+        )
+
+    # Odd-length PCM + NaN float must not crash _infer_chunk_sync.
+    engine = HybridTranscriptEngine(device="cpu")
+    engine._en_ready = True
+    engine._whisper = _FakeWhisper(
+        [([_make_segment("hello", [("hello", 0.0, 0.3)])], _make_info("en", 0.9))]
+    )
+    monkeypatch.setattr(engine, "_score_en_sync", lambda texts: [0.05] * len(texts))
+    odd_pcm = _make_nonzero_pcm(num_samples=16) + b"\x01\x02\x03"
+    nan_pcm = struct.pack("<4f", float("nan"), float("inf"), 0.25, -0.25)
+    out_odd = engine._infer_chunk_sync(odd_pcm, 0.0, 2.0)
+    assert out_odd.action is ActionType.ALLOW
+
+    engine._whisper = _FakeWhisper(
+        [([_make_segment("hello", [("hello", 0.0, 0.3)])], _make_info("en", 0.9))]
+    )
+    out_nan = engine._infer_chunk_sync(nan_pcm, 0.0, 2.0)
+    assert out_nan.action is ActionType.ALLOW
+
+
+@pytest.mark.asyncio
+async def test_e9_priority_gpu_lock_aging_and_timeout() -> None:
+    import asyncio
+
+    from childsafe_api.services.gpu_lock import PriorityGPULock
+
+    # 1. Aging promotes starved priority=1 waiter above newer priority=0 waiter.
+    lock = PriorityGPULock(aging_sec=0.03)
+    order: list[str] = []
+    holder_entered = asyncio.Event()
+    release_holder = asyncio.Event()
+
+    async def _holder() -> None:
+        async with lock.acquire(priority=1):
+            holder_entered.set()
+            await release_holder.wait()
+
+    async def _starved() -> None:
+        async with lock.acquire(priority=1):
+            order.append("starved_p1")
+
+    async def _new_av() -> None:
+        async with lock.acquire(priority=0):
+            order.append("new_p0")
+
+    t_holder = asyncio.create_task(_holder())
+    await holder_entered.wait()
+
+    t_starved = asyncio.create_task(_starved())
+    await asyncio.sleep(0.05)  # Exceeds aging_sec=0.03
+    t_new_av = asyncio.create_task(_new_av())
+    await asyncio.sleep(0)
+
+    release_holder.set()
+    await asyncio.gather(t_holder, t_starved, t_new_av)
+    assert order == ["starved_p1", "new_p0"]
+    assert lock.locked is False
+
+    # 2. Timeout raises TimeoutError without deadlocking the lock.
+    holder2_entered = asyncio.Event()
+    release_holder2 = asyncio.Event()
+
+    async def _holder2() -> None:
+        async with lock.acquire(priority=0):
+            holder2_entered.set()
+            await release_holder2.wait()
+
+    t_holder2 = asyncio.create_task(_holder2())
+    await holder2_entered.wait()
+
+    with pytest.raises(TimeoutError):
+        async with lock.acquire(priority=1, timeout=0.03):
+            pass
+
+    release_holder2.set()
+    await t_holder2
+    assert lock.locked is False
+
+    async with lock.acquire(priority=1, timeout=0.1):
+        assert lock.locked is True
+    assert lock.locked is False

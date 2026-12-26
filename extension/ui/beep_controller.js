@@ -105,6 +105,7 @@
 
       this._onTick = this._tick.bind(this);
       this._onStartLoop = this._startLoop.bind(this);
+      this._onSeeked = this._handleSeeked.bind(this);
       this._onStopImmediate = this.stopImmediate.bind(this);
       this._onUserGesture = this._handleUserGesture.bind(this);
       this._onVisibilityChange = this._handleVisibilityChange.bind(this);
@@ -129,6 +130,7 @@
       this._video.addEventListener("playing", this._onStartLoop);
       this._video.addEventListener("pause", this._onStopImmediate);
       this._video.addEventListener("seeking", this._onStopImmediate);
+      this._video.addEventListener("seeked", this._onSeeked);
       this._video.addEventListener("ended", this._onStopImmediate);
 
       this._attachGestureListeners();
@@ -150,6 +152,7 @@
         this._video.removeEventListener("playing", this._onStartLoop);
         this._video.removeEventListener("pause", this._onStopImmediate);
         this._video.removeEventListener("seeking", this._onStopImmediate);
+        this._video.removeEventListener("seeked", this._onSeeked);
         this._video.removeEventListener("ended", this._onStopImmediate);
         this._video = null;
       }
@@ -195,6 +198,15 @@
       }
       this._stopLoop();
       this._startLoop();
+    }
+
+    _handleSeeked() {
+      if (!this._video || this._video.paused || this._video.ended || this._adPaused || this._spans.length === 0) {
+        return;
+      }
+      this._stopLoop();
+      this._attachGestureListeners();
+      this._tick();
     }
 
     setGlobalMode(mode) {

@@ -52,6 +52,8 @@ class TranscriptInferRequest(BaseModel):
             raise ValueError("video_id must match ^[A-Za-z0-9_-]{11}$ for source='youtube'")
         if self.chunk_end_sec <= self.chunk_start_sec:
             raise ValueError("chunk_end_sec must be > chunk_start_sec")
+        if (self.chunk_end_sec - self.chunk_start_sec) > 20.0:
+            raise ValueError("transcript chunk duration must be <= 20.0 seconds")
         return self
 
 
