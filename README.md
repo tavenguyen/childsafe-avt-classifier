@@ -202,15 +202,17 @@ uv run python scripts/local_helper.py --modal-url https://tavenguyen--childsafe-
 
 ### Troubleshooting
 
-| Symptom | Fix |
-|---|---|
-| `ffmpeg` not found | Install via `winget` / `apt` / `brew` above, then restart your terminal and re-run the installer. |
-| Port `8000` already in use | Stop the other process using `8000` (e.g. `local_mock` or another helper instance) and retry. |
-| Helper fails silently on Windows | Open `%LOCALAPPDATA%\ChildSafeAVT\helper.log` to inspect startup errors (auto-rotated at `2 MB`). |
-| Modal cold-start timeout | Container sleeps after `180 s` idle (`~24.1 s` wake time); click **Wake server** in the popup first. |
-| `DEMO_ACCESS_CODE` mismatch | Re-run the installer or manual command with the same access code configured on Modal. |
+Quick check: run `.\scripts\install_helper.ps1 -Status` (Windows) or `./scripts/install_helper.sh --status` (Linux/macOS).
 
-For detailed diagnosis (port conflicts, proxy/VPN, Group Policy, WSL, macOS Apple Silicon, `yt-dlp` updates, and logs), see [docs/local-helper-troubleshooting.md](docs/local-helper-troubleshooting.md) (Vietnamese).
+| Symptom | Quick fix |
+|---|---|
+| `ffmpeg` / `uv` missing | Install via `winget` / `apt` / `brew`, restart terminal, then re-run installer. |
+| Port `8000` already in use | Stop the process occupying `8000` or re-run with `-Port 8080` / `--port 8080`. |
+| Popup not ready / wake timeout | Check helper status; if Modal slept (`180 s` idle), click **Wake server** (`~24 s`). |
+| `DEMO_ACCESS_CODE` mismatch | Re-run installer with `-PromptDemoCode` (Windows) or `--demo-code` (Linux/macOS). |
+| Silent failure on Windows | Inspect `%LOCALAPPDATA%\ChildSafeAVT\helper.log` and `install.log` (never share `helper.env`). |
+
+For full step-by-step fixes (port conflicts, proxy/VPN, Group Policy `.lnk`, console flash, WSL, macOS Apple Silicon, `yt-dlp` updates, and uninstall), see [docs/local-helper-troubleshooting.md](docs/local-helper-troubleshooting.md) (Vietnamese).
 
 ## Documentation (Vietnamese)
 

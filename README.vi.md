@@ -202,15 +202,17 @@ uv run python scripts/local_helper.py --modal-url https://tavenguyen--childsafe-
 
 ### Xử lý sự cố thường gặp
 
-| Triệu chứng | Cách xử lý |
-|---|---|
-| Thiếu `ffmpeg` | Cài bằng `winget` / `apt` / `brew` ở bước 1, mở lại terminal rồi chạy lại installer. |
-| Cổng `8000` đang bận | Tắt tiến trình đang chiếm cổng `8000` (ví dụ `local_mock` hoặc helper khác) rồi thử lại. |
-| Helper lỗi ngầm trên Windows | Mở file `%LOCALAPPDATA%\ChildSafeAVT\helper.log` để xem lỗi khởi động (tự xoay vòng ở `2 MB`). |
-| Modal cold-start timeout | Container ngủ sau `180 s` rảnh (thức dậy mất `~24.1 s`); bấm **Đánh thức server** trong Popup trước. |
-| Lệch `DEMO_ACCESS_CODE` | Chạy lại installer hoặc lệnh thủ công với đúng mã truy cập đã cấu hình trên Modal. |
+Kiểm tra nhanh: chạy `.\scripts\install_helper.ps1 -Status` (Windows) hoặc `./scripts/install_helper.sh --status` (Linux/macOS).
 
-Xem hướng dẫn chi tiết (trùng cổng, proxy/VPN, Group Policy, WSL, macOS Apple Silicon, cập nhật `yt-dlp` và xem log) tại [docs/local-helper-troubleshooting.md](docs/local-helper-troubleshooting.md).
+| Triệu chứng | Xử lý nhanh |
+|---|---|
+| Thiếu `ffmpeg` / `uv` | Cài bằng `winget` / `apt` / `brew`, mở lại terminal rồi chạy lại installer. |
+| Cổng `8000` đang bận | Tắt tiến trình đang chiếm cổng `8000` hoặc đổi sang `-Port 8080` / `--port 8080`. |
+| Popup lỗi / không đánh thức được | Kiểm tra helper đang chạy; nếu Modal đang ngủ (`180 s` rảnh), bấm **Đánh thức server** (`~24 s`). |
+| Lệch `DEMO_ACCESS_CODE` | Chạy lại installer với `-PromptDemoCode` (Windows) hoặc `--demo-code` (Linux/macOS). |
+| Helper lỗi ngầm trên Windows | Xem `%LOCALAPPDATA%\ChildSafeAVT\helper.log` và `install.log` (không gửi `helper.env`). |
+
+Xem hướng dẫn chi tiết từng bước (trùng cổng, proxy/VPN, Group Policy `.lnk`, chớp cửa sổ terminal, WSL, macOS Apple Silicon, cập nhật `yt-dlp` và gỡ cài đặt) tại [docs/local-helper-troubleshooting.md](docs/local-helper-troubleshooting.md).
 
 ## Tài liệu kỹ thuật
 
