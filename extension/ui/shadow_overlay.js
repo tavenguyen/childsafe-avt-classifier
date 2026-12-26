@@ -810,6 +810,13 @@
         parent.appendChild(row);
       };
 
+      const stream =
+        d.kind === "transcript"
+          ? "transcript"
+          : d.kind === "av"
+            ? "av"
+            : (d.kind || "-");
+      addRow(this._hudBodyEl, "stream", stream);
       addRow(this._hudBodyEl, "domain", d.domain ?? "—");
       addRow(this._hudBodyEl, "latency_ms", d.latency_ms !== undefined ? `${d.latency_ms} ms` : "—");
       addRow(this._hudBodyEl, "cache_hit", String(Boolean(d.cache_hit)));

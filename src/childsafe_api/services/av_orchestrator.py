@@ -47,7 +47,7 @@ from childsafe_api.schemas.av import AVInferRequest, AVInferResponse, LabelScore
 from childsafe_api.schemas.prepare import VideoPrepareRequest, VideoPrepareResponse
 from childsafe_api.services.single_flight import SingleFlight
 
-_MAX_DURATION_CEIL_SEC = 43200.0
+_MAX_DURATION_CEIL_SEC = 86400.0
 _DURATION_SLACK_SEC = 5.0
 _MAX_KNOWN_DURATIONS = 10_000
 _AV_VERSION = "av_v3"

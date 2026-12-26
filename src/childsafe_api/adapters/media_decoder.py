@@ -199,6 +199,7 @@ class FfmpegMediaDecoder:
         ffmpeg_bin: str = "ffmpeg",
         dns_resolver: DnsResolver | None = None,
         source_resolver: SourceResolver | None = None,
+        max_concurrent_decodes: int = 4,
     ) -> None:
         self._demo_cache_dir = demo_cache_dir
         self._max_prefetch_bytes = max(1, max_prefetch_bytes)
@@ -206,6 +207,14 @@ class FfmpegMediaDecoder:
         self._ffmpeg_bin = ffmpeg_bin
         self._dns_resolver = dns_resolver
         self._source_resolver = source_resolver
+        self._max_concurrent_decodes = max(1, max_concurrent_decodes)
+        self._decode_sem_state: tuple[asyncio.AbstractEventLoop, asyncio.Semaphore] | None = None
+
+    def _get_decode_sem(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        if self._decode_sem_state is None or self._decode_sem_state[0] is not loop:
+            self._decode_sem_state = (loop, asyncio.Semaphore(self._max_concurrent_decodes))
+        return self._decode_sem_state[1]
 
     def _resolve_inputs(
         self,
@@ -263,37 +272,38 @@ class FfmpegMediaDecoder:
         return b"".join(chunks)
 
     async def _run_ffmpeg(self, cmd: list[str]) -> bytes:
-        # create_subprocess_exec never invokes a shell; cmd is built by build_ffmpeg_cmd.
-        proc = await asyncio.create_subprocess_exec(  # noqa: S603
-            *cmd,
-            start_new_session=(os.name != "nt"),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            async def _collect() -> tuple[bytes, bytes]:
-                stdout_data, stderr_data = await asyncio.gather(
-                    self._read_stdout_capped(proc),
-                    self._read_stderr_capped(proc),
-                )
-                await proc.wait()
-                return stdout_data, stderr_data
-
-            stdout_data, stderr_data = await asyncio.wait_for(
-                _collect(),
-                timeout=self._timeout_sec,
+        async with self._get_decode_sem():
+            # create_subprocess_exec never invokes a shell; cmd is built by build_ffmpeg_cmd.
+            proc = await asyncio.create_subprocess_exec(  # noqa: S603
+                *cmd,
+                start_new_session=(os.name != "nt"),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
             )
-        except TimeoutError as exc:
-            raise AppError(
-                "FFmpeg decoding timed out",
-                error_code="MEDIA_DECODE_TIMEOUT",
-                status_code=504,
-            ) from exc
-        finally:
-            if proc.returncode is None:
-                _kill_process_group(proc)
-                with contextlib.suppress(TimeoutError, OSError, ProcessLookupError):
-                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+            try:
+                async def _collect() -> tuple[bytes, bytes]:
+                    stdout_data, stderr_data = await asyncio.gather(
+                        self._read_stdout_capped(proc),
+                        self._read_stderr_capped(proc),
+                    )
+                    await proc.wait()
+                    return stdout_data, stderr_data
+
+                stdout_data, stderr_data = await asyncio.wait_for(
+                    _collect(),
+                    timeout=self._timeout_sec,
+                )
+            except TimeoutError as exc:
+                raise AppError(
+                    "FFmpeg decoding timed out",
+                    error_code="MEDIA_DECODE_TIMEOUT",
+                    status_code=504,
+                ) from exc
+            finally:
+                if proc.returncode is None:
+                    _kill_process_group(proc)
+                    with contextlib.suppress(TimeoutError, OSError, ProcessLookupError):
+                        await asyncio.wait_for(proc.wait(), timeout=2.0)
 
         if proc.returncode != 0:
             err_lines = stderr_data.decode("utf-8", errors="replace").strip().splitlines()

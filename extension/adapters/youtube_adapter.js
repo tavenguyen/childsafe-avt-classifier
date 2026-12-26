@@ -20,6 +20,7 @@
   const AV_WINDOW_SEC = 2.0;
   const AV_LOOKAHEAD_WINDOWS = 3; // 6.0 s ahead of currentTime
   const MAX_INFLIGHT_AV_WINDOWS = 2;
+  const MAX_VERIFIED_SAFE_WINDOWS = 2_000;
   const TRANSCRIPT_CHUNK_SEC = 8.0;
   const TRANSCRIPT_STRIDE_SEC = 6.0;
   const TRANSCRIPT_OVERLAP_SEC = 2.0;
@@ -1352,6 +1353,13 @@
       if (action !== "HARD_BLOCK") {
         this.completedWindows.add(winIdx);
         if (action === "ALLOW") {
+          if (
+            this.verifiedSafeWindows.size >= MAX_VERIFIED_SAFE_WINDOWS &&
+            !this.verifiedSafeWindows.has(winIdx)
+          ) {
+            const oldest = this.verifiedSafeWindows.values().next().value;
+            this.verifiedSafeWindows.delete(oldest);
+          }
           this.verifiedSafeWindows.add(winIdx);
         }
       }

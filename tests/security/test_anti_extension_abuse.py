@@ -161,7 +161,7 @@ async def test_timestamp_bounds_reject_past_duration_and_43200_cap(tmp_path: Pat
             base_url="http://test",
         ) as client,
     ):
-        # Register known duration = 60.0s -> max allowed = min(65.0, 43200.0) = 65.0
+        # Register known duration = 60.0s -> max allowed = min(65.0, 86400.0) = 65.0
         app.state.av_orchestrator.register_duration("youtube", "mockSafe001", 60.0)
 
         r_over_dur = await client.post(
@@ -182,7 +182,7 @@ async def test_timestamp_bounds_reject_past_duration_and_43200_cap(tmp_path: Pat
                 "session_id": sid,
                 "source": "youtube",
                 "video_id": "mockSafe001",
-                "timestamp_sec": 43201.0,
+                "timestamp_sec": 86401.0,
             },
         )
         assert r_over_max.status_code == 422

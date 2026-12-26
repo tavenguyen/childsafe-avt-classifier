@@ -15,8 +15,8 @@ class BeepSpan(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    start_sec: float = Field(ge=0.0, le=43200.0)
-    end_sec: float = Field(ge=0.0, le=43200.0)
+    start_sec: float = Field(ge=0.0, le=86400.0)
+    end_sec: float = Field(ge=0.0, le=86400.0)
     mode: BeepMode
     word: str = Field(default="[REDACTED]", max_length=64)
 
@@ -35,8 +35,8 @@ class TranscriptInferRequest(BaseModel):
     session_id: UUID
     source: str = Field(default="youtube", min_length=1, max_length=32)
     video_id: str = Field(min_length=1, max_length=64)
-    chunk_start_sec: float = Field(ge=0.0, le=43200.0)
-    chunk_end_sec: float = Field(ge=0.0, le=43200.0)
+    chunk_start_sec: float = Field(ge=0.0, le=86400.0)
+    chunk_end_sec: float = Field(ge=0.0, le=86400.0)
     overlap_sec: float = Field(default=2.0, ge=0.0, le=4.0)
     is_ad: bool = False
     audio_lang: str | None = Field(default=None, max_length=16)

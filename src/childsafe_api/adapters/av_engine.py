@@ -9,13 +9,13 @@ from __future__ import annotations
 import asyncio
 import json
 import math
-import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from childsafe_api.core.errors import AppError
 from childsafe_api.domain.models import (
     AVInferenceOutput,
     DomainType,
@@ -43,10 +43,9 @@ AUDIO_SAMPLE_RATE = 16_000
 BACKBONE_DIM = 768
 EXPECTED_RGB_BYTES = NUM_VIDEOMAE_FRAMES * FRAME_HEIGHT * FRAME_WIDTH * FRAME_CHANNELS
 EXPECTED_FEATURE_BYTES = BACKBONE_DIM * 3 * 2  # 3 * 768 float16 = 4608 bytes
-MAX_WINDOW_IDX = 21_600  # 12h video at 2s/window
+MAX_WINDOW_IDX = 43_200  # 24h video at 2s/window
 SIGLIP_N_CLIP_4_INDICES: tuple[int, ...] = (2, 6, 10, 14)
 DEFAULT_MAX_HISTORY = 8
-_POS_ENC_LOCK = threading.Lock()
 DEFAULT_LABEL_ORDER: tuple[str, ...] = (
     LabelName.VIOLENCE.value,
     LabelName.DISTURBING.value,
@@ -76,7 +75,9 @@ def _apply_positional_encoding_with_offset(
     x: Any,
     start_pos: int,
 ) -> Any:
-    """Add sinusoidal positional encoding starting at `start_pos` instead of 0 (ADR-004)."""
+    """Add sinusoidal positional encoding starting at `start_pos` in O(1) memory (ADR-004)."""
+    import torch
+
     if start_pos < 0:
         raise ValueError(f"start_pos must be >= 0, got {start_pos}")
     if start_pos > MAX_WINDOW_IDX:
@@ -87,13 +88,21 @@ def _apply_positional_encoding_with_offset(
         raise ValueError(
             f"start_pos + seq_len ({needed}) exceeds MAX_WINDOW_IDX ({MAX_WINDOW_IDX})"
         )
-    if needed > int(pos_enc.pe.shape[1]):
-        with _POS_ENC_LOCK:
-            if needed > int(pos_enc.pe.shape[1]):
-                new_len = min(MAX_WINDOW_IDX, max(needed, int(pos_enc.pe.shape[1]) * 2))
-                pos_enc.pe = pos_enc._build_pe(new_len, pos_enc.d_model, device=x.device)
-    pe_slice = pos_enc.pe[:, start_pos:needed, :].to(dtype=x.dtype, device=x.device)
-    return x + pe_slice
+    d_model = int(pos_enc.d_model)
+    position = torch.arange(
+        start_pos,
+        needed,
+        device=x.device,
+        dtype=torch.float32,
+    ).unsqueeze(1)
+    div_term = torch.exp(
+        torch.arange(0, d_model, 2, device=x.device, dtype=torch.float32)
+        * (-math.log(10000.0) / d_model)
+    )
+    pe = torch.zeros(1, seq_len, d_model, device=x.device, dtype=torch.float32)
+    pe[0, :, 0::2] = torch.sin(position * div_term)
+    pe[0, :, 1::2] = torch.cos(position * div_term[: d_model // 2])
+    return x + pe.to(dtype=x.dtype, device=x.device)
 
 
 def _right_pad_tensor(tensor: Any, target_len: int, value: float | bool = 0) -> Any:
@@ -262,6 +271,7 @@ class CausalFusionAVEngine:
         ast_model_id: str = DEFAULT_AST_MODEL_ID,
         ast_revision: str = DEFAULT_AST_REVISION,
         model_version: str = "causal_fusion_v3",
+        max_pending: int = 12,
     ) -> None:
         self._weights_path = Path(weights_path)
         self._model_config_path = Path(model_config_path)
@@ -289,6 +299,15 @@ class CausalFusionAVEngine:
         self._stat_model: Any = None
         self._ast_proc: Any = None
         self._ast: Any = None
+        self._max_pending = max(1, max_pending)
+        self._pending_count = 0
+        self._gpu_sem_state: tuple[asyncio.AbstractEventLoop, asyncio.Semaphore] | None = None
+
+    def _get_gpu_sem(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        if self._gpu_sem_state is None or self._gpu_sem_state[0] is not loop:
+            self._gpu_sem_state = (loop, asyncio.Semaphore(1))
+        return self._gpu_sem_state[1]
 
     @property
     def is_ready(self) -> bool:
@@ -554,5 +573,16 @@ class CausalFusionAVEngine:
         )
 
     async def infer_batch(self, items: list[dict[str, Any]]) -> list[AVInferenceOutput]:
-        """Run inference for a batch of windows off the asyncio event loop."""
-        return await asyncio.to_thread(lambda: [self._infer_single_sync(item) for item in items])
+        """Run serialized inference for a batch of windows off the asyncio event loop."""
+        if self._pending_count >= self._max_pending:
+            raise AppError(
+                "Server is busy, please retry shortly",
+                error_code="SERVER_BUSY",
+                status_code=503,
+            )
+        self._pending_count += 1
+        try:
+            async with self._get_gpu_sem():
+                return await asyncio.to_thread(lambda: [self._infer_single_sync(item) for item in items])
+        finally:
+            self._pending_count -= 1

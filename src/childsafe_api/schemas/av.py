@@ -28,7 +28,7 @@ class AVInferRequest(BaseModel):
     session_id: UUID
     source: str = Field(default="youtube", min_length=1, max_length=32)
     video_id: str = Field(min_length=1, max_length=64)
-    timestamp_sec: float = Field(ge=0.0, le=43200.0)
+    timestamp_sec: float = Field(ge=0.0, le=86400.0)
     window_sec: float = Field(default=2.0)
     priority: PriorityType = PriorityType.NORMAL
     is_seek: bool = False

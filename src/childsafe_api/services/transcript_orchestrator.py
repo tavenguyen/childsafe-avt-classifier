@@ -53,7 +53,7 @@ class TranscriptOrchestrator:
         settings: Settings,
         single_flight: SingleFlight | None = None,
         media_decoder: MediaDecoder | None = None,
-        concurrency_limit: int = 2,
+        concurrency_limit: int = 1,
     ) -> None:
         self._state_store = state_store
         self._transcript_engine = transcript_engine

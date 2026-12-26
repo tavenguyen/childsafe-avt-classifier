@@ -80,11 +80,18 @@ _LOCAL_BUF_MAX_VIDEO_BYTES = 32 * 1024 * 1024  # 32 MB (split-only video)
 _LOCAL_BUF_MAX_AUDIO_BYTES = 13 * 1024 * 1024  # 13 MB (split-only audio)
 _LOCAL_BUF_MAX_BYTES_PER_SEC = 512 * 1024  # 512 KB/s (~4.1 Mbps) avoids Wi-Fi bufferbloat
 _LOCAL_BUF_SKIPPED_MAX_ENTRIES = 64
+_HLS_PREFER_MIN_DURATION_SEC = 1200.0  # 20 min
+_FULL_BUF_SKIP_MIN_DURATION_SEC = 900.0  # 15 min
+_ULTRA_LONG_DURATION_SEC = 10800.0  # 3 h
 _ROLLING_SEG_STEP_SEC = 30.0
 _ROLLING_SEG_DURATION_SEC = 32.0
-_ROLLING_SEG_PREFETCH_OFFSET_SEC = 16.0
+_ROLLING_SEG_PREFETCH_OFFSET_SEC = 10.0
 _ROLLING_SEG_MAX_ENTRIES = 3
 _ROLLING_SEG_MAX_BYTES = 8 * 1024 * 1024  # 8 MB cap per rolling segment
+_ULTRA_LONG_SEG_STEP_SEC = 60.0
+_ULTRA_LONG_SEG_DURATION_SEC = 62.0
+_ULTRA_LONG_SEG_PREFETCH_OFFSET_SEC = 25.0
+_ULTRA_LONG_SEG_MAX_BYTES = 12 * 1024 * 1024  # 12 MB cap per ultra-long segment
 _ORPHAN_TEMP_PREFIXES = ("childsafe_buf_", "childsafe_av_", "childsafe_tr_", "childsafe_seg_")
 _ORPHAN_TEMP_MAX_AGE_SEC = 1800.0  # 30 minutes
 _READYZ_CACHE_TTL_SEC = 10.0
@@ -96,7 +103,7 @@ _SCENE_THUMB_BYTES = _SCENE_THUMB_SIZE * _SCENE_THUMB_SIZE
 _SCENE_VISUAL_DIFF_THRESHOLD = 3.0
 _SCENE_AUDIO_PEAK_THRESHOLD = 0.15
 _SCENE_MAX_SAFE_PROB = 0.05
-_SCENE_MAX_CONSECUTIVE_SKIPS = 2
+_SCENE_MAX_CONSECUTIVE_SKIPS = 4
 _BLOCKLIST_RELATIVE_PATH = (
     Path("src") / "childsafe_api" / "assets" / "blocklist_longtail.txt"
 )
@@ -531,6 +538,48 @@ def _parse_host_header(raw_host: str) -> str:
     return value.split(":", 1)[0]
 
 
+def _segment_params(duration_sec: float | None) -> tuple[float, float, float, int]:
+    """Return (step_sec, seg_duration_sec, prefetch_offset_sec, max_bytes)."""
+    if duration_sec is not None and duration_sec >= _ULTRA_LONG_DURATION_SEC:
+        return (
+            _ULTRA_LONG_SEG_STEP_SEC,
+            _ULTRA_LONG_SEG_DURATION_SEC,
+            _ULTRA_LONG_SEG_PREFETCH_OFFSET_SEC,
+            _ULTRA_LONG_SEG_MAX_BYTES,
+        )
+    return (
+        _ROLLING_SEG_STEP_SEC,
+        _ROLLING_SEG_DURATION_SEC,
+        _ROLLING_SEG_PREFETCH_OFFSET_SEC,
+        _ROLLING_SEG_MAX_BYTES,
+    )
+
+
+def _remote_ffmpeg_security_args(
+    video_url: str,
+    audio_url: str | None = None,
+) -> list[str]:
+    """Return hardened ffmpeg protocol/TLS/timeout flags for remote HTTPS or HLS inputs."""
+    is_hls = _is_hls_url(video_url) or (audio_url is not None and _is_hls_url(audio_url))
+    if is_hls:
+        return [
+            "-protocol_whitelist",
+            "https,tls,tcp,crypto,data",
+            "-tls_verify",
+            "1",
+            "-rw_timeout",
+            "10000000",
+        ]
+    return [
+        "-protocol_whitelist",
+        "https,tls,tcp",
+        "-tls_verify",
+        "1",
+        "-reconnect",
+        "0",
+    ]
+
+
 def build_av_chunk_ffmpeg_cmd(
     video_url: str,
     start_sec: float,
@@ -557,16 +606,7 @@ def build_av_chunk_ffmpeg_cmd(
     if is_local:
         cmd.extend(["-protocol_whitelist", "file"])
     else:
-        cmd.extend(
-            [
-                "-protocol_whitelist",
-                "https,tls,tcp",
-                "-tls_verify",
-                "1",
-                "-reconnect",
-                "0",
-            ]
-        )
+        cmd.extend(_remote_ffmpeg_security_args(video_url, audio_url))
         if ua:
             cmd.extend(["-user_agent", ua])
     cmd.extend(["-ss", f"{safe_start:.3f}", "-i", video_url])
@@ -685,12 +725,7 @@ def build_rolling_segment_ffmpeg_cmd(
         "-hide_banner",
         "-loglevel",
         "error",
-        "-protocol_whitelist",
-        "https,tls,tcp",
-        "-tls_verify",
-        "1",
-        "-reconnect",
-        "0",
+        *_remote_ffmpeg_security_args(video_url, audio_url),
     ]
     if ua:
         cmd.extend(["-user_agent", ua])
@@ -985,6 +1020,28 @@ def _is_hls_or_manifest_url(url: str) -> bool:
     path_lower = parsed.path.lower()
     query_lower = parsed.query.lower()
     return ".m3u8" in path_lower or ".m3u8" in query_lower
+
+
+def _is_hls_url(url: str) -> bool:
+    """Return True when URL points to an HLS playlist or manifest host."""
+    return _is_hls_or_manifest_url(url)
+
+
+def _is_hls_audio_format(fmt: dict[str, Any]) -> bool:
+    """Return True when fmt is an HLS audio-only track (including multi-track 233/234)."""
+    proto = str(fmt.get("protocol") or "").strip().lower()
+    if proto not in ("m3u8", "m3u8_native"):
+        return False
+    if fmt.get("vcodec") not in (None, "none"):
+        return False
+    acodec = fmt.get("acodec")
+    audio_ext = fmt.get("audio_ext")
+    fmt_id = str(fmt.get("format_id") or "")
+    return (
+        acodec not in (None, "none")
+        or audio_ext not in (None, "none")
+        or fmt_id.startswith(("233", "234"))
+    )
 
 
 def _sanitize_user_agent(raw: object) -> str | None:
@@ -1494,7 +1551,9 @@ def _is_usable_format(fmt: Any) -> bool:
         return False
     if str(fmt.get("ext") or "").lower() == "mhtml":
         return False
-    return not (fmt.get("vcodec") == "none" and fmt.get("acodec") in (None, "none"))
+    if fmt.get("vcodec") == "none" and fmt.get("acodec") in (None, "none"):
+        return _is_hls_audio_format(fmt)
+    return True
 
 
 def _protocol_rank(fmt: dict[str, Any]) -> int:
@@ -1574,6 +1633,26 @@ def _extract_format_user_agent(
     return None
 
 
+def _hls_audio_sort_key(fmt: dict[str, Any]) -> tuple[int, int, int, int, float]:
+    """Sort key for HLS audio-only candidates (lower is better)."""
+    note = str(fmt.get("format_note") or "").lower()
+    is_dubbed = 1 if "dubbed" in note else 0
+    is_not_primary = 0 if ("default" in note or "original" in note) else 1
+    is_drc = 1 if str(fmt.get("format_id") or "").lower().endswith("-drc") else 0
+    raw_lang_pref = fmt.get("language_preference")
+    try:
+        lang_pref = int(raw_lang_pref) if raw_lang_pref is not None else 0
+    except (TypeError, ValueError):
+        lang_pref = 0
+    raw_abr = fmt.get("abr")
+    try:
+        abr = float(raw_abr) if raw_abr is not None else 0.0
+    except (TypeError, ValueError):
+        abr = 0.0
+    abr_score = abs(abr - 128.0) if abr > 192.0 else -abr
+    return (is_dubbed, is_not_primary, is_drc, -lang_pref, abr_score)
+
+
 def _extract_stream_selection_from_info(
     info: dict[str, Any],
     *,
@@ -1591,6 +1670,52 @@ def _extract_stream_selection_from_info(
         for fmt in entries:
             if _is_usable_format(fmt):
                 all_usable.append(fmt)
+
+    duration_raw = info.get("duration")
+    is_long = (
+        isinstance(duration_raw, (int, float))
+        and not isinstance(duration_raw, bool)
+        and duration_raw >= _HLS_PREFER_MIN_DURATION_SEC
+    )
+    if is_long:
+        hls_video_candidates = [
+            f
+            for f in all_usable
+            if str(f.get("protocol") or "").strip().lower() in ("m3u8", "m3u8_native")
+            and f.get("vcodec") not in (None, "none")
+            and _min_video_dim(f) <= 360
+        ]
+        if hls_video_candidates:
+            best_hls_video = min(
+                hls_video_candidates,
+                key=lambda f: (_video_codec_rank(f), -_min_video_dim(f)),
+            )
+            hls_audio_candidates = [f for f in all_usable if _is_hls_audio_format(f)]
+            best_hls_audio: dict[str, Any] | None = None
+            if hls_audio_candidates:
+                best_hls_audio = min(hls_audio_candidates, key=_hls_audio_sort_key)
+            else:
+                direct_audio_candidates = [
+                    f
+                    for f in all_usable
+                    if f.get("acodec") not in (None, "none")
+                    and f.get("vcodec") in (None, "none")
+                    and _protocol_rank(f) == 0
+                ]
+                if direct_audio_candidates:
+                    best_hls_audio = min(direct_audio_candidates, key=_audio_sort_key)
+            hls_video_url = validate_media_stream_url(
+                str(best_hls_video["url"]), resolver=dns_resolver
+            )
+            hls_audio_url = (
+                validate_media_stream_url(
+                    str(best_hls_audio["url"]), resolver=dns_resolver
+                )
+                if best_hls_audio is not None
+                else hls_video_url
+            )
+            hls_ua = _extract_format_user_agent((best_hls_video, best_hls_audio), info)
+            return hls_video_url, hls_audio_url, hls_ua
 
     muxed_candidates = [
         f
@@ -1640,9 +1765,12 @@ def _extract_stream_selection_from_info(
     audio_candidates = [
         f
         for f in all_usable
-        if f.get("acodec") not in (None, "none")
-        and f.get("vcodec") in (None, "none")
-        and _protocol_rank(f) <= 1
+        if (
+            f.get("acodec") not in (None, "none")
+            and f.get("vcodec") in (None, "none")
+            and _protocol_rank(f) <= 1
+        )
+        or _is_hls_audio_format(f)
     ]
     if audio_candidates:
         best_audio_fmt = min(audio_candidates, key=_audio_sort_key)
@@ -1744,6 +1872,7 @@ async def _run_ffmpeg_to_file(
     max_bytes: int,
     timeout_sec: float,
     proc_registry: set[asyncio.subprocess.Process] | None = None,
+    raise_on_error: bool = False,
 ) -> bool:
     """Execute ffmpeg argv safely (no shell) into out_path; return True if size is valid."""
     proc = await asyncio.create_subprocess_exec(
@@ -1782,6 +1911,8 @@ async def _run_ffmpeg_to_file(
                 else f"ffmpeg failed (exit={proc.returncode})"
             )
         logger.debug("Rolling segment ffmpeg failed: %s", msg)
+        if raise_on_error:
+            raise RuntimeError(msg)
         return False
 
     try:
@@ -2070,6 +2201,11 @@ def create_helper_app(
             return
         if stream is None or not stream.video_url:
             return
+        if (
+            stream.duration_sec is not None
+            and stream.duration_sec >= _FULL_BUF_SKIP_MIN_DURATION_SEC
+        ):
+            return
         if local_buffer.get(video_id) is not None or video_id in skipped_buffer_videos:
             return
 
@@ -2118,66 +2254,103 @@ def create_helper_app(
         if seg_idx < 0:
             return None
 
-        seg_start = seg_idx * _ROLLING_SEG_STEP_SEC
+        step_sec, seg_duration_sec, _prefetch_offset_sec, seg_max_bytes = _segment_params(
+            stream.duration_sec
+        )
+        seg_start = seg_idx * step_sec
         part_path = rolling_segments.directory / f"{vid}_{seg_idx}.mp4.part"
         final_path = rolling_segments.directory / f"{vid}_{seg_idx}.mp4"
         seg_timeout = max(ffmpeg_timeout_sec * 2.0, 45.0)
         proc_registry = active_bg_procs.setdefault(vid, set())
 
-        try:
-            safe_video_url = validate_media_stream_url(
-                stream.video_url, resolver=dns_resolver
-            )
-            safe_audio_url = (
-                validate_media_stream_url(stream.audio_url, resolver=dns_resolver)
-                if stream.audio_url and stream.audio_url != stream.video_url
-                else None
-            )
-        except UnsafeUrlError:
-            return None
-
-        cmd = build_rolling_segment_ffmpeg_cmd(
-            safe_video_url,
-            seg_start,
-            part_path,
-            duration_sec=_ROLLING_SEG_DURATION_SEC,
-            audio_url=safe_audio_url,
-            user_agent=stream.user_agent,
-        )
-        try:
-            async with seg_sem:
-                if local_buffer.get_pair(vid) is not None:
-                    return None
-                cached_again = rolling_segments.get(vid, seg_idx)
-                if cached_again is not None:
-                    return cached_again
-                ok = await _run_ffmpeg_to_file(
-                    cmd,
-                    part_path,
-                    max_bytes=_ROLLING_SEG_MAX_BYTES,
-                    timeout_sec=seg_timeout,
-                    proc_registry=proc_registry,
+        cur_stream = stream
+        for attempt in range(2):
+            if not cur_stream.video_url:
+                return None
+            try:
+                safe_video_url = validate_media_stream_url(
+                    cur_stream.video_url, resolver=dns_resolver
                 )
-                if not ok:
-                    with contextlib.suppress(OSError):
-                        part_path.unlink(missing_ok=True)
-                    return None
-                os.replace(part_path, final_path)
-                return rolling_segments.put(vid, seg_idx, final_path)
-        except asyncio.CancelledError:
-            with contextlib.suppress(OSError):
-                part_path.unlink(missing_ok=True)
-            raise
-        except (TimeoutError, FileNotFoundError, OSError, RuntimeError, ValueError) as exc:
-            logger.debug(
-                "Rolling segment prefetch failed for video_id=%s seg=%d (%s)",
-                vid,
-                seg_idx,
-                type(exc).__name__,
+                safe_audio_url = (
+                    validate_media_stream_url(cur_stream.audio_url, resolver=dns_resolver)
+                    if cur_stream.audio_url and cur_stream.audio_url != cur_stream.video_url
+                    else None
+                )
+            except UnsafeUrlError:
+                return None
+
+            cmd = build_rolling_segment_ffmpeg_cmd(
+                safe_video_url,
+                seg_start,
+                part_path,
+                duration_sec=seg_duration_sec,
+                audio_url=safe_audio_url,
+                user_agent=cur_stream.user_agent,
             )
-            with contextlib.suppress(OSError):
-                part_path.unlink(missing_ok=True)
-            return None
+            try:
+                async with seg_sem:
+                    if local_buffer.get_pair(vid) is not None:
+                        return None
+                    cached_again = rolling_segments.get(vid, seg_idx)
+                    if cached_again is not None:
+                        return cached_again
+                    ok = await _run_ffmpeg_to_file(
+                        cmd,
+                        part_path,
+                        max_bytes=seg_max_bytes,
+                        timeout_sec=seg_timeout,
+                        proc_registry=proc_registry,
+                        raise_on_error=True,
+                    )
+                    if not ok:
+                        with contextlib.suppress(OSError):
+                            part_path.unlink(missing_ok=True)
+                        return None
+                    os.replace(part_path, final_path)
+                    return rolling_segments.put(vid, seg_idx, final_path)
+            except asyncio.CancelledError:
+                with contextlib.suppress(OSError):
+                    part_path.unlink(missing_ok=True)
+                raise
+            except RuntimeError as exc:
+                with contextlib.suppress(OSError):
+                    part_path.unlink(missing_ok=True)
+                if attempt == 0 and _is_url_expired_error(str(exc)):
+                    logger.info(
+                        "Rolling segment ffmpeg hit expired stream URL for video_id=%s seg=%d; refreshing once",
+                        vid,
+                        seg_idx,
+                    )
+                    cache.clear(video_id=vid)
+                    try:
+                        cur_stream = await _resolve_stream(vid, force_refresh=True)
+                    except Exception as refresh_exc:  # noqa: BLE001
+                        logger.debug(
+                            "Rolling segment URL refresh failed for video_id=%s seg=%d (%s)",
+                            vid,
+                            seg_idx,
+                            type(refresh_exc).__name__,
+                        )
+                        return None
+                    continue
+                logger.debug(
+                    "Rolling segment prefetch failed for video_id=%s seg=%d (%s)",
+                    vid,
+                    seg_idx,
+                    type(exc).__name__,
+                )
+                return None
+            except (TimeoutError, FileNotFoundError, OSError, ValueError) as exc:
+                logger.debug(
+                    "Rolling segment prefetch failed for video_id=%s seg=%d (%s)",
+                    vid,
+                    seg_idx,
+                    type(exc).__name__,
+                )
+                with contextlib.suppress(OSError):
+                    part_path.unlink(missing_ok=True)
+                return None
+        return None
 
     def _schedule_segment_prefetch(
         video_id: str,
@@ -2455,6 +2628,12 @@ def create_helper_app(
             )
             return JSONResponse(content=resp_model.model_dump())
 
+        if (
+            stream.duration_sec is not None
+            and stream.duration_sec >= _FULL_BUF_SKIP_MIN_DURATION_SEC
+        ) or req.video_id in skipped_buffer_videos:
+            _schedule_segment_prefetch(req.video_id, 0, stream)
+
         resp_model = VideoPrepareResponse(
             status="ready",
             verdict=VerdictType.UNKNOWN,
@@ -2510,14 +2689,16 @@ def create_helper_app(
             local_audio = local_pair[1] if local_pair is not None else None
             local_start = req.timestamp_sec
             if local_pair is None and req.source == "youtube":
-                seg_idx = int(req.timestamp_sec // _ROLLING_SEG_STEP_SEC)
+                seg_stream_lookup = cache.get(req.video_id)
+                seg_step, _seg_dur, _seg_offset, _seg_max = _segment_params(
+                    seg_stream_lookup.duration_sec if seg_stream_lookup is not None else None
+                )
+                seg_idx = int(req.timestamp_sec // seg_step)
                 seg_path = rolling_segments.get(req.video_id, seg_idx)
                 if seg_path is not None:
                     local_path = seg_path
                     local_audio = None
-                    local_start = max(
-                        0.0, req.timestamp_sec - seg_idx * _ROLLING_SEG_STEP_SEC
-                    )
+                    local_start = max(0.0, req.timestamp_sec - seg_idx * seg_step)
             if local_path is not None:
                 is_static_eligible = (
                     not req.is_ad
@@ -2788,11 +2969,14 @@ def create_helper_app(
                         and seg_stream.video_url is not None
                         and local_buffer.get_pair(req.video_id) is None
                     ):
-                        cur_seg_idx = int(req.timestamp_sec // _ROLLING_SEG_STEP_SEC)
-                        seg_start = cur_seg_idx * _ROLLING_SEG_STEP_SEC
-                        if is_high_priority_av:
+                        seg_step, _seg_dur, seg_offset, _seg_max = _segment_params(
+                            seg_stream.duration_sec
+                        )
+                        cur_seg_idx = int(req.timestamp_sec // seg_step)
+                        seg_start = cur_seg_idx * seg_step
+                        if rolling_segments.get(req.video_id, cur_seg_idx) is None:
                             _schedule_segment_prefetch(req.video_id, cur_seg_idx, seg_stream)
-                        if req.timestamp_sec - seg_start >= _ROLLING_SEG_PREFETCH_OFFSET_SEC:
+                        if req.timestamp_sec - seg_start >= seg_offset:
                             _schedule_segment_prefetch(req.video_id, cur_seg_idx + 1, seg_stream)
                 return _httpx_response_payload(resp)
             except httpx.HTTPError:
@@ -2844,9 +3028,13 @@ def create_helper_app(
             local_start = req.chunk_start_sec
             local_end = req.chunk_end_sec
             if local_pair is None and req.source == "youtube":
-                seg_idx = int(req.chunk_start_sec // _ROLLING_SEG_STEP_SEC)
-                seg_start = seg_idx * _ROLLING_SEG_STEP_SEC
-                seg_end = seg_start + _ROLLING_SEG_DURATION_SEC
+                seg_stream_lookup = cache.get(req.video_id)
+                seg_step, seg_dur, _seg_offset, _seg_max = _segment_params(
+                    seg_stream_lookup.duration_sec if seg_stream_lookup is not None else None
+                )
+                seg_idx = int(req.chunk_start_sec // seg_step)
+                seg_start = seg_idx * seg_step
+                seg_end = seg_start + seg_dur
                 seg_path = rolling_segments.get(req.video_id, seg_idx)
                 if seg_path is not None and req.chunk_end_sec <= seg_end:
                     local_path = seg_path
