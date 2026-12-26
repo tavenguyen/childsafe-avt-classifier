@@ -7,7 +7,11 @@ import time
 from typing import Any
 
 from childsafe_api.core.config import Settings
-from childsafe_api.core.errors import DemoOnlyRestrictedError, TranscriptWarmingUpError
+from childsafe_api.core.errors import (
+    AppError,
+    DemoOnlyRestrictedError,
+    TranscriptWarmingUpError,
+)
 from childsafe_api.core.security import compute_owner_fingerprint
 from childsafe_api.domain.models import ActionType, BeepMode, BeepSpanDomain
 from childsafe_api.domain.protocols import DemoCache, MediaDecoder, StateStore, TranscriptEngine
@@ -150,15 +154,22 @@ class TranscriptOrchestrator:
             engine_video_id = f"{owner_fp}:{req.video_id}" if is_client_upload else req.video_id
             async with self._semaphore:
                 if self._gpu_lock is not None:
-                    async with self._gpu_lock.acquire(priority=1, timeout=15.0):
-                        output = await self._transcript_engine.infer_chunk(
-                            pcm_bytes,
-                            req.chunk_start_sec,
-                            req.chunk_end_sec,
-                            audio_lang=req.audio_lang,
-                            audio_lang_source=audio_lang_source,
-                            video_id=engine_video_id,
-                        )
+                    try:
+                        async with self._gpu_lock.acquire(priority=1, timeout=15.0):
+                            output = await self._transcript_engine.infer_chunk(
+                                pcm_bytes,
+                                req.chunk_start_sec,
+                                req.chunk_end_sec,
+                                audio_lang=req.audio_lang,
+                                audio_lang_source=audio_lang_source,
+                                video_id=engine_video_id,
+                            )
+                    except TimeoutError as exc:
+                        raise AppError(
+                            "Transcript GPU queue is busy; retry shortly",
+                            error_code="TRANSCRIPT_BUSY",
+                            status_code=503,
+                        ) from exc
                 else:
                     output = await self._transcript_engine.infer_chunk(
                         pcm_bytes,
