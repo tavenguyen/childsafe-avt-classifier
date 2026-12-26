@@ -708,18 +708,45 @@ def test_sticky_language_cache_consensus_reset_and_thread_safety(
                 [_make_segment("hôm nay trời đẹp", [("hôm", 0.1, 0.3), (" nay", 0.3, 0.5), (" trời", 0.5, 0.7), (" đẹp", 0.7, 0.9)])],
                 _make_info("vi", 0.88),
             ),
-            # Chunk 5: receives sticky language="vi", returns low avg_logprob=-1.35 -> resets sticky
+            # Chunk 5: sticky "vi" with avg_logprob=-1.95 and >=6 words -> streak=1, NOT reset yet
             (
                 [
                     _make_segment(
-                        "nhiễu quá rồi",
-                        [("nhiễu", 0.1, 0.3), (" quá", 0.3, 0.6), (" rồi", 0.6, 0.9)],
-                        avg_logprob=-1.35,
+                        "nhiễu quá rồi không nghe rõ nữa",
+                        [
+                            ("nhiễu", 0.1, 0.2),
+                            (" quá", 0.2, 0.3),
+                            (" rồi", 0.3, 0.4),
+                            (" không", 0.4, 0.5),
+                            (" nghe", 0.5, 0.6),
+                            (" rõ", 0.6, 0.7),
+                            (" nữa", 0.7, 0.8),
+                        ],
+                        avg_logprob=-1.95,
                     )
                 ],
                 _make_info("vi", 0.99),
             ),
-            # Chunk 6: sticky was reset -> language=None
+            # Chunk 6: 2nd consecutive low-logprob (>=6 words) -> resets sticky
+            (
+                [
+                    _make_segment(
+                        "vẫn nhiễu quá rồi không nghe được",
+                        [
+                            ("vẫn", 0.1, 0.2),
+                            (" nhiễu", 0.2, 0.3),
+                            (" quá", 0.3, 0.4),
+                            (" rồi", 0.4, 0.5),
+                            (" không", 0.5, 0.6),
+                            (" nghe", 0.6, 0.7),
+                            (" được", 0.7, 0.8),
+                        ],
+                        avg_logprob=-1.95,
+                    )
+                ],
+                _make_info("vi", 0.99),
+            ),
+            # Chunk 7: sticky was reset -> language=None
             (
                 [_make_segment("hello again", [("hello", 0.1, 0.4), (" again", 0.4, 0.8)])],
                 _make_info("en", 0.90),
@@ -735,10 +762,10 @@ def test_sticky_language_cache_consensus_reset_and_thread_safety(
     monkeypatch.setattr(engine, "_score_vi_sync", lambda texts: [0.05] * len(texts))
 
     vid = "vid-sticky-1"
-    for idx in range(6):
+    for idx in range(7):
         engine._infer_chunk_sync(pcm, float(idx * 2), float(idx * 2 + 2), video_id=vid)
 
-    assert [c["language"] for c in whisper.calls] == [None, None, None, None, "vi", None]
+    assert [c["language"] for c in whisper.calls] == [None, None, None, None, "vi", "vi", None]
     for call in whisper.calls:
         assert call["beam_size"] == 1
         assert call["best_of"] == 1
@@ -837,4 +864,148 @@ def test_verify_label_order_sanity_and_tr_version() -> None:
     with pytest.raises(RuntimeError, match="Label order sanity check failed"):
         verify_label_order_sanity([0.9], [0.1])
 
-    assert _TR_VERSION == "tr_v2"
+    assert _TR_VERSION == "tr_v3"
+
+
+def test_split_words_into_sentences_punctuation_and_max_words() -> None:
+    punct_words = [
+        WordTimestamp("Hello.", 0.0, 0.2),
+        WordTimestamp("Wait!", 0.3, 0.5),
+        WordTimestamp("Really?", 0.6, 0.8),
+        WordTimestamp("Yes", 0.9, 1.1),
+    ]
+    punct_groups = split_words_into_sentences(punct_words, gap_sec=0.5)
+    assert [g.text for g in punct_groups] == ["Hello.", "Wait!", "Really?", "Yes"]
+
+    # 30-word rapid-fire monologue with zero silence gap -> split into 12, 12, 6
+    rapid_words = [
+        WordTimestamp(f"w{i}", round(i * 0.1, 2), round((i + 1) * 0.1, 2)) for i in range(30)
+    ]
+    rapid_groups = split_words_into_sentences(rapid_words, gap_sec=0.5, max_words=12)
+    assert [len(g.words) for g in rapid_groups] == [12, 12, 6]
+
+
+def test_build_beep_spans_strict_bypass_vs_contextual_terms() -> None:
+    vi_matcher = LexiconMatcher.default("vi")
+    sent_strict = SentenceGroup(
+        text="fuck vãi cả lồn",
+        start_sec=0.0,
+        end_sec=2.0,
+        words=(
+            WordTimestamp("fuck", 0.0, 0.4),
+            WordTimestamp(" vãi", 0.5, 0.9),
+            WordTimestamp(" cả", 0.9, 1.2),
+            WordTimestamp(" lồn", 1.2, 1.7),
+        ),
+    )
+    spans_s, _, action_s = build_beep_spans(
+        [sent_strict],
+        [0.05],
+        vi_matcher,
+        own_start=0.0,
+        own_end=5.0,
+    )
+    assert action_s is ActionType.SOFT_INTERVENTION
+    assert len(spans_s) == 4
+    assert all(sp.mode is BeepMode.BEEP for sp in spans_s)
+
+    # Contextual terms like "vãi" / "ngu" stay unflagged when toxic_prob < beep threshold.
+    sent_ctx = SentenceGroup(
+        text="vãi thật ngu quá",
+        start_sec=0.0,
+        end_sec=2.0,
+        words=(
+            WordTimestamp("vãi", 0.0, 0.4),
+            WordTimestamp(" thật", 0.4, 0.8),
+            WordTimestamp(" ngu", 0.9, 1.3),
+            WordTimestamp(" quá", 1.3, 1.7),
+        ),
+    )
+    spans_c, _, action_c = build_beep_spans(
+        [sent_ctx],
+        [0.10],
+        vi_matcher,
+        own_start=0.0,
+        own_end=5.0,
+    )
+    assert action_c is ActionType.ALLOW
+    assert spans_c == ()
+
+
+def test_filter_hallucinated_segments_keeps_profane_rap_chorus() -> None:
+    segments = [
+        TranscriptSegment(
+            text="địt mẹ địt mẹ địt mẹ địt mẹ địt mẹ",
+            start_sec=0.0,
+            end_sec=3.0,
+            no_speech_prob=0.1,
+        ),
+        TranscriptSegment(
+            text="la la la la la la la la la la",
+            start_sec=3.0,
+            end_sec=6.0,
+            no_speech_prob=0.1,
+        ),
+    ]
+    kept = filter_hallucinated_segments(segments)
+    assert [s.text for s in kept] == ["địt mẹ địt mẹ địt mẹ địt mẹ địt mẹ"]
+
+
+def test_metadata_lang_hint_escape_hatch() -> None:
+    engine = HybridTranscriptEngine(device="cpu", whisper_auto_detect_lang=True)
+    vid = "vid-meta-1"
+
+    # < 6 words MUST NEVER reject a metadata hint even with very low avg_logprob.
+    for _ in range(5):
+        triggered = engine._update_lang_escape_hatch(
+            vid,
+            mean_logprob=-3.5,
+            word_count=5,
+            sticky_lang=None,
+            hint_allowed=True,
+            audio_lang_source="metadata",
+            normalized_lang="vi",
+        )
+        assert triggered is False
+        assert not engine._is_hint_rejected(vid, "vi")
+
+    # 3 consecutive chunks with >= 6 words and avg_logprob < -2.0 reject the metadata hint.
+    assert (
+        engine._update_lang_escape_hatch(
+            vid,
+            mean_logprob=-2.1,
+            word_count=6,
+            sticky_lang=None,
+            hint_allowed=True,
+            audio_lang_source="metadata",
+            normalized_lang="vi",
+        )
+        is False
+    )
+    assert (
+        engine._update_lang_escape_hatch(
+            vid,
+            mean_logprob=-2.2,
+            word_count=8,
+            sticky_lang=None,
+            hint_allowed=True,
+            audio_lang_source="metadata",
+            normalized_lang="vi",
+        )
+        is False
+    )
+    assert not engine._is_hint_rejected(vid, "vi")
+
+    assert (
+        engine._update_lang_escape_hatch(
+            vid,
+            mean_logprob=-2.5,
+            word_count=6,
+            sticky_lang=None,
+            hint_allowed=True,
+            audio_lang_source="metadata",
+            normalized_lang="vi",
+        )
+        is True
+    )
+    assert engine._is_hint_rejected(vid, "vi")

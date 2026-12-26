@@ -128,6 +128,19 @@ _TR_BUCKET_SEC = 6.0
 _REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
 _STREAM_CHUNK_BYTES = 64 * 1024  # 64 KB
 _YOUTUBE_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+_TRUSTED_LANG_SKIP = frozenset({"und", "zxx", "mul", "unknown", ""})
+# Strictly Vietnamese-specific letters & tone-combined vowels (excludes FR/DE/ES like é, ü, ñ).
+_VI_UNIQUE_CHAR_RE = re.compile(
+    r"[ăâđêôơưĂÂĐÊÔƠƯ"
+    r"ạảãấầẩẫậắằẳẵặẹẻẽếềểễệịỉĩọỏõốồổỗộớờởỡợụủũứừửữựỳỵỷỹ"
+    r"ẠẢÃẤẦẨẪẬẮẰẲẴẶẸẺẼẾỀỂỄỆỊỈĨỌỎÕỐỒỔỖỘỚỜỞỠỢỤỦŨỨỪỬỮỰỲỴỶỸ]"
+)
+_ALLOWED_LANG_CODES = frozenset({
+    "ar", "bn", "cs", "da", "de", "el", "en", "es", "fa", "fi",
+    "fr", "he", "hi", "hu", "id", "it", "ja", "ko", "ms", "nl",
+    "no", "pl", "pt", "ro", "ru", "sv", "ta", "te", "th", "tl",
+    "tr", "uk", "ur", "vi", "zh",
+})
 _DEFAULT_AV_DURATION_SEC = 2.0
 _MAX_TR_DURATION_SEC = 10.0
 
@@ -899,6 +912,8 @@ class _CachedStream:
     age_restricted: bool
     expires_at: float
     user_agent: str | None = None
+    detected_video_lang: str | None = None
+    detected_lang_source: str | None = None
 
 
 class _StreamCache:
@@ -935,6 +950,8 @@ class _StreamCache:
         duration_sec: float | None,
         age_restricted: bool,
         user_agent: str | None = None,
+        detected_video_lang: str | None = None,
+        detected_lang_source: str | None = None,
     ) -> _CachedStream:
         now = time.monotonic()
         expired = [vid for vid, item in self._entries.items() if item.expires_at <= now]
@@ -950,6 +967,8 @@ class _StreamCache:
             age_restricted=age_restricted,
             expires_at=now + self._ttl_sec,
             user_agent=user_agent,
+            detected_video_lang=detected_video_lang,
+            detected_lang_source=detected_lang_source,
         )
         self._entries[video_id] = entry
         if session_id:
@@ -1706,12 +1725,42 @@ def _hls_audio_sort_key(fmt: dict[str, Any]) -> tuple[int, int, int, int, float]
     return (is_dubbed, is_not_primary, is_drc, -lang_pref, abr_score)
 
 
-def _extract_stream_selection_from_info(
+def _extract_trusted_video_lang(
+    info: dict[str, Any],
+    selected_audio_fmt: dict[str, Any] | None = None,
+) -> tuple[str | None, str | None]:
+    """Return (lang_code, source) from trusted yt-dlp metadata or Vietnamese title."""
+
+    def _norm_lang(raw: Any) -> str | None:
+        if not isinstance(raw, str):
+            return None
+        code = re.split(r"[-_]", raw.strip().lower(), maxsplit=1)[0]
+        if code in _TRUSTED_LANG_SKIP or code not in _ALLOWED_LANG_CODES:
+            return None
+        return code
+
+    if selected_audio_fmt is not None:
+        audio_lang = _norm_lang(selected_audio_fmt.get("language"))
+        if audio_lang is not None:
+            return audio_lang, "metadata"
+
+    info_lang = _norm_lang(info.get("language"))
+    if info_lang is not None:
+        return info_lang, "metadata"
+
+    title = info.get("title")
+    if isinstance(title, str) and len(_VI_UNIQUE_CHAR_RE.findall(title)) >= 2:
+        return "vi", "title"
+
+    return None, None
+
+
+def _extract_stream_details_from_info(
     info: dict[str, Any],
     *,
     dns_resolver: DnsResolver | None = None,
-) -> tuple[str | None, str | None, str | None]:
-    """Select best playable (video_url, audio_url, user_agent) from yt-dlp info dict."""
+) -> tuple[str | None, str | None, str | None, dict[str, Any] | None]:
+    """Select best playable (video_url, audio_url, user_agent, audio_fmt) from yt-dlp info."""
     if info.get("live_status") in ("is_live", "is_upcoming") or info.get("is_live") is True:
         raise ValueError("UNSUPPORTED_LIVESTREAM")
 
@@ -1768,7 +1817,7 @@ def _extract_stream_selection_from_info(
                 else hls_video_url
             )
             hls_ua = _extract_format_user_agent((best_hls_video, best_hls_audio), info)
-            return hls_video_url, hls_audio_url, hls_ua
+            return hls_video_url, hls_audio_url, hls_ua, (best_hls_audio or best_hls_video)
 
     muxed_candidates = [
         f
@@ -1785,7 +1834,7 @@ def _extract_stream_selection_from_info(
         )
         validated_muxed = validate_media_stream_url(str(best_muxed["url"]), resolver=dns_resolver)
         ua = _extract_format_user_agent((best_muxed,), info)
-        return validated_muxed, validated_muxed, ua
+        return validated_muxed, validated_muxed, ua, best_muxed
 
     best_video_fmt: dict[str, Any] | None = None
     best_audio_fmt: dict[str, Any] | None = None
@@ -1844,6 +1893,18 @@ def _extract_stream_selection_from_info(
         audio_url = video_url
 
     ua = _extract_format_user_agent((best_video_fmt, best_audio_fmt), info)
+    return video_url, audio_url, ua, best_audio_fmt
+
+
+def _extract_stream_selection_from_info(
+    info: dict[str, Any],
+    *,
+    dns_resolver: DnsResolver | None = None,
+) -> tuple[str | None, str | None, str | None]:
+    """Select best playable (video_url, audio_url, user_agent) from yt-dlp info dict."""
+    video_url, audio_url, ua, _audio_fmt = _extract_stream_details_from_info(
+        info, dns_resolver=dns_resolver
+    )
     return video_url, audio_url, ua
 
 
@@ -2034,6 +2095,7 @@ def _upstream_headers(
     incoming_demo_code: str | None = None,
     meta_payload: dict[str, Any] | None = None,
     content_type: str | None = None,
+    lang_source: str | None = None,
 ) -> dict[str, str]:
     headers: dict[str, str] = {}
     if content_type:
@@ -2047,6 +2109,8 @@ def _upstream_headers(
         headers["X-Demo-Code"] = effective_code
     if meta_payload is not None:
         headers["X-ChildSafe-Meta"] = encode_meta_header(meta_payload)
+    if lang_source in {"metadata", "title"}:
+        headers["X-ChildSafe-Lang-Source"] = lang_source
     return headers
 
 
@@ -2488,8 +2552,11 @@ def create_helper_app(
                     age_restricted=True,
                 )
 
-            video_url, audio_url, user_agent = _extract_stream_selection_from_info(
+            video_url, audio_url, user_agent, selected_audio_fmt = _extract_stream_details_from_info(
                 info, dns_resolver=dns_resolver
+            )
+            detected_video_lang, detected_lang_source = _extract_trusted_video_lang(
+                info, selected_audio_fmt
             )
             duration_raw = info.get("duration")
             duration_sec = float(duration_raw) if isinstance(duration_raw, (int, float)) else None
@@ -2501,6 +2568,8 @@ def create_helper_app(
                 duration_sec=duration_sec,
                 age_restricted=False,
                 user_agent=user_agent,
+                detected_video_lang=detected_video_lang,
+                detected_lang_source=detected_lang_source,
             )
 
         if force_refresh:
@@ -3257,6 +3326,15 @@ def create_helper_app(
                 upload_content_type = "audio/mp4"
 
             meta = req.model_dump(mode="json")
+            cached_entry = cache.get(req.video_id)
+            lang_source: str | None = None
+            if (
+                cached_entry is not None
+                and cached_entry.detected_video_lang
+                and cached_entry.detected_lang_source in {"metadata", "title"}
+            ):
+                meta["audio_lang"] = cached_entry.detected_video_lang
+                lang_source = cached_entry.detected_lang_source
             try:
                 resp = await _get_client().post(
                     "/api/v1/infer/transcript-chunk",
@@ -3266,6 +3344,7 @@ def create_helper_app(
                         incoming_demo_code=incoming_demo_code,
                         meta_payload=meta,
                         content_type=upload_content_type,
+                        lang_source=lang_source,
                     ),
                 )
                 if not req.is_ad and resp.status_code == 200:

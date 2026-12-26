@@ -19,7 +19,7 @@ from childsafe_api.schemas.transcript import (
 )
 from childsafe_api.services.single_flight import SingleFlight
 
-_TR_VERSION = "tr_v2"
+_TR_VERSION = "tr_v3"
 _TR_STRIDE_SEC = 6.0
 _TR_CHUNK_SEC = 8
 
@@ -69,6 +69,7 @@ class TranscriptOrchestrator:
         client_ip: str,
         *,
         predecoded_pcm: bytes | None = None,
+        audio_lang_source: str | None = None,
     ) -> TranscriptInferResponse:
         """Run transcript moderation for a single audio chunk."""
         t0 = time.perf_counter()
@@ -150,6 +151,7 @@ class TranscriptOrchestrator:
                     req.chunk_start_sec,
                     req.chunk_end_sec,
                     audio_lang=req.audio_lang,
+                    audio_lang_source=audio_lang_source,
                     video_id=req.video_id,
                 )
 

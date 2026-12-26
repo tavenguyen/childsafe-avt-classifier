@@ -125,8 +125,9 @@ class MockTranscriptEngine:
         audio_lang: str | None = None,
         *,
         video_id: str | None = None,
+        audio_lang_source: str | None = None,
     ) -> TranscriptOutput:
-        _ = pcm_bytes
+        _ = pcm_bytes, audio_lang_source
         target_id = video_id if video_id is not None else self._default_video_id
         lang = audio_lang or "en"
 

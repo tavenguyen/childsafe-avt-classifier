@@ -61,6 +61,7 @@ _WHISPER_LANG_ALLOWLIST: frozenset[str] = frozenset(
 DEFAULT_NO_SPEECH_PROB_THRESHOLD = 0.7
 DEFAULT_MAX_REPETITION_RATIO = 0.6
 DEFAULT_SENTENCE_GAP_SEC = 0.5
+DEFAULT_MAX_WORDS_PER_SENTENCE = 12
 DEFAULT_TOXIC_BEEP_THRESHOLD = 0.5
 DEFAULT_TOXIC_MUTE_THRESHOLD = 0.7
 DEFAULT_VI_TOXIC_BEEP_THRESHOLD = 0.5
@@ -69,7 +70,11 @@ DEFAULT_WHISPER_AUTO_DETECT_LANG = True
 DEFAULT_STICKY_LANG_MAX_VIDEOS = 512
 DEFAULT_STICKY_LANG_MIN_PROB = 0.80
 DEFAULT_STICKY_LANG_REQUIRED_CHUNKS = 2
-DEFAULT_STICKY_LANG_RESET_AVG_LOGPROB = -1.2
+DEFAULT_STICKY_LANG_RESET_AVG_LOGPROB = -1.8
+DEFAULT_METADATA_LANG_RESET_AVG_LOGPROB = -2.0
+DEFAULT_MIN_WORDS_FOR_LANG_RESET = 6
+DEFAULT_STICKY_LANG_RESET_STREAK = 2
+DEFAULT_METADATA_LANG_RESET_STREAK = 3
 DEFAULT_MIN_LANG_CONFIDENCE = 0.50
 
 # Unambiguous EN + VI profanity terms used for fallback-only redaction (Beep only, never Mute).
@@ -86,15 +91,35 @@ STRICT_UNAMBIGUOUS_TERMS: frozenset[str] = frozenset(
         "cunt",
         "địt",
         "địt mẹ",
+        "địt mẹ mày",
         "địt con mẹ",
         "đụ",
         "đụ má",
         "đụ mẹ",
+        "đù má",
+        "đù mẹ",
         "lồn",
         "vãi lồn",
+        "vãi cả lồn",
+        "vãi cặc",
+        "vãi cứt",
+        "vãi đái",
+        "hãm lồn",
+        "xạo lồn",
         "cặc",
+        "con cặc",
         "buồi",
+        "đầu buồi",
+        "đĩ",
+        "đĩ mẹ",
+        "đĩ mẹ mày",
+        "con đĩ",
         "đéo",
+        "óc chó",
+        "mẹ kiếp",
+        "chó chết",
+        "con mẹ mày",
+        "chịch",
         "vcl",
         "vkl",
         "đkm",
@@ -424,7 +449,10 @@ def filter_hallucinated_segments(
             and not _STRICT_LEXICON_MATCHER.matches_text(seg.text)
         ):
             continue
-        if _repetition_ratio(cleaned) > max_repetition_ratio:
+        if (
+            _repetition_ratio(cleaned) > max_repetition_ratio
+            and not _STRICT_LEXICON_MATCHER.matches_text(seg.text)
+        ):
             continue
         kept.append(seg)
     return kept
@@ -433,8 +461,9 @@ def filter_hallucinated_segments(
 def split_words_into_sentences(
     words: Sequence[WordTimestamp],
     gap_sec: float = DEFAULT_SENTENCE_GAP_SEC,
+    max_words: int = DEFAULT_MAX_WORDS_PER_SENTENCE,
 ) -> list[SentenceGroup]:
-    """T4: Split ASR word timestamps into sentence groups on silence gaps > `gap_sec`."""
+    """T4: Split ASR word timestamps on silence gaps, sentence punctuation, or max word count."""
     if not words:
         return []
     groups: list[SentenceGroup] = []
@@ -442,7 +471,11 @@ def split_words_into_sentences(
 
     for word in words[1:]:
         prev = current[-1]
-        if (word.start_sec - prev.end_sec) > gap_sec:
+        if (
+            (word.start_sec - prev.end_sec) > gap_sec
+            or prev.word.strip().endswith((".", "!", "?"))
+            or len(current) >= max_words
+        ):
             groups.append(
                 SentenceGroup(
                     text=" ".join(w.word.strip() for w in current if w.word.strip()),
@@ -518,6 +551,7 @@ def build_beep_spans(
     own_end: float,
     toxic_beep_threshold: float = DEFAULT_TOXIC_BEEP_THRESHOLD,
     toxic_mute_threshold: float = DEFAULT_TOXIC_MUTE_THRESHOLD,
+    strict_matcher: LexiconMatcher | None = _STRICT_LEXICON_MATCHER,
 ) -> tuple[tuple[BeepSpanDomain, ...], float, ActionType]:
     """T1/T2/T6: Combine RoBERTa toxicity scores and lexicon matches into redacted spans."""
     if len(sentences) != len(toxic_probs):
@@ -531,9 +565,16 @@ def build_beep_spans(
         if p > max_toxic:
             max_toxic = p
 
-        matched_indices = matcher.find_matched_indices([w.word for w in sentence.words])
-        if matched_indices and p >= toxic_beep_threshold:
-            for idx in sorted(matched_indices):
+        words = [w.word for w in sentence.words]
+        matched_indices = matcher.find_matched_indices(words)
+        strict_indices = (
+            strict_matcher.find_matched_indices(words) if strict_matcher is not None else set()
+        )
+        beep_indices = set(strict_indices)
+        if p >= toxic_beep_threshold:
+            beep_indices.update(matched_indices - strict_indices)
+        if beep_indices:
+            for idx in sorted(beep_indices):
                 w = sentence.words[idx]
                 raw_spans.append(
                     BeepSpanDomain(
@@ -668,6 +709,8 @@ class HybridTranscriptEngine:
         self._lang_lock = threading.Lock()
         self._sticky_langs: OrderedDict[str, str] = OrderedDict()
         self._pending_langs: OrderedDict[str, tuple[str, int]] = OrderedDict()
+        self._low_logprob_streaks: OrderedDict[str, int] = OrderedDict()
+        self._rejected_lang_hints: OrderedDict[str, str] = OrderedDict()
 
     @property
     def is_ready(self) -> bool:
@@ -726,6 +769,70 @@ class HybridTranscriptEngine:
         with self._lang_lock:
             self._sticky_langs.pop(video_id, None)
             self._pending_langs.pop(video_id, None)
+
+    def _is_hint_rejected(self, video_id: str | None, lang: str | None) -> bool:
+        if not video_id or not lang:
+            return False
+        with self._lang_lock:
+            rejected = self._rejected_lang_hints.get(video_id)
+            if rejected is not None:
+                self._rejected_lang_hints.move_to_end(video_id)
+            return rejected == lang
+
+    def _mark_hint_rejected(self, video_id: str, lang: str) -> None:
+        with self._lang_lock:
+            self._rejected_lang_hints[video_id] = lang
+            self._rejected_lang_hints.move_to_end(video_id)
+            while len(self._rejected_lang_hints) > DEFAULT_STICKY_LANG_MAX_VIDEOS:
+                self._rejected_lang_hints.popitem(last=False)
+
+    def _update_lang_escape_hatch(
+        self,
+        video_id: str,
+        *,
+        mean_logprob: float,
+        word_count: int,
+        sticky_lang: str | None,
+        hint_allowed: bool,
+        audio_lang_source: str | None,
+        normalized_lang: str | None,
+    ) -> bool:
+        """Track consecutive low-logprob speech chunks and reset sticky/hint when triggered."""
+        if word_count < DEFAULT_MIN_WORDS_FOR_LANG_RESET:
+            return False
+        if sticky_lang is None and hint_allowed and audio_lang_source == "metadata":
+            thr = DEFAULT_METADATA_LANG_RESET_AVG_LOGPROB
+            req_streak = DEFAULT_METADATA_LANG_RESET_STREAK
+        else:
+            thr = DEFAULT_STICKY_LANG_RESET_AVG_LOGPROB
+            req_streak = DEFAULT_STICKY_LANG_RESET_STREAK
+
+        triggered = False
+        with self._lang_lock:
+            if mean_logprob < thr:
+                streak = self._low_logprob_streaks.get(video_id, 0) + 1
+                if streak >= req_streak:
+                    self._low_logprob_streaks.pop(video_id, None)
+                    if sticky_lang is not None:
+                        self._sticky_langs.pop(video_id, None)
+                        self._pending_langs.pop(video_id, None)
+                    if hint_allowed and normalized_lang:
+                        self._rejected_lang_hints[video_id] = normalized_lang
+                        self._rejected_lang_hints.move_to_end(video_id)
+                        while len(self._rejected_lang_hints) > DEFAULT_STICKY_LANG_MAX_VIDEOS:
+                            self._rejected_lang_hints.popitem(last=False)
+                    triggered = True
+                else:
+                    self._low_logprob_streaks[video_id] = streak
+                    self._low_logprob_streaks.move_to_end(video_id)
+                    while len(self._low_logprob_streaks) > DEFAULT_STICKY_LANG_MAX_VIDEOS:
+                        self._low_logprob_streaks.popitem(last=False)
+            else:
+                self._low_logprob_streaks[video_id] = 0
+                self._low_logprob_streaks.move_to_end(video_id)
+                while len(self._low_logprob_streaks) > DEFAULT_STICKY_LANG_MAX_VIDEOS:
+                    self._low_logprob_streaks.popitem(last=False)
+        return triggered
 
     def load(self) -> None:
         """Load ASR and toxicity models using lazy imports."""
@@ -927,6 +1034,8 @@ class HybridTranscriptEngine:
         chunk_end_sec: float,
         audio_lang: str | None = None,
         video_id: str | None = None,
+        *,
+        audio_lang_source: str | None = None,
     ) -> TranscriptOutput:
         import numpy as np
 
@@ -951,7 +1060,19 @@ class HybridTranscriptEngine:
             return TranscriptOutput(language=lang_hint, action=ActionType.ALLOW, toxic_prob=0.0)
 
         sticky_lang = self._get_sticky_lang(video_id) if self._whisper_auto_detect_lang else None
-        whisper_lang = sticky_lang if self._whisper_auto_detect_lang else normalized_lang
+        hint_allowed = bool(
+            audio_lang_source in {"metadata", "title"}
+            and normalized_lang in {"vi", "en"}
+            and not self._is_hint_rejected(video_id, normalized_lang)
+        )
+        if sticky_lang is not None:
+            whisper_lang: str | None = sticky_lang
+        elif hint_allowed:
+            whisper_lang = normalized_lang
+        elif self._whisper_auto_detect_lang:
+            whisper_lang = None
+        else:
+            whisper_lang = normalized_lang
 
         raw_segments, info = self._whisper.transcribe(
             audio_np,
@@ -989,15 +1110,21 @@ class HybridTranscriptEngine:
 
         clean_segments = filter_hallucinated_segments(segments)
         has_clean_speech = len(clean_segments) > 0
-        if self._whisper_auto_detect_lang and video_id:
-            if sticky_lang is not None and has_clean_speech:
-                mean_logprob = sum(s.avg_logprob for s in clean_segments) / len(clean_segments)
-                if mean_logprob < DEFAULT_STICKY_LANG_RESET_AVG_LOGPROB:
-                    self._reset_sticky_lang(video_id)
-            else:
-                self._record_lang_observation(video_id, detected_lang, lang_prob, has_clean_speech)
-
         all_words = [w for seg in clean_segments for w in seg.words]
+        if video_id and has_clean_speech and (sticky_lang is not None or hint_allowed):
+            mean_logprob = sum(s.avg_logprob for s in clean_segments) / len(clean_segments)
+            self._update_lang_escape_hatch(
+                video_id,
+                mean_logprob=mean_logprob,
+                word_count=len(all_words),
+                sticky_lang=sticky_lang,
+                hint_allowed=hint_allowed,
+                audio_lang_source=audio_lang_source,
+                normalized_lang=normalized_lang,
+            )
+        elif self._whisper_auto_detect_lang and video_id and sticky_lang is None and not hint_allowed:
+            self._record_lang_observation(video_id, detected_lang, lang_prob, has_clean_speech)
+
         sentences = split_words_into_sentences(all_words, gap_sec=DEFAULT_SENTENCE_GAP_SEC)
         if not sentences:
             return TranscriptOutput(language=detected_lang, action=ActionType.ALLOW, toxic_prob=0.0)
@@ -1052,6 +1179,7 @@ class HybridTranscriptEngine:
         audio_lang: str | None = None,
         *,
         video_id: str | None = None,
+        audio_lang_source: str | None = None,
     ) -> TranscriptOutput:
         """Run VAD + ASR + Toxicity + Lexicon moderation off the event loop."""
         return await asyncio.to_thread(
@@ -1061,4 +1189,5 @@ class HybridTranscriptEngine:
             chunk_end_sec,
             audio_lang,
             video_id,
+            audio_lang_source=audio_lang_source,
         )

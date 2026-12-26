@@ -244,8 +244,12 @@ async def infer_transcript_chunk(
             duration_sec=duration_sec,
         )
 
+    raw_lang_src = (request.headers.get("X-ChildSafe-Lang-Source") or "").strip().lower()
+    audio_lang_source = raw_lang_src if raw_lang_src in {"metadata", "title"} else None
+
     return await orchestrator.infer_transcript(
         req,
         client_ip,
         predecoded_pcm=pcm_bytes,
+        audio_lang_source=audio_lang_source,
     )

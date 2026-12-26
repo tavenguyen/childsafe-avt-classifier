@@ -1505,3 +1505,46 @@ def test_configure_logging_quiets_httpx_and_httpcore(tmp_path: Path) -> None:
         if handler is not None:
             root.removeHandler(handler)
             handler.close()
+
+
+@pytest.mark.parametrize(
+    ("info", "audio_fmt", "expected"),
+    [
+        # Audio track language overrides info["language"].
+        ({"language": "en", "title": "Song"}, {"language": "vi-VN"}, ("vi", "metadata")),
+        # Fall back to info["language"] when audio track is missing or skipped.
+        ({"language": "en_US", "title": "clip chửi cực gắt"}, {"language": "und"}, ("en", "metadata")),
+        # Skip "und", "zxx", "mul" and fall through to title fallback.
+        ({"language": "zxx", "title": "clip chửi cực gắt"}, {"language": "mul"}, ("vi", "title")),
+        # Vietnamese-only title fallback.
+        ({"title": "clip chửi cực gắt"}, None, ("vi", "title")),
+        # Non-Vietnamese diacritics and English titles must return (None, None).
+        ({"title": "Café déjà vu"}, None, (None, None)),
+        ({"title": "English Song 2026"}, None, (None, None)),
+    ],
+)
+def test_extract_trusted_video_lang(
+    info: dict[str, Any],
+    audio_fmt: dict[str, Any] | None,
+    expected: tuple[str | None, str | None],
+) -> None:
+    assert local_helper._extract_trusted_video_lang(info, audio_fmt) == expected
+
+
+@pytest.mark.parametrize(
+    ("lang_source", "expected_header"),
+    [
+        ("metadata", "metadata"),
+        ("title", "title"),
+        (None, None),
+    ],
+)
+def test_upstream_headers_lang_source(
+    lang_source: str | None,
+    expected_header: str | None,
+) -> None:
+    headers = local_helper._upstream_headers(
+        demo_code="secret",
+        lang_source=lang_source,
+    )
+    assert headers.get("X-ChildSafe-Lang-Source") == expected_header

@@ -94,6 +94,7 @@ class TranscriptEngine(Protocol):
         chunk_end_sec: float,
         audio_lang: str | None = None,
         *,
+        audio_lang_source: str | None = None,
         video_id: str | None = None,
     ) -> TranscriptOutput: ...
 
