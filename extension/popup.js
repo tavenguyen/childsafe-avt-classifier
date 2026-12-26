@@ -213,6 +213,83 @@
     });
   }
 
+  const TEST_BEEP_DURATION_S = 0.45;
+  const TEST_BEEP_FADE_S = 0.015;
+  const TEST_BEEP_SAMPLE_GAIN = 0.55;
+  const TEST_BEEP_FALLBACK_GAIN = 0.30;
+  const TEST_BEEP_FALLBACK_FREQ = 1000;
+
+  async function playTestBeep() {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) {
+      throw new Error("AudioContext unavailable");
+    }
+
+    const ctx = new AudioCtx();
+    let mode = "sample";
+    try {
+      if (ctx.state === "suspended") {
+        await ctx.resume();
+      }
+
+      const gain = ctx.createGain();
+      gain.connect(ctx.destination);
+
+      let source = null;
+      let peakGain = TEST_BEEP_SAMPLE_GAIN;
+
+      try {
+        const assetUrl =
+          typeof chrome !== "undefined" && chrome.runtime && typeof chrome.runtime.getURL === "function"
+            ? chrome.runtime.getURL("assets/censor_beep.ogg")
+            : null;
+        if (!assetUrl) {
+          throw new Error("chrome.runtime.getURL unavailable");
+        }
+        const resp = await fetch(assetUrl);
+        if (!resp.ok) {
+          throw new Error(`HTTP ${resp.status}`);
+        }
+        const arrayBuf = await resp.arrayBuffer();
+        const audioBuf = await ctx.decodeAudioData(arrayBuf);
+        const bufSrc = ctx.createBufferSource();
+        bufSrc.buffer = audioBuf;
+        bufSrc.loop = audioBuf.duration < TEST_BEEP_DURATION_S;
+        source = bufSrc;
+      } catch (_) {
+        mode = "fallback";
+        peakGain = TEST_BEEP_FALLBACK_GAIN;
+        const osc = ctx.createOscillator();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(TEST_BEEP_FALLBACK_FREQ, ctx.currentTime);
+        source = osc;
+      }
+
+      const startAt = ctx.currentTime;
+      const endAt = startAt + TEST_BEEP_DURATION_S;
+      gain.gain.setValueAtTime(0, startAt);
+      gain.gain.linearRampToValueAtTime(peakGain, startAt + TEST_BEEP_FADE_S);
+      gain.gain.setValueAtTime(peakGain, endAt - TEST_BEEP_FADE_S);
+      gain.gain.linearRampToValueAtTime(0, endAt);
+
+      source.connect(gain);
+      source.start(startAt);
+      source.stop(endAt);
+
+      await new Promise((resolve) => {
+        setTimeout(resolve, Math.round(TEST_BEEP_DURATION_S * 1000) + 40);
+      });
+
+      return mode;
+    } finally {
+      try {
+        await ctx.close();
+      } catch (_) {
+        // Ignore close errors.
+      }
+    }
+  }
+
   async function init() {
     const urlInput = document.getElementById("backend-url");
     const urlError = document.getElementById("url-error");
@@ -225,6 +302,8 @@
     const protectionToggle = document.getElementById("toggle-protection");
     const demoHudToggle = document.getElementById("toggle-demo-hud");
     const beepModeSelect = document.getElementById("beep-mode");
+    const testBeepBtn = document.getElementById("test-beep-btn");
+    const testBeepStatus = document.getElementById("test-beep-status");
     const clearCacheBtn = document.getElementById("btn-clear-safe-cache");
     const cacheFeedback = document.getElementById("cache-feedback");
 
@@ -346,6 +425,30 @@
       beepModeSelect.addEventListener("change", async () => {
         const mode = beepModeSelect.value === "silent_mute" ? "silent_mute" : "beep";
         await saveSettings({ [STORAGE_KEYS.beepMode]: mode });
+      });
+    }
+
+    if (testBeepBtn) {
+      testBeepBtn.addEventListener("click", async () => {
+        if (testBeepBtn.disabled) return;
+        testBeepBtn.disabled = true;
+        if (testBeepStatus) testBeepStatus.textContent = "";
+        try {
+          const mode = await playTestBeep();
+          if (testBeepStatus) {
+            testBeepStatus.textContent =
+              mode === "sample"
+                ? "Đã phát thử (censor_beep.ogg)"
+                : "Đã phát thử (1000 Hz fallback)";
+          }
+        } catch (_) {
+          if (testBeepStatus) {
+            testBeepStatus.textContent =
+              "Không thể phát thử âm thanh (kiểm tra quyền loa/trình duyệt)";
+          }
+        } finally {
+          testBeepBtn.disabled = false;
+        }
       });
     }
   }

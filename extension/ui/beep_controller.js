@@ -15,12 +15,11 @@
 
   const PAD_SEC = 0.15;
   const MERGE_GAP_SEC = 0.25;
-  const SHORT_SPAN_BEEP_MAX_SEC = 1.5;
   const BG_TICK_INTERVAL_MS = 80;
   const BEEP_ASSET_PATH = "assets/censor_beep.ogg";
-  const BEEP_SAMPLE_GAIN = 0.20;
+  const BEEP_SAMPLE_GAIN = 0.55;
   const BEEP_FREQ_HZ = 1000;
-  const BEEP_PEAK_GAIN = 0.15;
+  const BEEP_PEAK_GAIN = 0.30;
   const FADE_SEC = 0.015;
   const CAPTION_SELECTOR = ".ytp-caption-window-container";
   const CAPTION_HIDDEN_ATTR = "data-childsafe-caption-hidden";
@@ -95,6 +94,7 @@
       this._bufferPromise = null;
       this._bufferLoadFailed = false;
       this._resumePending = false;
+      this._loggedSuspended = false;
       this._gestureListenersAttached = false;
       this._visibilityListenerAttached = false;
       this._sourceNode = null;
@@ -210,8 +210,18 @@
       this._preloadBeepBuffer();
       if (this._spans.length === 0) {
         this.stopImmediate();
-      } else if (this._video && !this._video.paused) {
-        this._startLoop();
+      } else {
+        console.info(
+          "[ChildSafe Beep] spans queued:",
+          this._spans.length,
+          "globalMode:",
+          this._globalMode,
+          "audioCtx:",
+          this._audioCtx ? this._audioCtx.state : "none"
+        );
+        if (this._video && !this._video.paused) {
+          this._startLoop();
+        }
       }
     }
 
@@ -220,6 +230,16 @@
       this._rawSpans = this._rawSpans.concat(newSpans);
       this._spans = padAndMergeSpans(this._rawSpans);
       this._preloadBeepBuffer();
+      if (this._spans.length > 0) {
+        console.info(
+          "[ChildSafe Beep] spans queued:",
+          this._spans.length,
+          "globalMode:",
+          this._globalMode,
+          "audioCtx:",
+          this._audioCtx ? this._audioCtx.state : "none"
+        );
+      }
       if (this._video && !this._video.paused) {
         this._startLoop();
       }
@@ -249,6 +269,7 @@
       const ctx = this._ensureAudioContext();
       if (!ctx) return;
       if (ctx.state === "running") {
+        this._loggedSuspended = false;
         this._detachGestureListeners();
         return;
       }
@@ -258,6 +279,7 @@
           .then(() => {
             this._resumePending = false;
             if (ctx.state === "running") {
+              this._loggedSuspended = false;
               this._detachGestureListeners();
               if (
                 this._isActive &&
@@ -292,6 +314,7 @@
       if (this._adPaused) return;
       if (this._rafId !== null || this._bgTimerId !== null) return;
       if (!this._video || this._video.paused || this._spans.length === 0) return;
+      this._attachGestureListeners();
       if (typeof document !== "undefined" && document.hidden) {
         this._bgTimerId = window.setInterval(this._onTick, BG_TICK_INTERVAL_MS);
       } else {
@@ -340,13 +363,7 @@
 
       const activeSpan = this._findActiveSpan(this._video.currentTime);
       if (activeSpan) {
-        const spanDur = activeSpan.end_sec - activeSpan.start_sec;
-        const effectiveMode =
-          this._globalMode === "silent_mute"
-            ? "silent_mute"
-            : activeSpan.mode === "silent_mute" && spanDur <= SHORT_SPAN_BEEP_MAX_SEC
-              ? "beep"
-              : activeSpan.mode;
+        const effectiveMode = this._globalMode === "silent_mute" ? "silent_mute" : "beep";
         this._enterIntervention(effectiveMode);
       } else if (this._isActive) {
         this._exitIntervention();
@@ -521,14 +538,22 @@
       if (!ctx) return;
 
       if (ctx.state === "suspended") {
+        if (!this._loggedSuspended) {
+          this._loggedSuspended = true;
+          console.info("[ChildSafe Beep] AudioContext suspended; waiting for user gesture to resume.");
+        }
         // U4: Attempt async resume once; start tone only if AudioContext actually reaches "running".
         this.resumeAudioContext();
         return;
       }
 
+      if (ctx.state === "running") {
+        this._loggedSuspended = false;
+      }
+
       const volumeScale =
         this._video && Number.isFinite(this._video.volume)
-          ? Math.min(1.0, Math.max(0.15, this._video.volume))
+          ? Math.min(1.0, Math.max(0.30, this._video.volume))
           : 1.0;
 
       try {
