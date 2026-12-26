@@ -273,6 +273,23 @@
         background: rgba(148, 163, 184, 0.3);
       }
 
+      .cs-btn-bypass {
+        margin-top: 12px;
+        width: 100%;
+        background: transparent;
+        color: #cbd5e1;
+        border: 1px dashed rgba(148, 163, 184, 0.45);
+        font-size: 13px;
+        font-weight: 500;
+        padding: 9px 14px;
+      }
+
+      .cs-btn-bypass:hover {
+        background: rgba(148, 163, 184, 0.14);
+        border-color: rgba(203, 213, 225, 0.65);
+        color: #f8fafc;
+      }
+
       .cs-hud {
         position: absolute;
         top: 12px;
@@ -341,7 +358,10 @@
       this._noticePayload = {
         title: SAFE_MESSAGES.bot_blocked.title,
         subtitle: SAFE_MESSAGES.bot_blocked.subtitle,
-        code: ""
+        code: "",
+        allowBypass: false,
+        bypassLabel: "Xem livestream (tắt tạm phiên này)",
+        onBypass: null
       };
       this._blockPayload = {
         title: "Video đã bị chặn để bảo vệ trẻ em",
@@ -359,6 +379,7 @@
       this._curtainSubEl = null;
       this._curtainBadgeEl = null;
       this._curtainActionsEl = null;
+      this._els = {};
 
       this._blockEl = null;
       this._blockTitleEl = null;
@@ -484,7 +505,12 @@
           : preset
             ? preset.subtitle
             : "Không thể phân tích video này lúc này.",
-        code: opts.code ? String(opts.code) : ""
+        code: opts.code ? String(opts.code) : "",
+        allowBypass: Boolean(opts.allowBypass),
+        bypassLabel: opts.bypassLabel
+          ? String(opts.bypassLabel)
+          : "Xem livestream (tắt tạm phiên này)",
+        onBypass: typeof opts.onBypass === "function" ? opts.onBypass : null
       };
 
       this._mode = "notice";
@@ -515,12 +541,14 @@
       this._render();
     }
 
-    hide() {
+    hide(resumeVideo) {
       const prevMode = this._mode;
+      const shouldResume =
+        resumeVideo !== undefined ? Boolean(resumeVideo) : prevMode === "safe_curtain";
       this._mode = "idle";
       this._render();
       if (prevMode === "safe_curtain" || prevMode === "notice") {
-        this._restoreVideoLock(prevMode === "safe_curtain");
+        this._restoreVideoLock(shouldResume);
       }
     }
 
@@ -583,12 +611,26 @@
       const curtainBadge = createEl("div", "cs-notice-badge cs-hidden");
       const curtainActions = this._buildNavActions();
       curtainActions.classList.add("cs-hidden");
+      const bypassBtn = createEl(
+        "button",
+        "cs-btn cs-btn-bypass cs-hidden",
+        "Xem livestream (tắt tạm phiên này)"
+      );
+      bypassBtn.type = "button";
+      bypassBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const cb = this._noticePayload && this._noticePayload.onBypass;
+        this.hide(true);
+        if (typeof cb === "function") cb();
+      });
       curtainCard.appendChild(spinner);
       curtainCard.appendChild(noticeIcon);
       curtainCard.appendChild(curtainTitle);
       curtainCard.appendChild(curtainSub);
       curtainCard.appendChild(curtainBadge);
       curtainCard.appendChild(curtainActions);
+      curtainCard.appendChild(bypassBtn);
       curtain.appendChild(curtainCard);
 
       // Hard Block layer
@@ -627,6 +669,7 @@
       this._curtainSubEl = curtainSub;
       this._curtainBadgeEl = curtainBadge;
       this._curtainActionsEl = curtainActions;
+      this._els = { bypassBtn };
       this._blockEl = block;
       this._blockTitleEl = blockTitle;
       this._blockSubEl = blockSub;
@@ -693,6 +736,21 @@
 
       this._curtainEl.classList.toggle("cs-hidden", !(isCurtain || isNotice));
       this._blockEl.classList.toggle("cs-hidden", !isBlock);
+
+      const bypassBtn = this._els && this._els.bypassBtn;
+      const showBypass = Boolean(
+        isNotice &&
+          this._noticePayload &&
+          this._noticePayload.allowBypass &&
+          this._noticePayload.onBypass
+      );
+      if (bypassBtn) {
+        if (showBypass) {
+          bypassBtn.textContent =
+            this._noticePayload.bypassLabel || "Xem livestream (tắt tạm phiên này)";
+        }
+        bypassBtn.classList.toggle("cs-hidden", !showBypass);
+      }
 
       if (isCurtain) {
         this._curtainSpinnerEl.classList.remove("cs-hidden");

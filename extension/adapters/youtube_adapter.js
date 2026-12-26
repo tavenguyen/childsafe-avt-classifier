@@ -78,6 +78,7 @@
       this.pendingSeekReset = false;
       this.wasAdShowing = false;
       this.isLivestream = false;
+      this.isLivestreamBypassed = false;
       this.usingLocalSafeCache = false;
       this.safeCachePromoted = false;
       this.serverReady = false;
@@ -382,6 +383,7 @@
       this.pendingSeekReset = false;
       this.wasAdShowing = false;
       this.isLivestream = false;
+      this.isLivestreamBypassed = false;
       this.usingLocalSafeCache = false;
       this.safeCachePromoted = false;
       this.consecutiveAvErrors = 0;
@@ -517,6 +519,7 @@
         this.safeCachePromoted ||
         this.usingLocalSafeCache ||
         this.isLivestream ||
+        this.isLivestreamBypassed ||
         this.isHardBlocked
       ) {
         return;
@@ -920,8 +923,44 @@
       return true;
     }
 
+    /**
+     * Temporarily bypasses protection for the current unsupported livestream session only.
+     * Navigating to another video calls _resetTrackingState() and re-enables protection.
+     */
+    bypassCurrentLivestream() {
+      if (!this.isLivestream || !this.videoId || this.isHardBlocked) {
+        return;
+      }
+
+      const bypassedVideoId = this.videoId;
+      const bypassedSessionId = this.sessionId;
+
+      this.isLivestreamBypassed = true;
+      this.isSpecialNotice = false;
+      this.isColdStart = false;
+      this._clearTimers();
+
+      void this._sendMessage({ type: "ABORT_TAB" });
+      void this._sendMessage({
+        type: "RESET_SESSION",
+        payload: {
+          session_id: bypassedSessionId || BaseAdapter.generateSessionId(),
+          video_id: bypassedVideoId,
+          reason: "tab_closed",
+        },
+      });
+
+      this.callbacks.onSafeCurtain({ active: false, phase: "livestream_bypass" });
+    }
+
     _handleSeeking() {
-      if (!this.videoId || this.isHardBlocked || this.isSpecialNotice || this.usingLocalSafeCache) {
+      if (
+        !this.videoId ||
+        this.isHardBlocked ||
+        this.isSpecialNotice ||
+        this.usingLocalSafeCache ||
+        this.isLivestreamBypassed
+      ) {
         return;
       }
       if (this.isAdShowing()) return;
@@ -938,7 +977,13 @@
     }
 
     _handleSeeked() {
-      if (!this.videoId || this.isHardBlocked || this.isSpecialNotice || this.usingLocalSafeCache) {
+      if (
+        !this.videoId ||
+        this.isHardBlocked ||
+        this.isSpecialNotice ||
+        this.usingLocalSafeCache ||
+        this.isLivestreamBypassed
+      ) {
         return;
       }
       if (this.isAdShowing()) return;
@@ -947,7 +992,13 @@
     }
 
     _handlePlay() {
-      if (!this.videoId || this.isHardBlocked || this.isSpecialNotice || this.usingLocalSafeCache) {
+      if (
+        !this.videoId ||
+        this.isHardBlocked ||
+        this.isSpecialNotice ||
+        this.usingLocalSafeCache ||
+        this.isLivestreamBypassed
+      ) {
         return;
       }
       if (this.serverReady) {
@@ -1077,7 +1128,8 @@
         !this.videoId ||
         this.isHardBlocked ||
         this.isSpecialNotice ||
-        this.usingLocalSafeCache
+        this.usingLocalSafeCache ||
+        this.isLivestreamBypassed
       ) {
         return;
       }

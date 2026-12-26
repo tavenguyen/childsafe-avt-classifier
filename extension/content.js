@@ -111,12 +111,21 @@
       const subtitle = mapped
         ? mapped.subtitle
         : state.message || "Không thể phân tích video này lúc này.";
+      const allowBypass = code === "UNSUPPORTED_LIVESTREAM";
       if (overlay && typeof overlay.showNotice === "function") {
         safeCall(overlay, "showNotice", {
           key: mapped ? mapped.key : undefined,
           title,
           subtitle,
           code,
+          allowBypass,
+          bypassLabel: "Xem livestream (tắt tạm phiên này)",
+          onBypass: allowBypass
+            ? () => {
+                safeCall(beepController, "stopImmediate");
+                safeCall(adapter, "bypassCurrentLivestream");
+              }
+            : null,
         });
       } else {
         safeCall(overlay, "showSafeCurtain", title, subtitle);
