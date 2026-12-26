@@ -656,6 +656,7 @@ class HybridTranscriptEngine:
         self,
         *,
         device: str = "cpu",
+        whisper_device: str | None = None,
         whisper_model: str = DEFAULT_WHISPER_MODEL,
         whisper_revision: str = DEFAULT_WHISPER_REVISION,
         vi_whisper_model: str = "",
@@ -679,6 +680,11 @@ class HybridTranscriptEngine:
         vi_lexicon_path: Path = DEFAULT_VI_LEXICON_PATH,
     ) -> None:
         self._device = device.lower()
+        self._whisper_device = (
+            whisper_device.strip().lower()
+            if whisper_device and whisper_device.strip()
+            else self._device
+        )
         self._whisper_model_name = whisper_model
         self._whisper_revision = whisper_revision
         self._vi_whisper_model_name = vi_whisper_model.strip()
@@ -737,6 +743,10 @@ class HybridTranscriptEngine:
     @property
     def vi_asr_ready(self) -> bool:
         return self._whisper_vi is not None
+
+    @property
+    def whisper_device(self) -> str:
+        return self._whisper_device
 
     def _get_sticky_lang(self, video_id: str | None) -> str | None:
         if not video_id:
@@ -853,12 +863,30 @@ class HybridTranscriptEngine:
         from faster_whisper import WhisperModel
         from transformers import AutoTokenizer
 
-        if self._device == "cuda":
-            compute_type = "int8_float16"
-            whisper_device = "cuda"
-        else:
-            compute_type = "int8"
-            whisper_device = "cpu"
+        def _load_whisper_with_cpu_fallback(target: str, label: str) -> Any:
+            if self._whisper_device == "cuda":
+                try:
+                    return WhisperModel(
+                        target,
+                        device="cuda",
+                        compute_type="int8_float16",
+                    )
+                except (RuntimeError, OSError, ValueError) as exc:
+                    short_msg = str(exc).replace("\n", " ")[:180]
+                    logger.warning(
+                        "Whisper (%s) failed on CUDA (%s: %s); falling back to CPU int8.",
+                        label,
+                        type(exc).__name__,
+                        short_msg,
+                    )
+                    if label == "multilingual":
+                        self._whisper_device = "cpu"
+            return WhisperModel(
+                target,
+                device="cpu",
+                compute_type="int8",
+                cpu_threads=self._whisper_cpu_threads,
+            )
 
         whisper_target = self._whisper_model_name
         whisper_rev = self._whisper_revision.strip().lower()
@@ -873,13 +901,7 @@ class HybridTranscriptEngine:
             )
             whisper_target = snapshot_download(repo_id=repo_id, revision=whisper_rev)
 
-        whisper_kwargs: dict[str, Any] = {
-            "device": whisper_device,
-            "compute_type": compute_type,
-        }
-        if whisper_device == "cpu":
-            whisper_kwargs["cpu_threads"] = self._whisper_cpu_threads
-        self._whisper = WhisperModel(whisper_target, **whisper_kwargs)
+        self._whisper = _load_whisper_with_cpu_fallback(whisper_target, "multilingual")
 
         if self._vi_whisper_model_name:
             try:
@@ -895,7 +917,7 @@ class HybridTranscriptEngine:
                         repo_id=self._vi_whisper_model_name,
                         revision=vi_rev,
                     )
-                self._whisper_vi = WhisperModel(vi_target, **whisper_kwargs)
+                self._whisper_vi = _load_whisper_with_cpu_fallback(vi_target, "vi")
             except Exception as exc:
                 short_msg = str(exc).replace("\n", " ")[:180]
                 logger.warning(

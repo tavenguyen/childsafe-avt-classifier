@@ -272,6 +272,7 @@ class CausalFusionAVEngine:
         ast_revision: str = DEFAULT_AST_REVISION,
         model_version: str = "causal_fusion_v3",
         max_pending: int = 12,
+        gpu_lock: Any | None = None,
     ) -> None:
         self._weights_path = Path(weights_path)
         self._model_config_path = Path(model_config_path)
@@ -301,6 +302,7 @@ class CausalFusionAVEngine:
         self._ast: Any = None
         self._max_pending = max(1, max_pending)
         self._pending_count = 0
+        self._gpu_lock = gpu_lock
         self._gpu_sem_state: tuple[asyncio.AbstractEventLoop, asyncio.Semaphore] | None = None
 
     def _get_gpu_sem(self) -> asyncio.Semaphore:
@@ -582,7 +584,14 @@ class CausalFusionAVEngine:
             )
         self._pending_count += 1
         try:
+            if self._gpu_lock is not None:
+                async with self._gpu_lock.acquire(priority=0):
+                    return await asyncio.to_thread(
+                        lambda: [self._infer_single_sync(item) for item in items]
+                    )
             async with self._get_gpu_sem():
-                return await asyncio.to_thread(lambda: [self._infer_single_sync(item) for item in items])
+                return await asyncio.to_thread(
+                    lambda: [self._infer_single_sync(item) for item in items]
+                )
         finally:
             self._pending_count -= 1

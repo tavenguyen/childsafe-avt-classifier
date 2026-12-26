@@ -3080,6 +3080,26 @@ def create_helper_app(
         except httpx.HTTPError:
             return _error_response(502, "UPSTREAM_UNREACHABLE", "Backend is unreachable")
 
+    @app.get("/api/v1/video/{video_id}/captions")
+    async def get_video_captions(video_id: str) -> Response:
+        try:
+            build_youtube_watch_url(video_id)
+        except InvalidVideoError as exc:
+            return _error_response(400, exc.error_code, exc.detail)
+        cached_entry = cache.get(video_id)
+        if cached_entry is None or not cached_entry.caption_json3_url:
+            return JSONResponse({"video_id": video_id, "beep_spans": []})
+        caption_spans = await caption_store.get_spans(
+            video_id,
+            cached_entry.caption_json3_url,
+            cached_entry.user_agent,
+        )
+        spans_payload = [
+            {"start_sec": s, "end_sec": e, "mode": "beep", "word": "[REDACTED]"}
+            for s, e in caption_spans
+        ]
+        return JSONResponse({"video_id": video_id, "beep_spans": spans_payload})
+
     @app.post("/api/v1/url/check", response_model=URLCheckResponse)
     async def url_check(req: URLCheckRequest) -> URLCheckResponse:
         blocked = _match_blocklist_domain(req.hostname, local_blocklist)

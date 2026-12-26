@@ -202,6 +202,7 @@ def create_app(
     state_store: StateStore | None = None,
     url_checker: UrlChecker | None = None,
     demo_cache: DemoCache | None = None,
+    gpu_lock: Any | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application instance."""
     cfg = settings if settings is not None else get_settings()
@@ -287,6 +288,7 @@ def create_app(
             demo_cache=resolved_demo_cache,
             settings=cfg,
             media_decoder=media_decoder,
+            gpu_lock=gpu_lock,
         )
 
         logger.info("ChildSafe API started (env=%s, mock_mode=%s)", cfg.env, cfg.mock_mode)

@@ -1205,3 +1205,123 @@ def test_load_vi_asr_local_dir_and_fail_open(
     engine_fail_open.load()
     assert engine_fail_open.is_ready is True
     assert engine_fail_open.vi_asr_ready is False
+
+
+@pytest.mark.asyncio
+async def test_priority_gpu_lock_av_preempts_whisper() -> None:
+    import asyncio
+
+    from childsafe_api.services.gpu_lock import PriorityGPULock
+
+    lock = PriorityGPULock()
+    order: list[str] = []
+    holder_entered = asyncio.Event()
+    release_holder = asyncio.Event()
+
+    async def _holder() -> None:
+        async with lock.acquire(priority=1):
+            holder_entered.set()
+            await release_holder.wait()
+
+    async def _whisper() -> None:
+        async with lock.acquire(priority=1):
+            order.append("whisper")
+
+    async def _av() -> None:
+        async with lock.acquire(priority=0):
+            order.append("av")
+
+    async def _cancelled_waiter() -> None:
+        async with lock.acquire(priority=0):
+            order.append("cancelled")
+
+    t_holder = asyncio.create_task(_holder())
+    await holder_entered.wait()
+
+    t_whisper = asyncio.create_task(_whisper())
+    await asyncio.sleep(0)
+    t_cancelled = asyncio.create_task(_cancelled_waiter())
+    await asyncio.sleep(0)
+    t_av = asyncio.create_task(_av())
+    await asyncio.sleep(0)
+
+    t_cancelled.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t_cancelled
+
+    release_holder.set()
+    await asyncio.gather(t_holder, t_whisper, t_av)
+
+    assert order == ["av", "whisper"]
+    assert lock.locked is False
+
+
+def test_hybrid_transcript_engine_whisper_device_split_and_cpu_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    en_onnx = tmp_path / "en_model.onnx"
+    en_onnx.write_bytes(b"fake-en-onnx-bytes")
+    en_sha = hashlib.sha256(b"fake-en-onnx-bytes").hexdigest()
+
+    class _FakeSessionOptions:
+        def __init__(self) -> None:
+            self.intra_op_num_threads = 0
+            self.inter_op_num_threads = 0
+            self.enable_mem_pattern = False
+
+    fake_ort = types.SimpleNamespace(
+        SessionOptions=_FakeSessionOptions,
+        InferenceSession=lambda *args, **kwargs: types.SimpleNamespace(args=args, kwargs=kwargs),
+    )
+    fake_transformers = types.SimpleNamespace(
+        AutoTokenizer=types.SimpleNamespace(
+            from_pretrained=lambda *args, **kwargs: types.SimpleNamespace()
+        )
+    )
+    whisper_calls: list[dict[str, object]] = []
+
+    def _cuda_fail_then_cpu(target: str, **kwargs: object) -> object:
+        whisper_calls.append({"target": target, **kwargs})
+        if kwargs.get("device") == "cuda":
+            raise RuntimeError("cuDNN library not found")
+        return types.SimpleNamespace(target=target, kwargs=kwargs)
+
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+    monkeypatch.setitem(
+        sys.modules,
+        "faster_whisper",
+        types.SimpleNamespace(WhisperModel=_cuda_fail_then_cpu),
+    )
+
+    vi_asr_dir = tmp_path / "phowhisper-small-ct2"
+    vi_asr_dir.mkdir()
+
+    engine = HybridTranscriptEngine(
+        device="cpu",
+        whisper_device="cuda",
+        roberta_onnx_path=str(en_onnx),
+        roberta_onnx_sha256=en_sha,
+        vi_whisper_model=str(vi_asr_dir),
+    )
+    assert engine._device == "cpu"
+    assert engine.whisper_device == "cuda"
+
+    engine.load()
+    assert engine.is_ready is True
+    assert engine.en_ready is True
+    assert engine.vi_asr_ready is True
+    assert engine._device == "cpu"
+    assert engine.whisper_device == "cpu"
+    assert engine._onnx_session is not None
+    assert engine._roberta_torch is None
+
+    # First call tried CUDA and fell back to CPU; subsequent VI load went straight to CPU.
+    assert whisper_calls[0]["device"] == "cuda"
+    assert whisper_calls[0]["compute_type"] == "int8_float16"
+    assert whisper_calls[1]["device"] == "cpu"
+    assert whisper_calls[1]["compute_type"] == "int8"
+    assert whisper_calls[2]["target"] == str(vi_asr_dir)
+    assert whisper_calls[2]["device"] == "cpu"
+    assert whisper_calls[2]["compute_type"] == "int8"

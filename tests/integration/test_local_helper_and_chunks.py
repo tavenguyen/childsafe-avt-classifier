@@ -1764,3 +1764,106 @@ def test_merge_caption_spans_into_payload_upgrades_and_dedups() -> None:
         "mode": "beep",
         "word": "[REDACTED]",
     }
+
+
+@pytest.mark.asyncio
+async def test_video_captions_invalid_id_returns_400() -> None:
+    app = local_helper.create_helper_app(
+        "https://demo.modal.run",
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200)),
+        dns_resolver=_fake_public_dns,
+    )
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8000",
+        ) as client,
+    ):
+        resp = await client.get("/api/v1/video/short/captions")
+        assert resp.status_code == 400
+        assert resp.json()["error_code"] == "INVALID_VIDEO"
+
+
+@pytest.mark.asyncio
+async def test_video_captions_uncached_returns_empty() -> None:
+    app = local_helper.create_helper_app(
+        "https://demo.modal.run",
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200)),
+        dns_resolver=_fake_public_dns,
+    )
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8000",
+        ) as client,
+    ):
+        resp = await client.get("/api/v1/video/dQw4w9WgXcQ/captions")
+        assert resp.status_code == 200
+        assert resp.json() == {"video_id": "dQw4w9WgXcQ", "beep_spans": []}
+
+
+@pytest.mark.asyncio
+async def test_video_captions_cached_returns_redacted_beep_spans(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    video_id = "kfbiwQ2Hdg8"
+    caption_url = f"https://www.youtube.com/api/timedtext?v={video_id}&lang=vi&fmt=json3"
+
+    def _fake_ytdlp(watch_url: str, timeout_sec: float) -> dict[str, Any]:
+        _ = (watch_url, timeout_sec)
+        return {
+            "is_live": False,
+            "age_limit": 0,
+            "duration": 120,
+            "url": _FAKE_CDN_URL,
+            "automatic_captions": {
+                "vi": [{"ext": "json3", "url": caption_url}],
+            },
+        }
+
+    called_args: list[tuple[str, str | None, str | None]] = []
+
+    async def _fake_get_spans(
+        _self: local_helper._CaptionSpanStore,
+        vid: str,
+        url: str | None,
+        user_agent: str | None = None,
+    ) -> tuple[tuple[float, float], ...]:
+        called_args.append((vid, url, user_agent))
+        return ((1.25, 1.95), (16.4, 16.9))
+
+    monkeypatch.setattr(local_helper, "_extract_ytdlp_info_sync", _fake_ytdlp)
+    monkeypatch.setattr(local_helper._CaptionSpanStore, "get_spans", _fake_get_spans)
+
+    app = local_helper.create_helper_app(
+        "https://demo.modal.run",
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200)),
+        dns_resolver=_fake_public_dns,
+    )
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8000",
+        ) as client,
+    ):
+        prep = await client.post(
+            "/api/v1/video/prepare",
+            json={"video_id": video_id, "session_id": str(uuid4())},
+        )
+        assert prep.status_code == 200
+
+        resp = await client.get(f"/api/v1/video/{video_id}/captions")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["video_id"] == video_id
+        assert body["beep_spans"] == [
+            {"start_sec": 1.25, "end_sec": 1.95, "mode": "beep", "word": "[REDACTED]"},
+            {"start_sec": 16.4, "end_sec": 16.9, "mode": "beep", "word": "[REDACTED]"},
+        ]
+        assert all(span["mode"] == "beep" and span["word"] == "[REDACTED]" for span in body["beep_spans"])
+        assert len(called_args) == 1
+        assert called_args[0][0] == video_id
+        assert called_args[0][1] == caption_url

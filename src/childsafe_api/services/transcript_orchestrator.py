@@ -54,6 +54,7 @@ class TranscriptOrchestrator:
         single_flight: SingleFlight | None = None,
         media_decoder: MediaDecoder | None = None,
         concurrency_limit: int = 1,
+        gpu_lock: Any | None = None,
     ) -> None:
         self._state_store = state_store
         self._transcript_engine = transcript_engine
@@ -62,6 +63,7 @@ class TranscriptOrchestrator:
         self._single_flight = single_flight if single_flight is not None else SingleFlight()
         self._media_decoder = media_decoder
         self._semaphore = asyncio.Semaphore(max(1, concurrency_limit))
+        self._gpu_lock = gpu_lock
 
     async def infer_transcript(
         self,
@@ -146,14 +148,25 @@ class TranscriptOrchestrator:
                 )
 
             async with self._semaphore:
-                output = await self._transcript_engine.infer_chunk(
-                    pcm_bytes,
-                    req.chunk_start_sec,
-                    req.chunk_end_sec,
-                    audio_lang=req.audio_lang,
-                    audio_lang_source=audio_lang_source,
-                    video_id=req.video_id,
-                )
+                if self._gpu_lock is not None:
+                    async with self._gpu_lock.acquire(priority=1):
+                        output = await self._transcript_engine.infer_chunk(
+                            pcm_bytes,
+                            req.chunk_start_sec,
+                            req.chunk_end_sec,
+                            audio_lang=req.audio_lang,
+                            audio_lang_source=audio_lang_source,
+                            video_id=req.video_id,
+                        )
+                else:
+                    output = await self._transcript_engine.infer_chunk(
+                        pcm_bytes,
+                        req.chunk_start_sec,
+                        req.chunk_end_sec,
+                        audio_lang=req.audio_lang,
+                        audio_lang_source=audio_lang_source,
+                        video_id=req.video_id,
+                    )
 
             payload: dict[str, Any] = {
                 "language": output.language,

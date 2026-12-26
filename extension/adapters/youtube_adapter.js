@@ -849,7 +849,10 @@
         return;
       }
 
-      // 4. Start Look-ahead Scheduler & dispatch immediate safe_start window.
+      // 4. Fire-and-forget instant captions preload (never blocks curtain or AV window 0).
+      this._preloadVideoCaptions(gen, this.videoId);
+
+      // 5. Start Look-ahead Scheduler & dispatch immediate safe_start window.
       this.bootstrapRetryCount = 0;
       this._tickScheduler(gen, true);
       if (this.schedulerTimer !== null) {
@@ -1579,6 +1582,43 @@
         this._releaseSafeStartCurtain(gen);
       }
       this._maybePromoteToSafeCache(this.videoEl);
+    }
+
+    /**
+     * Fire-and-forget preload of pre-censored YouTube caption beep spans.
+     * Never throws or blocks Safe Curtain / playback.
+     * @param {number} gen
+     * @param {string} videoId
+     */
+    async _preloadVideoCaptions(gen, videoId) {
+      try {
+        const res = await this._sendMessage({
+          type: "GET_VIDEO_CAPTIONS",
+          video_id: videoId,
+        });
+        if (
+          gen !== this.navigationGen ||
+          !this.mounted ||
+          this.isHardBlocked ||
+          this.videoId !== videoId
+        ) {
+          return;
+        }
+        if (
+          res &&
+          res.ok &&
+          res.data &&
+          Array.isArray(res.data.beep_spans) &&
+          res.data.beep_spans.length > 0
+        ) {
+          this.sawBeepOrMute = true;
+          this.callbacks.onBeepSpans(res.data.beep_spans, {
+            source: "yt_captions",
+          });
+        }
+      } catch {
+        // Fail-open silently; real-time Whisper transcript path still protects audio.
+      }
     }
   }
 

@@ -36,6 +36,7 @@ const TIMEOUT_MS = Object.freeze({
   STEADY_STATE: 12_000,
   URL_CHECK: 3_000,
   READY: 5_000,
+  CAPTIONS: 4_000,
 });
 
 const MAX_RETRIES = 2;
@@ -51,6 +52,7 @@ const ALLOWED_MESSAGE_TYPES = new Set([
   "INFER_TRANSCRIPT",
   "RESET_SESSION",
   "GET_VIDEO_STATUS",
+  "GET_VIDEO_CAPTIONS",
   "ABORT_TAB",
   "BLOCK_ADULT_PAGE",
 ]);
@@ -1072,6 +1074,53 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           tabId,
           maxRetries: 0,
         });
+      }
+
+      case "GET_VIDEO_CAPTIONS": {
+        const videoId = message.video_id || "";
+        if (!YOUTUBE_VIDEO_ID_RE.test(videoId)) {
+          return {
+            ok: false,
+            status: 422,
+            data: { video_id: videoId, beep_spans: [] },
+            error_code: "INVALID_VIDEO_ID",
+            detail: "Invalid YouTube video_id",
+            aborted: false,
+            timed_out: false,
+          };
+        }
+        const res = await backendFetch({
+          path: `/api/v1/video/${encodeURIComponent(videoId)}/captions`,
+          method: "GET",
+          timeoutMs: TIMEOUT_MS.CAPTIONS,
+          tabId,
+          maxRetries: 0,
+        });
+        if (!res.ok || res.status !== 200 || !res.data) {
+          return {
+            ok: false,
+            status: res.status,
+            data: { video_id: videoId, beep_spans: [] },
+            error_code: res.error_code,
+            detail: res.detail,
+            aborted: res.aborted,
+            timed_out: res.timed_out,
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          data: {
+            video_id: videoId,
+            beep_spans: Array.isArray(res.data.beep_spans)
+              ? res.data.beep_spans
+              : [],
+          },
+          error_code: null,
+          detail: null,
+          aborted: false,
+          timed_out: false,
+        };
       }
 
       case "BLOCK_ADULT_PAGE": {

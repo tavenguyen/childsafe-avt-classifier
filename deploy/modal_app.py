@@ -28,8 +28,11 @@ Provisioning commands (replace placeholder values; never commit real secrets):
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import logging
 import os
+import site
 import threading
 from pathlib import Path
 from typing import Any
@@ -209,6 +212,33 @@ childsafe_image = (
 )
 
 
+def _preload_nvidia_cuda_libs() -> None:
+    """Ensure pip-installed cuBLAS/cuDNN shared libraries are visible to CTranslate2."""
+    lib_dirs: list[str] = []
+    for sp in site.getsitepackages():
+        sp_path = Path(sp)
+        for sub in ("cublas", "cudnn"):
+            candidate = sp_path / "nvidia" / sub / "lib"
+            if candidate.is_dir():
+                lib_dirs.append(str(candidate))
+    if not lib_dirs:
+        return
+
+    existing_ld = os.environ.get("LD_LIBRARY_PATH", "")
+    parts = [p for p in existing_ld.split(":") if p]
+    for d in reversed(lib_dirs):
+        if d not in parts:
+            parts.insert(0, d)
+    os.environ["LD_LIBRARY_PATH"] = ":".join(parts)
+
+    for lib_dir in lib_dirs:
+        base = Path(lib_dir)
+        for pattern in ("libcublas.so.12*", "libcudnn*.so.9*"):
+            for so_path in sorted(base.glob(pattern)):
+                with contextlib.suppress(OSError):
+                    ctypes.CDLL(str(so_path), mode=ctypes.RTLD_GLOBAL)
+
+
 @app.cls(
     image=childsafe_image,
     gpu="T4",
@@ -230,6 +260,7 @@ class ChildSafeBackend:
 
     def _load_transcript_background(self, onnx_path: str, onnx_sha256: str) -> None:
         """Load faster-whisper small + SHA-256 verified EN/VI ONNX models off the startup path."""
+        _preload_nvidia_cuda_libs()
         if not onnx_path.strip() or not onnx_sha256.strip():
             logger.warning(
                 "Transcript engine not loaded: CHILDSAFE_ROBERTA_ONNX_PATH and "
@@ -238,6 +269,7 @@ class ChildSafeBackend:
             return
         try:
             self._transcript_engine.load()
+            whisper_device = str(getattr(self._transcript_engine, "whisper_device", "cpu"))
             en_ready = bool(
                 getattr(
                     self._transcript_engine,
@@ -254,7 +286,9 @@ class ChildSafeBackend:
             )
             vi_asr_ready = bool(getattr(self._transcript_engine, "vi_asr_ready", False))
             logger.info(
-                "Transcript engine load finished on CPU: en_ready=%s, vi_ready=%s, vi_asr_ready=%s",
+                "Transcript engine load finished: whisper_device=%s, en_ready=%s, "
+                "vi_ready=%s, vi_asr_ready=%s",
+                whisper_device,
                 en_ready,
                 vi_ready,
                 vi_asr_ready,
@@ -279,13 +313,16 @@ class ChildSafeBackend:
         from childsafe_api.adapters.url_checker import HybridUrlChecker
         from childsafe_api.core.config import Settings
         from childsafe_api.main import create_app
+        from childsafe_api.services.gpu_lock import PriorityGPULock
 
         os.environ.setdefault("HF_HOME", "/opt/hf_cache")
+        gpu_lock = PriorityGPULock()
 
         cfg = Settings(
             mock_mode=False,
             demo_cache_dir=_DEMO_CACHE_MOUNT,
             transcript_device="cpu",
+            whisper_device="cuda",
             model_dir=_MODEL_DIR,
             model_weights=_MODEL_WEIGHTS_PATH,
             model_config_path=_MODEL_CONFIG_PATH,
@@ -305,14 +342,16 @@ class ChildSafeBackend:
             siglip_revision=_PINNED_SIGLIP_REVISION,
             ast_model_id=_PINNED_AST_MODEL_ID,
             ast_revision=_PINNED_AST_REVISION,
+            gpu_lock=gpu_lock,
         )
         av_engine.load()
         av_engine.warmup(iterations=5)
         self._av_engine = av_engine
 
-        # 2. Construct HybridTranscriptEngine (CPU) and start background daemon loader.
+        # 2. Construct HybridTranscriptEngine (Whisper on CUDA, ONNX INT8 classifiers on CPU).
         transcript_engine = HybridTranscriptEngine(
             device="cpu",
+            whisper_device="cuda",
             whisper_model=(
                 str(_WHISPER_LOCAL_DIR) if _WHISPER_LOCAL_DIR.is_dir() else cfg.whisper_model
             ),
@@ -410,6 +449,7 @@ class ChildSafeBackend:
             state_store=state_store,
             url_checker=url_checker,
             demo_cache=demo_cache,
+            gpu_lock=gpu_lock,
         )
         self._app = fastapi_app
 
