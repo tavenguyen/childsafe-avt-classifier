@@ -34,6 +34,7 @@ from childsafe_api.adapters.transcript_engine import (
     _compute_max_new_tokens,
     _merge_subword_timestamps,
     _scan_strict_cross_boundary,
+    _should_use_vad_filter,
     _softmax_prob_toxic,
     build_beep_spans,
     clip_spans_to_range,
@@ -873,7 +874,7 @@ def test_verify_label_order_sanity_and_tr_version() -> None:
     with pytest.raises(RuntimeError, match="Label order sanity check failed"):
         verify_label_order_sanity([0.9], [0.1])
 
-    assert _TR_VERSION == "tr_v5"
+    assert _TR_VERSION == "tr_v6"
 
 
 def test_split_words_into_sentences_punctuation_and_max_words() -> None:
@@ -1843,6 +1844,91 @@ def test_filter_hallucinated_segments_compression_ratio_and_strict_exemption() -
 def test_strict_lexicon_vai_lon_vs_lon_nguoc() -> None:
     assert _STRICT_LEXICON_MATCHER.matches_text("vãi lộn") is True
     assert _STRICT_LEXICON_MATCHER.matches_text("lộn ngược") is False
+
+
+def test_should_use_vad_filter_adaptive_clipping() -> None:
+    import numpy as np
+
+    assert _should_use_vad_filter(np.array([], dtype=np.float32)) is True
+    # Normal speech (~0.08 amplitude) keeps Silero VAD enabled.
+    assert _should_use_vad_filter(np.full(1600, 0.08, dtype=np.float32)) is True
+    # Ambient noise (peak=0.20, rms~0.05) keeps Silero VAD enabled.
+    noise = np.zeros(1600, dtype=np.float32)
+    noise[::16] = 0.20
+    assert float(np.max(np.abs(noise))) == pytest.approx(0.20)
+    assert float(np.sqrt(np.mean(np.square(noise, dtype=np.float64)))) == pytest.approx(0.05)
+    assert _should_use_vad_filter(noise) is True
+    # Heavily clipped scream (peak=1.0, rms>=0.25) bypasses VAD.
+    clipped = np.full(1600, 1.0, dtype=np.float32)
+    clipped[1::2] = -1.0
+    assert _should_use_vad_filter(clipped) is False
+    # High peak (1.0) with moderate rms (~0.50) also bypasses VAD.
+    scream = np.zeros(1600, dtype=np.float32)
+    scream[::4] = 1.0
+    assert float(np.sqrt(np.mean(np.square(scream, dtype=np.float64)))) == pytest.approx(0.50)
+    assert _should_use_vad_filter(scream) is False
+
+
+def test_strict_lexicon_phonetic_aliases_and_hard_negatives() -> None:
+    for positive in (
+        "đích mẹ",
+        "địch mẹ",
+        "địp mẹ",
+        "địp mại",
+        "địp mạng",
+        "vãi lộn",
+    ):
+        assert _STRICT_LEXICON_MATCHER.matches_text(positive) is True, (
+            f"Expected strict match for {positive!r}"
+        )
+
+    for benign in (
+        "kẻ địch mạng yếu",
+        "mua tấm vải luôn",
+        "không đủ ma lực",
+        "mục đích",
+        "kẻ địch",
+        "lộn ngược",
+    ):
+        assert _STRICT_LEXICON_MATCHER.matches_text(benign) is False, (
+            f"Unexpected strict false positive on {benign!r}"
+        )
+
+
+def test_infer_chunk_sync_bypasses_vad_on_clipped_scream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # peak=1.0, rms=0.50 (1.0 every 4th sample) -> triggers adaptive VAD bypass.
+    num_samples = 1600
+    samples = [1.0 if idx % 4 == 0 else 0.0 for idx in range(num_samples)]
+    clipped_pcm = struct.pack(f"<{num_samples}f", *samples)
+
+    whisper_vi = _FakeWhisper(
+        [
+            (
+                [_make_segment("đích mẹ cuộc đời", [("đích", 0.1, 0.4), (" mẹ", 0.4, 0.7)])],
+                _make_info("vi", 0.98),
+            )
+        ]
+    )
+    engine = HybridTranscriptEngine(device="cpu", whisper_auto_detect_lang=True)
+    engine._whisper = whisper_vi
+    engine._whisper_vi = whisper_vi
+    engine._vi_ready = True
+    monkeypatch.setattr(engine, "_score_vi_sync", lambda texts: [0.05] * len(texts))
+
+    engine._infer_chunk_sync(
+        clipped_pcm,
+        0.0,
+        8.0,
+        audio_lang="vi",
+        video_id="vid-clipped-vad-bypass",
+        audio_lang_source="metadata",
+    )
+    assert len(whisper_vi.calls) == 1
+    call = whisper_vi.calls[0]
+    assert call["vad_filter"] is False
+    assert "vad_parameters" not in call
 
 
 def test_partial_cuda_fallback_vi_cpu_and_multilingual_cuda(

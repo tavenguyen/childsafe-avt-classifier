@@ -79,6 +79,8 @@ DEFAULT_VAD_THRESHOLD = 0.20
 DEFAULT_VAD_MIN_SILENCE_MS = 400
 DEFAULT_VAD_SPEECH_PAD_MS = 500
 DEFAULT_VAD_MIN_SPEECH_MS = 120
+DEFAULT_VAD_BYPASS_MIN_PEAK = 0.90
+DEFAULT_VAD_BYPASS_MIN_RMS = 0.25
 DEFAULT_SENTENCE_GAP_SEC = 0.5
 DEFAULT_MAX_WORDS_PER_SENTENCE = 12
 DEFAULT_TOXIC_BEEP_THRESHOLD = 0.5
@@ -127,6 +129,11 @@ STRICT_UNAMBIGUOUS_TERMS: frozenset[str] = frozenset(
         "địt mẹ",
         "địt mẹ mày",
         "địt con mẹ",
+        "đích mẹ",
+        "địch mẹ",
+        "địp mẹ",
+        "địp mại",
+        "địp mạng",
         "đụ",
         "đụ cụ",
         "đụ má",
@@ -286,6 +293,19 @@ class SentenceGroup:
     start_sec: float
     end_sec: float
     words: tuple[WordTimestamp, ...]
+
+
+def _should_use_vad_filter(audio_np: Any) -> bool:
+    """Keep Silero VAD enabled except on heavily clipped/screamed audio."""
+    import numpy as np
+
+    if audio_np.size == 0:
+        return True
+    peak = float(np.max(np.abs(audio_np)))
+    if peak < DEFAULT_VAD_BYPASS_MIN_PEAK:
+        return True
+    rms = float(np.sqrt(np.mean(np.square(audio_np, dtype=np.float64))))
+    return rms < DEFAULT_VAD_BYPASS_MIN_RMS
 
 
 def _normalize_text(text: str) -> str:
@@ -1425,28 +1445,30 @@ class HybridTranscriptEngine:
             else DEFAULT_WHISPER_MAX_DECODE_SEC_CPU
         )
         max_new_tokens = _compute_max_new_tokens(chunk_end_sec - chunk_start_sec)
+        use_vad = _should_use_vad_filter(audio_np)
+        transcribe_kwargs: dict[str, Any] = {
+            "language": whisper_lang,
+            "beam_size": beam_size,
+            "best_of": 1,
+            "temperature": 0.0,
+            "max_new_tokens": max_new_tokens,
+            "repetition_penalty": DEFAULT_WHISPER_REPETITION_PENALTY,
+            "no_repeat_ngram_size": DEFAULT_WHISPER_NO_REPEAT_NGRAM_SIZE,
+            "compression_ratio_threshold": DEFAULT_WHISPER_COMPRESSION_RATIO_THRESHOLD,
+            "word_timestamps": True,
+            "vad_filter": use_vad,
+            "condition_on_previous_text": False,
+        }
+        if use_vad:
+            transcribe_kwargs["vad_parameters"] = {
+                "threshold": DEFAULT_VAD_THRESHOLD,
+                "min_silence_duration_ms": DEFAULT_VAD_MIN_SILENCE_MS,
+                "speech_pad_ms": DEFAULT_VAD_SPEECH_PAD_MS,
+                "min_speech_duration_ms": DEFAULT_VAD_MIN_SPEECH_MS,
+            }
 
         try:
-            raw_segments, info = active_whisper.transcribe(
-                audio_np,
-                language=whisper_lang,
-                beam_size=beam_size,
-                best_of=1,
-                temperature=0.0,
-                max_new_tokens=max_new_tokens,
-                repetition_penalty=DEFAULT_WHISPER_REPETITION_PENALTY,
-                no_repeat_ngram_size=DEFAULT_WHISPER_NO_REPEAT_NGRAM_SIZE,
-                compression_ratio_threshold=DEFAULT_WHISPER_COMPRESSION_RATIO_THRESHOLD,
-                word_timestamps=True,
-                vad_filter=True,
-                vad_parameters={
-                    "threshold": DEFAULT_VAD_THRESHOLD,
-                    "min_silence_duration_ms": DEFAULT_VAD_MIN_SILENCE_MS,
-                    "speech_pad_ms": DEFAULT_VAD_SPEECH_PAD_MS,
-                    "min_speech_duration_ms": DEFAULT_VAD_MIN_SPEECH_MS,
-                },
-                condition_on_previous_text=False,
-            )
+            raw_segments, info = active_whisper.transcribe(audio_np, **transcribe_kwargs)
             raw_segments = _collect_bounded_segments(
                 raw_segments,
                 max_seek_passes=DEFAULT_WHISPER_MAX_SEEK_PASSES,

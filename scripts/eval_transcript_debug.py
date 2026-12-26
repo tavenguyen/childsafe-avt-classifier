@@ -70,6 +70,7 @@ from childsafe_api.adapters.transcript_engine import (  # noqa: E402
     _collect_bounded_segments,
     _compute_max_new_tokens,
     _merge_subword_timestamps,
+    _should_use_vad_filter,
     filter_hallucinated_segments,
     split_words_into_sentences,
 )
@@ -136,6 +137,7 @@ class LocalAsrAnalysis:
     strict_hits: list[str]
     contextual_hits: list[str]
     vad_removed_sec: float
+    vad_bypassed: bool = False
     vad_off_checked: bool = False
     vad_off_text: str = ""
     vad_off_strict_hits: list[str] | None = None
@@ -785,8 +787,9 @@ def _print_report(
             print(f"  YT text    : {item.json3_text}")
         if item.local_asr is not None:
             la = item.local_asr
+            vad_str = "bypassed(clipped)" if la.vad_bypassed else f"{la.vad_removed_sec:.2f}s"
             print(
-                f"  Local ASR  : model={la.model_id} vad_cut={la.vad_removed_sec:.2f}s "
+                f"  Local ASR  : model={la.model_id} vad_cut={vad_str} "
                 f"strict={la.strict_hits or '-'} ctx={la.contextual_hits or '-'}"
             )
             print(f"  ASR text   : {la.kept_text or '(empty)'}")
@@ -955,13 +958,14 @@ def main(argv: list[str] | None = None) -> int:
                     int(round((chunk.end_sec - audio_window_start) * _SAMPLE_RATE)),
                 )
                 chunk_audio = audio_samples[rel_start:rel_end]
+                use_vad = _should_use_vad_filter(chunk_audio)
                 t0 = time.perf_counter()
                 _rt, kept_t, _dr, s_hits, c_hits, vad_cut = _run_asr_pass(
                     model_obj,
                     chunk_audio,
                     lang=lang,
                     chunk_start_sec=chunk.start_sec,
-                    vad_filter=True,
+                    vad_filter=use_vad,
                     matcher=matcher,
                     beam_size=args.beam_size,
                 )
@@ -1103,12 +1107,13 @@ def main(argv: list[str] | None = None) -> int:
             rel_start = max(0, int(round((chunk.start_sec - audio_window_start) * _SAMPLE_RATE)))
             rel_end = max(rel_start + 1, int(round((chunk.end_sec - audio_window_start) * _SAMPLE_RATE)))
             chunk_audio = audio_samples[rel_start:rel_end]
+            use_vad = _should_use_vad_filter(chunk_audio)
             raw_t, kept_t, dropped, s_hits, c_hits, vad_cut = _run_asr_pass(
                 whisper_model,
                 chunk_audio,
                 lang=lang,
                 chunk_start_sec=chunk.start_sec,
-                vad_filter=True,
+                vad_filter=use_vad,
                 matcher=matcher,
                 beam_size=args.beam_size,
             )
@@ -1120,8 +1125,9 @@ def main(argv: list[str] | None = None) -> int:
                 strict_hits=s_hits,
                 contextual_hits=c_hits,
                 vad_removed_sec=vad_cut,
+                vad_bypassed=not use_vad,
             )
-            need_vad_off = bool(
+            need_vad_off = use_vad and bool(
                 (chunk.check_marks or vad_cut > _VAD_COMPARE_MIN_CUT_SEC)
                 and not s_hits
                 and not c_hits
