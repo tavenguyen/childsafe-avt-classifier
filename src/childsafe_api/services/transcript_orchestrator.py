@@ -59,6 +59,8 @@ class TranscriptOrchestrator:
         media_decoder: MediaDecoder | None = None,
         concurrency_limit: int = 1,
         gpu_lock: Any | None = None,
+        gpu_infer_timeout_sec: float = 12.0,
+        cpu_infer_timeout_sec: float = 20.0,
     ) -> None:
         self._state_store = state_store
         self._transcript_engine = transcript_engine
@@ -68,6 +70,8 @@ class TranscriptOrchestrator:
         self._media_decoder = media_decoder
         self._semaphore = asyncio.Semaphore(max(1, concurrency_limit))
         self._gpu_lock = gpu_lock
+        self._gpu_infer_timeout_sec = gpu_infer_timeout_sec
+        self._cpu_infer_timeout_sec = cpu_infer_timeout_sec
 
     async def infer_transcript(
         self,
@@ -157,7 +161,16 @@ class TranscriptOrchestrator:
                 if self._gpu_lock is not None:
                     uses_gpu_fn = getattr(self._transcript_engine, "uses_gpu_for_lang", None)
                     if callable(uses_gpu_fn):
-                        use_gpu_lock = bool(uses_gpu_fn(req.audio_lang))
+                        try:
+                            use_gpu_lock = bool(
+                                uses_gpu_fn(
+                                    req.audio_lang,
+                                    video_id=engine_video_id,
+                                    audio_lang_source=audio_lang_source,
+                                )
+                            )
+                        except TypeError:
+                            use_gpu_lock = bool(uses_gpu_fn(req.audio_lang))
                     else:
                         use_gpu_lock = (
                             getattr(self._transcript_engine, "whisper_device", "cpu") == "cuda"
@@ -175,7 +188,7 @@ class TranscriptOrchestrator:
                                         audio_lang_source=audio_lang_source,
                                         video_id=engine_video_id,
                                     ),
-                                    timeout=12.0,
+                                    timeout=self._gpu_infer_timeout_sec,
                                 )
                             except TimeoutError as exc:
                                 raise AppError(
@@ -200,7 +213,7 @@ class TranscriptOrchestrator:
                                 audio_lang_source=audio_lang_source,
                                 video_id=engine_video_id,
                             ),
-                            timeout=12.0,
+                            timeout=self._cpu_infer_timeout_sec,
                         )
                     except TimeoutError as exc:
                         raise AppError(

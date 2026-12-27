@@ -1440,6 +1440,17 @@ def test_load_env_file_safe_rejects_symlink(tmp_path: Path) -> None:
         local_helper.load_env_file_safe(link)
 
 
+def test_load_env_file_safe_rejects_symlink_mocked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "mocked_link.env"
+    target.write_text("CHILDSAFE_HELPER_PORT=8080\n", encoding="utf-8")
+    monkeypatch.setattr(Path, "is_symlink", lambda self: self == target)
+    with pytest.raises(ValueError, match="symlink"):
+        local_helper.load_env_file_safe(target)
+
+
 def test_load_env_file_safe_rejects_nul_byte(tmp_path: Path) -> None:
     env_file = tmp_path / "nul.env"
     env_file.write_bytes(b"CHILDSAFE_HELPER_PORT=8080\x00\n")

@@ -295,6 +295,17 @@ class SentenceGroup:
     words: tuple[WordTimestamp, ...]
 
 
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    """Convert `val` to a finite float, returning `default` for None/invalid/non-finite."""
+    if val is None:
+        return default
+    try:
+        out = float(val)
+    except (TypeError, ValueError):
+        return default
+    return out if math.isfinite(out) else default
+
+
 def _should_use_vad_filter(audio_np: Any) -> bool:
     """Keep Silero VAD enabled except on heavily clipped/screamed audio."""
     import numpy as np
@@ -302,9 +313,11 @@ def _should_use_vad_filter(audio_np: Any) -> bool:
     if audio_np.size == 0:
         return True
     peak = float(np.max(np.abs(audio_np)))
-    if peak < DEFAULT_VAD_BYPASS_MIN_PEAK:
+    if not math.isfinite(peak) or peak < DEFAULT_VAD_BYPASS_MIN_PEAK:
         return True
     rms = float(np.sqrt(np.mean(np.square(audio_np, dtype=np.float64))))
+    if not math.isfinite(rms):
+        return True
     return rms < DEFAULT_VAD_BYPASS_MIN_RMS
 
 
@@ -565,11 +578,34 @@ def _collect_bounded_segments(
     max_decode_sec: float = DEFAULT_WHISPER_MAX_DECODE_SEC_CUDA,
 ) -> list[Any]:
     """Collect faster-whisper segments with seek-pass, count, and wall-clock bounds."""
+    safe_max_seeks = max(1, int(max_seek_passes))
+    safe_max_segs = max(1, int(max_segments))
     collected: list[Any] = []
     seen_seeks: set[int] = set()
     t0 = time.perf_counter()
     try:
         for seg in segments_iter:
+            raw_seek = getattr(seg, "seek", 0)
+            seg_seek = int(raw_seek) if raw_seek is not None else 0
+            if collected and seg_seek not in seen_seeks and len(seen_seeks) + 1 > safe_max_seeks:
+                logger.warning(
+                    "Whisper segment stream truncated (truncated_reason=max_seek_passes, "
+                    "seeks=%d, max=%d, collected=%d).",
+                    len(seen_seeks) + 1,
+                    safe_max_seeks,
+                    len(collected),
+                )
+                break
+            seen_seeks.add(seg_seek)
+            collected.append(seg)
+            if len(collected) >= safe_max_segs:
+                logger.warning(
+                    "Whisper segment stream truncated (truncated_reason=max_segments, "
+                    "collected=%d, max=%d).",
+                    len(collected),
+                    safe_max_segs,
+                )
+                break
             elapsed = time.perf_counter() - t0
             if elapsed > max_decode_sec:
                 logger.warning(
@@ -580,26 +616,6 @@ def _collect_bounded_segments(
                     len(collected),
                 )
                 break
-            if len(collected) >= max_segments:
-                logger.warning(
-                    "Whisper segment stream truncated (truncated_reason=max_segments, "
-                    "collected=%d, max=%d).",
-                    len(collected),
-                    max_segments,
-                )
-                break
-            seg_seek = int(getattr(seg, "seek", 0))
-            if seg_seek not in seen_seeks and len(seen_seeks) + 1 > max_seek_passes:
-                logger.warning(
-                    "Whisper segment stream truncated (truncated_reason=max_seek_passes, "
-                    "seeks=%d, max=%d, collected=%d).",
-                    len(seen_seeks) + 1,
-                    max_seek_passes,
-                    len(collected),
-                )
-                break
-            seen_seeks.add(seg_seek)
-            collected.append(seg)
     finally:
         close_fn = getattr(segments_iter, "close", None)
         if callable(close_fn):
@@ -1003,26 +1019,65 @@ class HybridTranscriptEngine:
     def whisper_device(self) -> str:
         return self._whisper_device
 
-    def uses_gpu_for_lang(
-        self, audio_lang: str | None, *, video_id: str | None = None
-    ) -> bool:
-        """Return True when the Whisper model active for `audio_lang` runs on CUDA."""
+    def _resolve_whisper_routing(
+        self,
+        audio_lang: str | None,
+        *,
+        video_id: str | None = None,
+        audio_lang_source: str | None = None,
+        touch_lru: bool = True,
+    ) -> tuple[str | None, bool, bool, str | None, str | None]:
+        """Resolve effective Whisper language and VI-ASR selection from a single source of truth."""
+        normalized_lang: str | None = None
+        if audio_lang is not None:
+            candidate = audio_lang.strip().lower()
+            if candidate in _WHISPER_LANG_ALLOWLIST:
+                normalized_lang = candidate
+
         sticky_lang = (
-            self._get_sticky_lang(video_id)
+            self._get_sticky_lang(video_id, touch_lru=touch_lru)
             if video_id and self._whisper_auto_detect_lang
             else None
         )
-        effective_lang = (sticky_lang or audio_lang or "").strip().lower()
-        if self._whisper_vi is not None and effective_lang.startswith("vi"):
-            return self._whisper_vi_device == "cuda"
-        return self._whisper_device == "cuda"
+        hint_allowed = bool(
+            audio_lang_source in {"metadata", "title"}
+            and normalized_lang in {"vi", "en"}
+            and not self._is_hint_rejected(video_id, normalized_lang, touch_lru=touch_lru)
+        )
+        if sticky_lang is not None:
+            whisper_lang: str | None = sticky_lang
+        elif hint_allowed:
+            whisper_lang = normalized_lang
+        elif self._whisper_auto_detect_lang:
+            whisper_lang = None
+        else:
+            whisper_lang = normalized_lang
 
-    def _get_sticky_lang(self, video_id: str | None) -> str | None:
+        use_vi_asr = self._whisper_vi is not None and whisper_lang == "vi"
+        return whisper_lang, use_vi_asr, hint_allowed, sticky_lang, normalized_lang
+
+    def uses_gpu_for_lang(
+        self,
+        audio_lang: str | None,
+        *,
+        video_id: str | None = None,
+        audio_lang_source: str | None = None,
+    ) -> bool:
+        """Return True when the Whisper model active for `audio_lang` runs on CUDA."""
+        _, use_vi_asr, _, _, _ = self._resolve_whisper_routing(
+            audio_lang,
+            video_id=video_id,
+            audio_lang_source=audio_lang_source,
+            touch_lru=False,
+        )
+        return (self._whisper_vi_device if use_vi_asr else self._whisper_device) == "cuda"
+
+    def _get_sticky_lang(self, video_id: str | None, *, touch_lru: bool = True) -> str | None:
         if not video_id:
             return None
         with self._lang_lock:
             lang = self._sticky_langs.get(video_id)
-            if lang is not None:
+            if lang is not None and touch_lru:
                 self._sticky_langs.move_to_end(video_id)
             return lang
 
@@ -1063,12 +1118,14 @@ class HybridTranscriptEngine:
             self._sticky_langs.pop(video_id, None)
             self._pending_langs.pop(video_id, None)
 
-    def _is_hint_rejected(self, video_id: str | None, lang: str | None) -> bool:
+    def _is_hint_rejected(
+        self, video_id: str | None, lang: str | None, *, touch_lru: bool = True
+    ) -> bool:
         if not video_id or not lang:
             return False
         with self._lang_lock:
             rejected = self._rejected_lang_hints.get(video_id)
-            if rejected is not None:
+            if rejected is not None and touch_lru:
                 self._rejected_lang_hints.move_to_end(video_id)
             return rejected == lang
 
@@ -1390,11 +1447,14 @@ class HybridTranscriptEngine:
     ) -> TranscriptOutput:
         import numpy as np
 
-        normalized_lang: str | None = None
-        if audio_lang is not None:
-            candidate = audio_lang.strip().lower()
-            if candidate in _WHISPER_LANG_ALLOWLIST:
-                normalized_lang = candidate
+        whisper_lang, use_vi_asr, hint_allowed, sticky_lang, normalized_lang = (
+            self._resolve_whisper_routing(
+                audio_lang,
+                video_id=video_id,
+                audio_lang_source=audio_lang_source,
+                touch_lru=True,
+            )
+        )
         lang_hint = normalized_lang or "en"
         if not pcm_bytes:
             return TranscriptOutput(language=lang_hint, action=ActionType.ALLOW, toxic_prob=0.0)
@@ -1416,22 +1476,6 @@ class HybridTranscriptEngine:
         if audio_np.size == 0 or float(np.max(np.abs(audio_np))) < 1e-5:
             return TranscriptOutput(language=lang_hint, action=ActionType.ALLOW, toxic_prob=0.0)
 
-        sticky_lang = self._get_sticky_lang(video_id) if self._whisper_auto_detect_lang else None
-        hint_allowed = bool(
-            audio_lang_source in {"metadata", "title"}
-            and normalized_lang in {"vi", "en"}
-            and not self._is_hint_rejected(video_id, normalized_lang)
-        )
-        if sticky_lang is not None:
-            whisper_lang: str | None = sticky_lang
-        elif hint_allowed:
-            whisper_lang = normalized_lang
-        elif self._whisper_auto_detect_lang:
-            whisper_lang = None
-        else:
-            whisper_lang = normalized_lang
-
-        use_vi_asr = self._whisper_vi is not None and whisper_lang == "vi"
         active_whisper = self._whisper_vi if use_vi_asr else self._whisper
         active_device = self._whisper_vi_device if use_vi_asr else self._whisper_device
         beam_size = (
@@ -1506,11 +1550,11 @@ class HybridTranscriptEngine:
             segments.append(
                 TranscriptSegment(
                     text=str(getattr(seg, "text", "")),
-                    start_sec=chunk_start_sec + float(getattr(seg, "start", 0.0)),
-                    end_sec=chunk_start_sec + float(getattr(seg, "end", 0.0)),
-                    no_speech_prob=float(getattr(seg, "no_speech_prob", 0.0)),
-                    avg_logprob=float(getattr(seg, "avg_logprob", 0.0)),
-                    compression_ratio=float(getattr(seg, "compression_ratio", 0.0)),
+                    start_sec=chunk_start_sec + _safe_float(getattr(seg, "start", 0.0)),
+                    end_sec=chunk_start_sec + _safe_float(getattr(seg, "end", 0.0)),
+                    no_speech_prob=_safe_float(getattr(seg, "no_speech_prob", 0.0)),
+                    avg_logprob=_safe_float(getattr(seg, "avg_logprob", 0.0)),
+                    compression_ratio=_safe_float(getattr(seg, "compression_ratio", 0.0)),
                     words=words,
                 )
             )
