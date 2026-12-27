@@ -4,6 +4,12 @@
 
 Research notes and system design for filtering unsafe video content on web browsers in real time. Instead of scanning an entire video upfront, the browser extension sends short look-ahead buffer windows to a backend GPU service and blocks harmful segments before playback reaches them.
 
+## Demo
+
+Synchronized side-by-side comparison on real footage: the unblocked stream (left) continues straight toward the shooting scene, while **ChildSafe AVT** (right, with live Demo HUD showing `stream: av | transcript`) triggers `HARD_BLOCK` right before it.
+
+![Side-by-side comparison: without extension vs ChildSafe AVT live HARD_BLOCK](docs/assets/showcase/hard_block_demo.gif)
+
 ## Project Showcase
 
 ### Key Metrics Snapshot
@@ -17,10 +23,6 @@ Research notes and system design for filtering unsafe video content on web brows
 | Hard Block + Demo HUD on YouTube (`1HsnvozTrhI`, `disturbing: 0.972`) | Safe Curtain (Closed Shadow DOM + Blur) |
 |---|---|
 | ![Hard Block with Demo HUD](docs/assets/showcase/hard_block_demo_hud.png) | ![Safe Curtain loading overlay](docs/assets/showcase/safe_curtain_loading.png) |
-
-| Anti-XSS `blocked.html` + Popup Ready State (`SEC-5`) | Popup Backend URL Allowlist Guard (`SEC-5`) |
-|---|---|
-| ![Blocked page XSS test and Popup ready](docs/assets/showcase/blocked_page_xss_and_popup.png) | ![Popup rejecting LAN IP](docs/assets/showcase/popup_url_allowlist_guard.png) |
 
 ### Architecture Visuals
 
@@ -124,12 +126,6 @@ uv run pytest -q tests/api tests/security tests/integration
 ```
 
 Test suites live under [tests/api](tests/api), [tests/security](tests/security), and [tests/integration](tests/integration).
-
-### Backup Demo Video
-
-Synchronized side-by-side comparison on real footage: the unblocked stream (left) continues straight toward the shooting scene, while **ChildSafe AVT** (right, with live Demo HUD showing `stream: av | transcript`) triggers `HARD_BLOCK` right before it.
-
-![Side-by-side comparison: without extension vs ChildSafe AVT live HARD_BLOCK](docs/assets/showcase/hard_block_demo.gif)
 
 ## Local Helper Service (`127.0.0.1:8000`)
 

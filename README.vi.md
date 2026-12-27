@@ -4,6 +4,12 @@
 
 Tài liệu nghiên cứu và thiết kế hệ thống lọc video không an toàn cho trẻ em ngay trên trình duyệt. Thay vì tải cả video về mới quét, extension cắt các cửa sổ đệm nằm trước con trỏ phát gửi lên backend để chấm điểm và chặn kịp trước khi khung hình nguy hiểm hiện ra.
 
+## Demo
+
+So sánh đồng bộ theo đúng giây trên cùng một video thực tế: bản không bật Extension (trái) tiếp tục chạy tới cảnh nổ súng, trong khi **ChildSafe AVT** (phải, kèm Demo HUD hiển thị `stream: av | transcript`) kích hoạt **`HARD_BLOCK`** ngay trước đó.
+
+![So sánh song song: không bật Extension vs ChildSafe AVT HARD_BLOCK trực tiếp](docs/assets/showcase/hard_block_demo.gif)
+
 ## Project Showcase
 
 ### Các chỉ số nổi bật
@@ -17,10 +23,6 @@ Tài liệu nghiên cứu và thiết kế hệ thống lọc video không an to
 | Màn khóa Hard Block + Demo HUD trên YouTube (`1HsnvozTrhI`, `disturbing: 0.972`) | Màn che Safe Curtain (Closed Shadow DOM + Blur) |
 |---|---|
 | ![Hard Block kèm Demo HUD](docs/assets/showcase/hard_block_demo_hud.png) | ![Màn che Safe Curtain](docs/assets/showcase/safe_curtain_loading.png) |
-
-| Trang `blocked.html` chống XSS + Popup Sẵn sàng (`SEC-5`) | Popup chặn URL nội bộ không hợp lệ (`SEC-5`) |
-|---|---|
-| ![Trang blocked chống XSS và Popup](docs/assets/showcase/blocked_page_xss_and_popup.png) | ![Popup từ chối IP nội bộ](docs/assets/showcase/popup_url_allowlist_guard.png) |
 
 ### Sơ đồ kiến trúc minh họa
 
@@ -124,12 +126,6 @@ uv run pytest -q tests/api tests/security tests/integration
 ```
 
 Các bộ test nằm tại [tests/api](tests/api), [tests/security](tests/security) và [tests/integration](tests/integration).
-
-### Video demo dự phòng
-
-So sánh đồng bộ theo đúng giây trên cùng một video thực tế: bản không bật Extension (trái) tiếp tục chạy tới cảnh nổ súng, trong khi **ChildSafe AVT** (phải, kèm Demo HUD hiển thị `stream: av | transcript`) kích hoạt **`HARD_BLOCK`** ngay trước đó.
-
-![So sánh song song: không bật Extension vs ChildSafe AVT HARD_BLOCK trực tiếp](docs/assets/showcase/hard_block_demo.gif)
 
 ## Local Helper Service (`127.0.0.1:8000`)
 
