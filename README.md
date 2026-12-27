@@ -57,7 +57,7 @@ The **Audio-Visual path** freezes pretrained encoders — VideoMAE (`16 × 3 × 
 
 The **Transcript path** runs `faster-whisper` for word-level timestamps followed by a toxic text classifier to flag `Toxic Speech`.
 
-## Running the Chrome Extension & Backend API (Live MVP / Local Mock)
+## Running the Chrome Extension & Local Helper
 
 ### 1. Install the Chrome Extension (3 steps)
 
@@ -65,73 +65,9 @@ The **Transcript path** runs `faster-whisper` for word-level timestamps followed
 2. Enable **Developer mode** (top-right toggle).
 3. Click **Load unpacked** and select [extension/](extension/) (fixed Extension ID: `doobekkkkfpppkegogiihocbcpihbdbe`).
 
-### 2. Configure the Backend URL
+### 2. Set up the Local Helper (`127.0.0.1:8000`)
 
-Set the backend URL in the extension popup:
-
-- **Cloud (Modal GPU — live default):** pre-configured in [extension/background.js](extension/background.js) as:
-  ```text
-  https://tavenguyen--childsafe-avt-backend-childsafebackend-web.us-east.modal.run
-  ```
-  To deploy your own instance, run `uv run modal deploy deploy/modal_app.py` (see [deploy/modal_app.py](deploy/modal_app.py)).
-- **Local testing / Local Helper:** switch the URL in the popup to `http://127.0.0.1:8000` (or `http://localhost:8000`). See [Local Helper Service (`127.0.0.1:8000`)](#local-helper-service-1270018000) to scan arbitrary YouTube videos with your home IP.
-
-### 3. Cold-Start Note
-
-The serverless Modal container sleeps after `180 s` of idle time (`scaledown_window=180`). Verified cold-start to `/healthz = 200` is `~24.1 s`. Click **"Đánh thức server"** (*Wake up server*) in the Extension Popup before opening YouTube (`Safe Curtain` displays for up to `35 s` during wake-up).
-
-### 4. Local Mock API Quick-Start
-
-PowerShell:
-
-```powershell
-$env:CHILDSAFE_MOCK_MODE="true"; $env:CHILDSAFE_ALLOWED_EXTENSION_ID="doobekkkkfpppkegogiihocbcpihbdbe"; uv run uvicorn --app-dir src childsafe_api.main:app --host 127.0.0.1 --port 8000
-```
-
-Bash:
-
-```bash
-CHILDSAFE_MOCK_MODE=true CHILDSAFE_ALLOWED_EXTENSION_ID=doobekkkkfpppkegogiihocbcpihbdbe uv run uvicorn --app-dir src childsafe_api.main:app --host 127.0.0.1 --port 8000
-```
-
-### 5. Cloud IP Bot-Block Reality & Limitations
-
-Anonymous YouTube extraction from Modal datacenter IPs was blocked across all tested clients (`9/9` with `node + ejs:github`, `5/5` with `yt-dlp-ejs`). Even with secondary-account cookies, Modal still received `HTTP 429` and missing `GVS PO Token / Data Sync ID` (`Requested format is not available`).
-
-- **What runs live 100% on Modal (`$0`):** both `Audio-Visual` (GPU T4: **`449–479 ms`** steady-state, **`0.111 ms`** cache hit, `HARD_BLOCK` verified live on `1HsnvozTrhI` at `t=12 s` with `disturbing = 0.972`) and `Transcript` (CPU `faster-whisper small` + `RoBERTa ONNX INT8`, `mean_abs_diff = 0.004689`, `2341.6 ms`) run end-to-end on the **4 pre-cached demo videos** in `/demo-cache` (`-CZ0r6ZnyNc`, `1HsnvozTrhI`, `198ZAbIoi-k`, `2UXz_cw9HAw`).
-- **Known limitations:**
-  1. New arbitrary YouTube links on the `$0` Modal cloud backend fail closed (`YOUTUBE_BOT_BLOCKED` / `INVALID_VIDEO`) without an ISP Proxy or residential IP.
-  2. Cold-start after `180 s` idle takes `~24.1 s` to wake the Modal T4 container; click **"Đánh thức server"** in the popup beforehand.
-  3. On a single IP, pressing `F5` replays cached window results (`~0.1 ms`, `0` GPU) rather than locking globally from `t=0 s` until `quorum_min_voters = 3` distinct `/24` subnets agree (`SEC-2` anti-sabotage).
-  4. Popup status text resets to *"Chưa kiểm tra"* on close/reopen even while the Modal container remains warm.
-  5. Single-user steady-state latency is verified; multi-user `P50/P95/P99` and `Peak VRAM` require running [scripts/benchmark_backend_batching.py](scripts/benchmark_backend_batching.py).
-  6. Google Safe Browsing focuses on phishing/malware rather than newly created NSFW domains outside `StevenBlack/hosts`.
-  7. In the `29,500`-rule MV3 static cap (`porn -> gambling -> malware` priority), all Layer-1 slots (`< 1 ms`) are currently filled by `porn`; remaining `porn`, `gambling`, and `malware` domains are checked at Layer 2 (`blocklist_longtail.txt`, `52,960` domains).
-
-### 6. Future Work & Scaling Path
-
-- **Support arbitrary new YouTube videos 24/7 on cloud:** plug a Static Residential / **ISP Proxy** (e.g., Webshare `~$6/mo` for 20 IPs) into `CHILDSAFE_YTDLP_PROXY_URL` inside `childsafe-secrets` — no code changes required.
-- **Zero-cost residential hosting:** run the backend locally or on a home IP where `yt-dlp` does not hit datacenter `429`/PO-Token blocks, or use [notebooks/colab_backend_server.ipynb](notebooks/colab_backend_server.ipynb).
-- **Complete demo & benchmark pack:** add `toxic_speech` (Beep `1000 Hz` + Silent Mute) and `youtube_shorts` clips to `/demo-cache` and record T4 steady-state benchmarks.
-
-Full empirical logs and production fixes: [11-live-deployment-findings-and-limitations.md](docs/concepts/backend/11-live-deployment-findings-and-limitations.md).
-
-### 7. Verification & Security Tests
-
-```bash
-uv run ruff check --select S src
-uv run bandit -r src
-uv run pip-audit --strict
-uv run pytest -q tests/api tests/security tests/integration
-```
-
-Test suites live under [tests/api](tests/api), [tests/security](tests/security), and [tests/integration](tests/integration).
-
-## Local Helper Service (`127.0.0.1:8000`)
-
-Modal runs in a US datacenter whose shared IP YouTube often blocks (`Sign in to confirm you're not a bot` / geo-block). The Local Helper runs silently on `127.0.0.1:8000` using your home IP to cut only tiny `2 s` AV (`~80–180 KB`) and `8 s` audio (`~256 KB`) chunks and forwards them to Modal GPU — **$0 proxy cost, no GPU needed locally**.
-
-### One-time setup (3 steps)
+The Local Helper runs silently on `127.0.0.1:8000` using your home IP to avoid YouTube datacenter bot checks, cuts tiny `2 s` AV (`~80–180 KB`) and `8 s` audio (`~256 KB`) chunks, and forwards them to the GPU backend — **$0 proxy cost, no local GPU required**.
 
 1. **Install `git`, `uv`, and `ffmpeg`:**
    - **Windows (PowerShell):**
@@ -162,13 +98,17 @@ Modal runs in a US datacenter whose shared IP YouTube often blocks (`Sign in to 
      cd childsafe-avt-classifier
      chmod +x scripts/install_helper.sh && ./scripts/install_helper.sh --modal-url https://tavenguyen--childsafe-avt-backend-childsafebackend-web.us-east.modal.run
      ```
-   *(If you self-host your own Modal backend, replace the URL above with your own `.modal.run` URL.)*
+   *(If you self-host your own GPU backend, replace the `-ModalUrl` / `--modal-url` value above.)*
 
-3. **Connect the Chrome Extension:** open `chrome://extensions` → **Load unpacked** `extension/` → open Popup → set Backend URL to **`http://127.0.0.1:8000`** → **Save** → **Wake server**.
+3. **Connect the Extension Popup:** set Backend URL to **`http://127.0.0.1:8000`** → **Save** → **Wake server**. *(Do not enter the Modal URL in the extension popup.)*
 
 From then on, just turn on your PC and open YouTube — the helper runs automatically in the background.
 
-### Manage & uninstall
+### 3. Cold-Start Note
+
+The serverless GPU backend behind the helper sleeps after `180 s` of idle time (`scaledown_window=180`). Verified cold-start to `/healthz = 200` is `~24.1 s`. Click **"Đánh thức server"** (*Wake up server*) in the Extension Popup before opening YouTube (`Safe Curtain` displays for up to `35 s` during wake-up).
+
+### 4. Manage, Manual Run & Uninstall
 
 - **Windows:**
   ```powershell
@@ -183,20 +123,19 @@ From then on, just turn on your PC and open YouTube — the helper runs automati
   ./scripts/install_helper.sh --uninstall  # remove systemd unit / LaunchAgent
   ```
 
-### Quick manual run (optional, no auto-start)
+Optional manual run (no auto-start):
 
 ```bash
 uv sync --extra helper
 uv run python scripts/local_helper.py --modal-url https://tavenguyen--childsafe-avt-backend-childsafebackend-web.us-east.modal.run
 ```
 
-### Security notes
-
+Security notes:
 - Strictly binds to `127.0.0.1` (refuses `0.0.0.0` / LAN addresses).
 - Never uses `shell=True`; temporary media chunks are deleted immediately after forwarding.
 - Config and optional demo access code are stored with user-only permissions (`chmod 600` on Linux/macOS, `%LOCALAPPDATA%` on Windows).
 
-### Troubleshooting
+### 5. Troubleshooting
 
 Quick check: run `.\scripts\install_helper.ps1 -Status` (Windows) or `./scripts/install_helper.sh --status` (Linux/macOS).
 
@@ -209,6 +148,17 @@ Quick check: run `.\scripts\install_helper.ps1 -Status` (Windows) or `./scripts/
 | Silent failure on Windows | Inspect `%LOCALAPPDATA%\ChildSafeAVT\helper.log` and `install.log` (never share `helper.env`). |
 
 For full step-by-step fixes (port conflicts, proxy/VPN, Group Policy `.lnk`, console flash, WSL, macOS Apple Silicon, `yt-dlp` updates, and uninstall), see [docs/local-helper-troubleshooting.md](docs/local-helper-troubleshooting.md) (Vietnamese).
+
+### 6. Verification & Security Tests
+
+```bash
+uv run ruff check --select S src
+uv run bandit -r src
+uv run pip-audit --strict
+uv run pytest -q tests/api tests/security tests/integration
+```
+
+Test suites live under [tests/api](tests/api), [tests/security](tests/security), and [tests/integration](tests/integration).
 
 ## Documentation (Vietnamese)
 

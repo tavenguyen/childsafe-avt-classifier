@@ -57,7 +57,7 @@ Nhánh **Audio-Visual** giữ nguyên (đóng băng) các encoder tiền huấn 
 
 Nhánh **Transcript** chạy `faster-whisper` lấy mốc thời gian cấp từ, sau đó đưa qua bộ phân loại văn bản độc hại để bắt nhãn `Toxic Speech`.
 
-## Chạy Chrome Extension & Backend API (Live MVP / Local Mock)
+## Cài đặt Chrome Extension & Local Helper
 
 ### 1. Cài đặt Chrome Extension (3 bước)
 
@@ -65,73 +65,9 @@ Nhánh **Transcript** chạy `faster-whisper` lấy mốc thời gian cấp từ
 2. Bật chế độ **Developer mode** (công tắc góc trên bên phải).
 3. Chọn **Load unpacked** rồi trỏ vào thư mục [extension/](extension/) (Extension ID cố định: `doobekkkkfpppkegogiihocbcpihbdbe`).
 
-### 2. Cấu hình Backend URL
+### 2. Cài đặt Local Helper (`127.0.0.1:8000`)
 
-Cập nhật backend URL trong popup của extension:
-
-- **Cloud (Modal GPU — mặc định đang live):** đã cấu hình sẵn trong [extension/background.js](extension/background.js):
-  ```text
-  https://tavenguyen--childsafe-avt-backend-childsafebackend-web.us-east.modal.run
-  ```
-  Nếu tự deploy bản riêng, chạy `uv run modal deploy deploy/modal_app.py` (xem [deploy/modal_app.py](deploy/modal_app.py)).
-- **Chạy thử cục bộ / Local Helper:** đổi URL trong popup sang `http://127.0.0.1:8000` (hoặc `http://localhost:8000`). Xem mục [Local Helper Service (`127.0.0.1:8000`)](#local-helper-service-1270018000) để quét video YouTube bất kỳ bằng IP nhà.
-
-### 3. Lưu ý Cold-Start
-
-Container serverless trên Modal sẽ ngủ sau `180 s` không hoạt động (`scaledown_window=180`). Thời gian cold-start thực đo tới `/healthz = 200` là `~24.1 s`. Hãy nhấn **"Đánh thức server"** (*Wake up server*) trong Extension Popup trước khi mở YouTube (`Safe Curtain` hiển thị tối đa `35 s` trong lúc đánh thức server).
-
-### 4. Chạy nhanh Local Mock API
-
-PowerShell:
-
-```powershell
-$env:CHILDSAFE_MOCK_MODE="true"; $env:CHILDSAFE_ALLOWED_EXTENSION_ID="doobekkkkfpppkegogiihocbcpihbdbe"; uv run uvicorn --app-dir src childsafe_api.main:app --host 127.0.0.1 --port 8000
-```
-
-Bash:
-
-```bash
-CHILDSAFE_MOCK_MODE=true CHILDSAFE_ALLOWED_EXTENSION_ID=doobekkkkfpppkegogiihocbcpihbdbe uv run uvicorn --app-dir src childsafe_api.main:app --host 127.0.0.1 --port 8000
-```
-
-### 5. Thực tế chặn bot trên Cloud IP & Hạn chế hệ thống
-
-Các truy vấn YouTube ẩn danh từ IP datacenter của Modal bị chặn trên mọi client thử nghiệm (`9/9` với `node + ejs:github`, `5/5` với `yt-dlp-ejs`). Ngay cả khi nạp cookies tài khoản phụ, Modal vẫn gặp `HTTP 429` và thiếu `GVS PO Token / Data Sync ID` (`Requested format is not available`).
-
-- **Những gì đang chạy thật 100% trên Modal (`$0`):** cả 2 nhánh `Audio-Visual` (GPU T4: **`449–479 ms`** steady-state, **`0.111 ms`** khi trúng cache, đã kiểm chứng `HARD_BLOCK` thật trên `1HsnvozTrhI` ở `t=12 s` với `disturbing = 0.972`) và `Transcript` (CPU `faster-whisper small` + `RoBERTa ONNX INT8`, `mean_abs_diff = 0.004689`, `2341.6 ms`) chạy end-to-end trên **4 video mẫu trong `/demo-cache`** (`-CZ0r6ZnyNc`, `1HsnvozTrhI`, `198ZAbIoi-k`, `2UXz_cw9HAw`).
-- **Hạn chế hiện tại:**
-  1. Video YouTube mới bất kỳ trên Modal `$0` bị từ chối an toàn (fail-closed `YOUTUBE_BOT_BLOCKED` / `INVALID_VIDEO`) nếu chưa có ISP Proxy hoặc IP dân cư.
-  2. Cold-start sau `180 s` rảnh mất `~24.1 s` để đánh thức container T4; nên bấm **"Đánh thức server"** trong Popup trước khi demo.
-  3. Với chỉ 1 IP, khi `F5` hệ thống trả kết quả từng cửa sổ từ cache (`~0.1 ms`, `0` GPU) chứ chưa khóa toàn cục từ `t=0 s` cho tới khi đủ `quorum_min_voters = 3` dải mạng `/24` khác nhau (`SEC-2` chống đầu độc cache).
-  4. Dòng chữ trạng thái trong Popup đặt lại thành *"Chưa kiểm tra"* mỗi lần đóng/mở dù container Modal vẫn đang thức.
-  5. Độ trễ steady-state đơn người dùng đã đo thực tế; cần chạy [scripts/benchmark_backend_batching.py](scripts/benchmark_backend_batching.py) để đo `P50/P95/P99` và `Peak VRAM` khi nhiều người dùng đồng thời.
-  6. Google Safe Browsing chuyên phát hiện phishing/malware, chưa chuyên phân loại trang web 18+ mới mở ngoài `StevenBlack/hosts`.
-  7. Do giới hạn `29,500` static rules MV3 (ưu tiên cắt `porn -> gambling -> malware`), toàn bộ slot Lớp 1 (`< 1 ms`) hiện ưu tiên cho web 18+ (`porn`); phần dư `porn`, `gambling` và `malware` được kiểm tra ở Lớp 2 (`blocklist_longtail.txt`, `52,960` domain).
-
-### 6. Hướng mở rộng sản phẩm
-
-- **Hỗ trợ mọi video YouTube mới 24/7 trên cloud:** cắm **ISP Proxy** (Static Residential, tham khảo Webshare `~$6/tháng` cho 20 IP) vào biến `CHILDSAFE_YTDLP_PROXY_URL` trong `childsafe-secrets` — không cần sửa code.
-- **Chạy `$0` trên IP dân cư:** tự chạy Backend trên máy nhà/mạng hộ gia đình để tránh chặn IP datacenter/PO Token, hoặc dùng dự phòng [notebooks/colab_backend_server.ipynb](notebooks/colab_backend_server.ipynb).
-- **Hoàn thiện Demo Pack & Benchmark:** bổ sung 2 video `toxic_speech` (Beep `1000 Hz` + Silent Mute) và `youtube_shorts`, sau đó đo benchmark steady-state trên T4.
-
-Báo cáo thực nghiệm chi tiết và toàn bộ lỗi đã vá: [11-live-deployment-findings-and-limitations.md](docs/concepts/backend/11-live-deployment-findings-and-limitations.md).
-
-### 7. Lệnh kiểm thử & quét bảo mật
-
-```bash
-uv run ruff check --select S src
-uv run bandit -r src
-uv run pip-audit --strict
-uv run pytest -q tests/api tests/security tests/integration
-```
-
-Các bộ test nằm tại [tests/api](tests/api), [tests/security](tests/security) và [tests/integration](tests/integration).
-
-## Local Helper Service (`127.0.0.1:8000`)
-
-Modal chạy trong datacenter tại Mỹ nên IP dùng chung thường bị YouTube chặn (`Sign in to confirm you're not a bot` / chặn theo vùng). Local Helper chạy ngầm tại `127.0.0.1:8000` bằng IP mạng nhà của bạn, chỉ cắt các đoạn rất nhỏ `2 s` AV (`~80–180 KB`) và `8 s` audio (`~256 KB`) rồi gửi lên GPU Modal — **tốn $0 proxy, không cần GPU tại máy**.
-
-### Cài đặt một lần (3 bước)
+Local Helper chạy ngầm tại `127.0.0.1:8000` bằng IP mạng nhà để tránh YouTube chặn IP datacenter, chỉ cắt các đoạn nhỏ `2 s` AV (`~80–180 KB`) và `8 s` audio (`~256 KB`) rồi chuyển tiếp lên GPU backend — **tốn $0 proxy, không cần GPU tại máy**.
 
 1. **Cài `git`, `uv` và `ffmpeg`:**
    - **Windows (PowerShell):**
@@ -162,13 +98,17 @@ Modal chạy trong datacenter tại Mỹ nên IP dùng chung thường bị YouT
      cd childsafe-avt-classifier
      chmod +x scripts/install_helper.sh && ./scripts/install_helper.sh --modal-url https://tavenguyen--childsafe-avt-backend-childsafebackend-web.us-east.modal.run
      ```
-   *(Nếu bạn tự deploy Modal riêng, chỉ cần thay URL trên bằng URL `.modal.run` của bạn.)*
+   *(Nếu bạn tự deploy GPU backend riêng, chỉ cần thay giá trị `-ModalUrl` / `--modal-url` ở trên.)*
 
-3. **Kết nối Chrome Extension:** mở `chrome://extensions` → **Load unpacked** `extension/` → mở Popup → đặt Backend URL thành **`http://127.0.0.1:8000`** → **Save** → **Wake server** (*Đánh thức server*).
+3. **Kết nối Extension Popup:** đặt Backend URL thành **`http://127.0.0.1:8000`** → **Save** → **Đánh thức server**. *(Không điền URL Modal trực tiếp vào popup extension.)*
 
 Từ lần sau, chỉ cần bật máy và mở YouTube — helper sẽ tự chạy ngầm.
 
-### Quản lý & gỡ cài đặt
+### 3. Lưu ý Cold-Start
+
+GPU backend serverless phía sau helper sẽ ngủ sau `180 s` không hoạt động (`scaledown_window=180`). Thời gian cold-start thực đo tới `/healthz = 200` là `~24.1 s`. Hãy nhấn **"Đánh thức server"** (*Wake up server*) trong Extension Popup trước khi mở YouTube (`Safe Curtain` hiển thị tối đa `35 s` trong lúc đánh thức server).
+
+### 4. Quản lý, chạy thủ công & gỡ cài đặt
 
 - **Windows:**
   ```powershell
@@ -183,20 +123,19 @@ Từ lần sau, chỉ cần bật máy và mở YouTube — helper sẽ tự ch�
   ./scripts/install_helper.sh --uninstall  # gỡ systemd unit / LaunchAgent
   ```
 
-### Chạy thủ công nhanh (tùy chọn, không tự khởi động)
+Chạy thủ công nhanh (tùy chọn, không tự khởi động):
 
 ```bash
 uv sync --extra helper
 uv run python scripts/local_helper.py --modal-url https://tavenguyen--childsafe-avt-backend-childsafebackend-web.us-east.modal.run
 ```
 
-### Lưu ý bảo mật
-
+Lưu ý bảo mật:
 - Chỉ bind cứng vào `127.0.0.1` (từ chối `0.0.0.0` / địa chỉ LAN).
-- Không dùng `shell=True`; các chunk tạm được xóa ngay sau khi gửi lên Modal.
+- Không dùng `shell=True`; các chunk tạm được xóa ngay sau khi chuyển tiếp.
 - File cấu hình và mã truy cập demo (nếu có) chỉ cấp quyền cho user hiện tại (`chmod 600` trên Linux/macOS, `%LOCALAPPDATA%` trên Windows).
 
-### Xử lý sự cố thường gặp
+### 5. Xử lý sự cố thường gặp
 
 Kiểm tra nhanh: chạy `.\scripts\install_helper.ps1 -Status` (Windows) hoặc `./scripts/install_helper.sh --status` (Linux/macOS).
 
@@ -209,6 +148,17 @@ Kiểm tra nhanh: chạy `.\scripts\install_helper.ps1 -Status` (Windows) hoặc
 | Helper lỗi ngầm trên Windows | Xem `%LOCALAPPDATA%\ChildSafeAVT\helper.log` và `install.log` (không gửi `helper.env`). |
 
 Xem hướng dẫn chi tiết từng bước (trùng cổng, proxy/VPN, Group Policy `.lnk`, chớp cửa sổ terminal, WSL, macOS Apple Silicon, cập nhật `yt-dlp` và gỡ cài đặt) tại [docs/local-helper-troubleshooting.md](docs/local-helper-troubleshooting.md).
+
+### 6. Lệnh kiểm thử & quét bảo mật
+
+```bash
+uv run ruff check --select S src
+uv run bandit -r src
+uv run pip-audit --strict
+uv run pytest -q tests/api tests/security tests/integration
+```
+
+Các bộ test nằm tại [tests/api](tests/api), [tests/security](tests/security) và [tests/integration](tests/integration).
 
 ## Tài liệu kỹ thuật
 
