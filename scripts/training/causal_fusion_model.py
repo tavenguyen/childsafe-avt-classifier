@@ -67,8 +67,18 @@ class SinusoidalPositionalEncoding(nn.Module):
         self.register_buffer("pe", pe, persistent=False)
 
     @staticmethod
-    def _build_pe(max_len: int, d_model: int, device: torch.device) -> torch.Tensor:
-        position = torch.arange(max_len, dtype=torch.float32, device=device).unsqueeze(1)
+    def _build_pe(
+        max_len: int,
+        d_model: int,
+        device: torch.device,
+        start_pos: int = 0,
+    ) -> torch.Tensor:
+        position = torch.arange(
+            start_pos,
+            start_pos + max_len,
+            dtype=torch.float32,
+            device=device,
+        ).unsqueeze(1)
         div_term = torch.exp(
             torch.arange(0, d_model, 2, dtype=torch.float32, device=device)
             * (-math.log(10000.0) / d_model)
@@ -78,13 +88,24 @@ class SinusoidalPositionalEncoding(nn.Module):
         pe[0, :, 1::2] = torch.cos(position * div_term[: d_model // 2])
         return pe
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """x: (B, T, d_model)."""
+    def forward(self, x: torch.Tensor, start_pos: int = 0) -> torch.Tensor:
+        """x: (B, T, d_model); slice buffer or compute on-the-fly without mutating `self.pe`."""
+        if start_pos < 0:
+            raise ValueError(f"start_pos must be >= 0, got {start_pos}")
         seq_len = x.shape[1]
-        if seq_len > self.pe.shape[1]:
-            new_len = max(seq_len, self.pe.shape[1] * 2)
-            self.pe = self._build_pe(new_len, self.d_model, device=x.device)
-        return x + self.pe[:, :seq_len, :].to(dtype=x.dtype, device=x.device)
+        if seq_len == 0:
+            return x
+        end_pos = start_pos + seq_len
+        if end_pos <= self.pe.shape[1]:
+            pe_slice = self.pe[:, start_pos:end_pos, :].to(dtype=x.dtype, device=x.device)
+        else:
+            pe_slice = self._build_pe(
+                seq_len,
+                self.d_model,
+                device=x.device,
+                start_pos=start_pos,
+            ).to(dtype=x.dtype)
+        return x + pe_slice
 
 
 def build_causal_band_mask(
@@ -167,12 +188,13 @@ class SafeCausalCrossModalAttention(nn.Module):
         neg_inf = torch.finfo(scores.dtype).min
         scores = scores.masked_fill(~safe_kv_win[:, None, :, :], neg_inf)
 
-        probs = F.softmax(scores, dim=-1)
+        probs = F.softmax(scores.float(), dim=-1).to(dtype=q.dtype)
         probs = self.attn_drop(probs)
         attn_out = torch.einsum("bhtl,bhtld->bhtd", probs, v_win)
         attn_out = attn_out.transpose(1, 2).contiguous().view(batch_size, seq_len, self.d_model)
         attn_out = self.out_proj(attn_out)
-        return attn_out * (row_has_kv & q_v).unsqueeze(-1).to(dtype=attn_out.dtype)
+        valid_out = (row_has_kv & q_v).unsqueeze(-1)
+        return torch.where(valid_out, attn_out, torch.zeros_like(attn_out))
 
     def _full_causal_attention(
         self,
@@ -197,12 +219,13 @@ class SafeCausalCrossModalAttention(nn.Module):
         neg_inf = torch.finfo(scores.dtype).min
         scores = scores.masked_fill(~safe_allowed[:, None, :, :], neg_inf)
 
-        probs = F.softmax(scores, dim=-1)
+        probs = F.softmax(scores.float(), dim=-1).to(dtype=q.dtype)
         probs = self.attn_drop(probs)
         attn_out = torch.matmul(probs, v)
         attn_out = attn_out.transpose(1, 2).contiguous().view(batch_size, seq_len, self.d_model)
         attn_out = self.out_proj(attn_out)
-        return attn_out * (row_has_kv & q_v).unsqueeze(-1).to(dtype=attn_out.dtype)
+        valid_out = (row_has_kv & q_v).unsqueeze(-1)
+        return torch.where(valid_out, attn_out, torch.zeros_like(attn_out))
 
     def forward(
         self,
@@ -289,6 +312,7 @@ class CausalMultimodalClassifier(nn.Module):
         return_features: bool = False,
         v_dyn_valid: torch.Tensor | None = None,
         v_stat_valid: torch.Tensor | None = None,
+        start_pos: int = 0,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Forward pass returning raw window logits (B, T, 3) and optionally fused features."""
         seq_v = seq_mask.to(dtype=torch.bool)
@@ -312,8 +336,8 @@ class CausalMultimodalClassifier(nn.Module):
 
         h_v = self.proj_drop(self.proj_act(self.visual_proj(v_cat)))
         h_a = self.proj_drop(self.proj_act(self.audio_proj(a_clean)))
-        h_v = self.pos_enc(h_v) * seq_v.unsqueeze(-1).to(dtype=h_v.dtype)
-        h_a = self.pos_enc(h_a) * seq_v.unsqueeze(-1).to(dtype=h_a.dtype)
+        h_v = self.pos_enc(h_v, start_pos=start_pos) * seq_v.unsqueeze(-1).to(dtype=h_v.dtype)
+        h_a = self.pos_enc(h_a, start_pos=start_pos) * seq_v.unsqueeze(-1).to(dtype=h_a.dtype)
 
         hist = self.config.max_history if max_history is None else max_history
         # Keep Visual from attending to missing audio tokens (kv_valid=aud_v), while allowing

@@ -70,41 +70,6 @@ class CalibrationParams:
         )
 
 
-def _apply_positional_encoding_with_offset(
-    pos_enc: Any,
-    x: Any,
-    start_pos: int,
-) -> Any:
-    """Add sinusoidal positional encoding starting at `start_pos` in O(1) memory (ADR-004)."""
-    import torch
-
-    if start_pos < 0:
-        raise ValueError(f"start_pos must be >= 0, got {start_pos}")
-    if start_pos > MAX_WINDOW_IDX:
-        raise ValueError(f"start_pos exceeds MAX_WINDOW_IDX ({MAX_WINDOW_IDX}), got {start_pos}")
-    seq_len = int(x.shape[1])
-    needed = start_pos + seq_len
-    if needed > MAX_WINDOW_IDX:
-        raise ValueError(
-            f"start_pos + seq_len ({needed}) exceeds MAX_WINDOW_IDX ({MAX_WINDOW_IDX})"
-        )
-    d_model = int(pos_enc.d_model)
-    position = torch.arange(
-        start_pos,
-        needed,
-        device=x.device,
-        dtype=torch.float32,
-    ).unsqueeze(1)
-    div_term = torch.exp(
-        torch.arange(0, d_model, 2, device=x.device, dtype=torch.float32)
-        * (-math.log(10000.0) / d_model)
-    )
-    pe = torch.zeros(1, seq_len, d_model, device=x.device, dtype=torch.float32)
-    pe[0, :, 0::2] = torch.sin(position * div_term)
-    pe[0, :, 1::2] = torch.cos(position * div_term[: d_model // 2])
-    return x + pe.to(dtype=x.dtype, device=x.device)
-
-
 def _right_pad_tensor(tensor: Any, target_len: int, value: float | bool = 0) -> Any:
     """Right-pad a (B, T, ...) tensor along dim=1 up to `target_len`."""
     import torch.nn.functional as F
@@ -156,6 +121,10 @@ def forward_causal_with_start_pos(
         raise ValueError("Input sequence length must be >= 1")
 
     pad_target = max(orig_len, min_context_len)
+    if start_pos + pad_target > MAX_WINDOW_IDX:
+        raise ValueError(
+            f"start_pos + seq_len ({start_pos + pad_target}) exceeds MAX_WINDOW_IDX ({MAX_WINDOW_IDX})"
+        )
     if orig_len < pad_target:
         v_dyn_p = _right_pad_tensor(v_dyn, pad_target, value=0.0)
         v_stat_p = _right_pad_tensor(v_stat, pad_target, value=0.0)
@@ -169,44 +138,33 @@ def forward_causal_with_start_pos(
         seq_mask_p = seq_mask.to(dtype=torch.bool)
         audio_valid_p = audio_valid.to(dtype=torch.bool)
 
-    seq_v = seq_mask_p.to(dtype=torch.bool)
-    aud_v = audio_valid_p.to(dtype=torch.bool) & seq_v
+    if return_features:
+        logits, fused = model(
+            v_dyn_p,
+            v_stat_p,
+            audio_p,
+            seq_mask_p,
+            audio_valid_p,
+            max_history=max_history,
+            return_features=True,
+            start_pos=start_pos,
+        )
+        if orig_len < pad_target:
+            return logits[:, :orig_len, :], fused[:, :orig_len, :]
+        return logits, fused
 
-    vd_n = model._regularize_features(model.norm_vdyn(v_dyn_p))
-    vs_n = model._regularize_features(model.norm_vstat(v_stat_p))
-    v_cat = torch.cat([vd_n, vs_n], dim=-1) * seq_v.unsqueeze(-1).to(dtype=vd_n.dtype)
-
-    a_norm = model._regularize_features(model.norm_audio(audio_p))
-    aud_f = aud_v.unsqueeze(-1).to(dtype=a_norm.dtype)
-    missing_tok = model.missing_audio_emb.to(dtype=a_norm.dtype)
-    a_clean = (a_norm * aud_f + missing_tok * (1.0 - aud_f)) * seq_v.unsqueeze(-1).to(
-        dtype=a_norm.dtype
+    logits = model(
+        v_dyn_p,
+        v_stat_p,
+        audio_p,
+        seq_mask_p,
+        audio_valid_p,
+        max_history=max_history,
+        return_features=False,
+        start_pos=start_pos,
     )
-
-    h_v = model.proj_drop(model.proj_act(model.visual_proj(v_cat)))
-    h_a = model.proj_drop(model.proj_act(model.audio_proj(a_clean)))
-
-    h_v = _apply_positional_encoding_with_offset(model.pos_enc, h_v, start_pos=start_pos)
-    h_a = _apply_positional_encoding_with_offset(model.pos_enc, h_a, start_pos=start_pos)
-    h_v = h_v * seq_v.unsqueeze(-1).to(dtype=h_v.dtype)
-    h_a = h_a * seq_v.unsqueeze(-1).to(dtype=h_a.dtype)
-
-    out_v = model.cross_a_to_v(h_v, h_a, query_valid=seq_v, kv_valid=aud_v, max_history=max_history)
-    out_a = model.cross_v_to_a(h_a, h_v, query_valid=seq_v, kv_valid=seq_v, max_history=max_history)
-
-    fused = torch.cat([out_v, out_a], dim=-1)
-    temporal = model.temporal_drop(
-        model.temporal_act(model.temporal_conv(model.temporal_norm(fused)))
-    )
-    fused = (fused + temporal) * seq_v.unsqueeze(-1).to(dtype=fused.dtype)
-    logits = model.classifier(fused)
-
     if orig_len < pad_target:
         logits = logits[:, :orig_len, :]
-        fused = fused[:, :orig_len, :]
-
-    if return_features:
-        return logits, fused
     return logits
 
 
