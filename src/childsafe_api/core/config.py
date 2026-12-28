@@ -85,7 +85,7 @@ class Settings(BaseSettings):
     visobert_onnx_path: str = ""
     visobert_onnx_sha256: str = ""
     vi_toxic_beep_threshold: float = 0.5
-    vi_toxic_mute_threshold: float = 0.8
+    vi_toxic_mute_threshold: float = 0.65
     whisper_auto_detect_lang: bool = True
     whisper_cpu_threads: int = Field(default=4, ge=1, le=8)
 

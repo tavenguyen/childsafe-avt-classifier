@@ -86,7 +86,8 @@ DEFAULT_MAX_WORDS_PER_SENTENCE = 12
 DEFAULT_TOXIC_BEEP_THRESHOLD = 0.5
 DEFAULT_TOXIC_MUTE_THRESHOLD = 0.7
 DEFAULT_VI_TOXIC_BEEP_THRESHOLD = 0.5
-DEFAULT_VI_TOXIC_MUTE_THRESHOLD = 0.8
+DEFAULT_VI_TOXIC_MUTE_THRESHOLD = 0.65
+DEFAULT_VI_SOFT_PHONETIC_THRESHOLD = 0.30
 DEFAULT_WHISPER_AUTO_DETECT_LANG = True
 DEFAULT_STICKY_LANG_MAX_VIDEOS = 512
 DEFAULT_STICKY_LANG_MIN_PROB = 0.80
@@ -129,6 +130,10 @@ STRICT_UNAMBIGUOUS_TERMS: frozenset[str] = frozenset(
         "địt mẹ",
         "địt mẹ mày",
         "địt con mẹ",
+        "địp",
+        "địc",
+        "đích má",
+        "địch má",
         "đích mẹ",
         "địch mẹ",
         "địp mẹ",
@@ -177,6 +182,27 @@ STRICT_UNAMBIGUOUS_TERMS: frozenset[str] = frozenset(
         "dit me",
         "du ma",
         "vai lon",
+    }
+)
+
+# Vietnamese soft-gated phonetic lookalikes (valid clean phrases; BEEP only when ViSoBERT >= threshold).
+VI_SOFT_PHONETIC_TERMS: frozenset[str] = frozenset(
+    {
+        "đủ ma",
+        "đụ ma",
+        "đúng ma",
+        "đụng mày",
+        "địch mạng",
+        "địch mạo",
+        "địch mày",
+        "định bản",
+        "thì mẹ",
+        "tiền mẹ",
+        "tiền mạ",
+        "vải luôn",
+        "vãi luôn",
+        "cà lồ",
+        "cái lồ",
     }
 )
 
@@ -559,6 +585,7 @@ def _repetition_ratio(text: str) -> float:
 
 
 _STRICT_LEXICON_MATCHER = LexiconMatcher(STRICT_UNAMBIGUOUS_TERMS, languages=("en", "vi"))
+_VI_SOFT_PHONETIC_MATCHER = LexiconMatcher(VI_SOFT_PHONETIC_TERMS, languages=("vi",))
 
 
 def _compute_max_new_tokens(chunk_duration_sec: float) -> int:
@@ -758,6 +785,8 @@ def build_beep_spans(
     toxic_beep_threshold: float = DEFAULT_TOXIC_BEEP_THRESHOLD,
     toxic_mute_threshold: float = DEFAULT_TOXIC_MUTE_THRESHOLD,
     strict_matcher: LexiconMatcher | None = _STRICT_LEXICON_MATCHER,
+    soft_phonetic_matcher: LexiconMatcher | None = None,
+    soft_phonetic_threshold: float = DEFAULT_VI_SOFT_PHONETIC_THRESHOLD,
 ) -> tuple[tuple[BeepSpanDomain, ...], float, ActionType]:
     """T1/T2/T6: Combine RoBERTa toxicity scores and lexicon matches into redacted spans."""
     if len(sentences) != len(toxic_probs):
@@ -779,6 +808,8 @@ def build_beep_spans(
         beep_indices = set(strict_indices)
         if p >= toxic_beep_threshold:
             beep_indices.update(matched_indices - strict_indices)
+        if soft_phonetic_matcher is not None and p >= soft_phonetic_threshold:
+            beep_indices.update(soft_phonetic_matcher.find_matched_indices(words))
         if beep_indices:
             for idx in sorted(beep_indices):
                 w = sentence.words[idx]
@@ -1591,6 +1622,7 @@ class HybridTranscriptEngine:
             matcher = self._matchers["vi"]
             beep_thr = self._vi_toxic_beep_threshold
             mute_thr = self._vi_toxic_mute_threshold
+            soft_matcher: LexiconMatcher | None = _VI_SOFT_PHONETIC_MATCHER
         elif (
             detected_lang.startswith("en")
             and lang_prob >= DEFAULT_MIN_LANG_CONFIDENCE
@@ -1600,11 +1632,13 @@ class HybridTranscriptEngine:
             matcher = self._matchers["en"]
             beep_thr = self._toxic_beep_threshold
             mute_thr = self._toxic_mute_threshold
+            soft_matcher = None
         else:
             toxic_probs = [0.0] * len(sentences)
             matcher = self._matchers["strict"]
             beep_thr = 0.0
             mute_thr = 1.1
+            soft_matcher = None
 
         spans, max_toxic, action = build_beep_spans(
             sentences,
@@ -1614,6 +1648,8 @@ class HybridTranscriptEngine:
             own_end=chunk_end_sec,
             toxic_beep_threshold=beep_thr,
             toxic_mute_threshold=mute_thr,
+            soft_phonetic_matcher=soft_matcher,
+            soft_phonetic_threshold=DEFAULT_VI_SOFT_PHONETIC_THRESHOLD,
         )
         cross_spans = _scan_strict_cross_boundary(
             all_words,

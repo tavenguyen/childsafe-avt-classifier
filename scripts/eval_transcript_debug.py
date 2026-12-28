@@ -49,6 +49,7 @@ for _p in (_SRC_DIR, _SCRIPTS_DIR):
 
 from childsafe_api.adapters.transcript_engine import (  # noqa: E402
     _STRICT_LEXICON_MATCHER,
+    _VI_SOFT_PHONETIC_MATCHER,
     DEFAULT_MAX_WORDS_PER_SENTENCE,
     DEFAULT_NO_SPEECH_PROB_THRESHOLD,
     DEFAULT_SENTENCE_GAP_SEC,
@@ -56,8 +57,13 @@ from childsafe_api.adapters.transcript_engine import (  # noqa: E402
     DEFAULT_VAD_MIN_SPEECH_MS,
     DEFAULT_VAD_SPEECH_PAD_MS,
     DEFAULT_VAD_THRESHOLD,
+    DEFAULT_VI_SOFT_PHONETIC_THRESHOLD,
+    DEFAULT_VI_TOXIC_BEEP_THRESHOLD,
+    DEFAULT_VI_TOXIC_MUTE_THRESHOLD,
     DEFAULT_VI_WHISPER_MODEL_ID,
     DEFAULT_VI_WHISPER_REVISION,
+    DEFAULT_VISOBERT_MODEL_ID,
+    DEFAULT_VISOBERT_REVISION,
     DEFAULT_WHISPER_COMPRESSION_RATIO_THRESHOLD,
     DEFAULT_WHISPER_MAX_DECODE_SEC_CPU,
     DEFAULT_WHISPER_MAX_SEEK_PASSES,
@@ -71,6 +77,8 @@ from childsafe_api.adapters.transcript_engine import (  # noqa: E402
     _compute_max_new_tokens,
     _merge_subword_timestamps,
     _should_use_vad_filter,
+    _softmax_prob_toxic,
+    build_beep_spans,
     filter_hallucinated_segments,
     split_words_into_sentences,
 )
@@ -142,6 +150,10 @@ class LocalAsrAnalysis:
     vad_off_text: str = ""
     vad_off_strict_hits: list[str] | None = None
     vad_off_contextual_hits: list[str] | None = None
+    visobert_max_prob: float | None = None
+    soft_phonetic_hits: list[str] | None = None
+    local_action: str | None = None
+    local_beep_spans: list[tuple[float, float]] | None = None
 
 
 @dataclass
@@ -594,6 +606,51 @@ def _load_local_whisper_model(
     return model, f"{repo_id}@{revision[:8]}"
 
 
+def _load_local_visobert() -> tuple[Any, Any]:
+    """Load pinned ViSoBERT toxicity classifier locally on CPU (supply-chain safe)."""
+    from transformers import (  # type: ignore[import-not-found]
+        AutoModelForSequenceClassification,
+        AutoTokenizer,
+    )
+
+    tokenizer = AutoTokenizer.from_pretrained(
+        DEFAULT_VISOBERT_MODEL_ID,
+        revision=DEFAULT_VISOBERT_REVISION,
+        trust_remote_code=False,
+    )
+    model = AutoModelForSequenceClassification.from_pretrained(
+        DEFAULT_VISOBERT_MODEL_ID,
+        revision=DEFAULT_VISOBERT_REVISION,
+        trust_remote_code=False,
+    )
+    model.to("cpu")
+    model.eval()
+    return tokenizer, model
+
+
+def _score_sentences_visobert(
+    tokenizer: Any,
+    model: Any,
+    texts: list[str],
+) -> list[float]:
+    """Score sentences with local ViSoBERT using torch.inference_mode + _softmax_prob_toxic."""
+    if not texts:
+        return []
+    import torch  # type: ignore[import-not-found]
+
+    encoded = tokenizer(
+        texts,
+        padding=True,
+        truncation=True,
+        max_length=256,
+        return_tensors="pt",
+    )
+    with torch.inference_mode():
+        outputs = model(**encoded)
+        logits_batch = outputs.logits.detach().cpu().tolist()
+    return [_softmax_prob_toxic(row) for row in logits_batch]
+
+
 def _run_asr_pass(
     model: Any,
     audio_slice: np.ndarray,
@@ -603,7 +660,7 @@ def _run_asr_pass(
     vad_filter: bool,
     matcher: LexiconMatcher,
     beam_size: int = 1,
-) -> tuple[str, str, list[str], list[str], list[str], float]:
+) -> tuple[str, str, list[str], list[str], list[str], float, list[Any]]:
     """Run Whisper + exact production post-processing on one float32 chunk."""
     kwargs: dict[str, Any] = {
         "language": lang if lang else None,
@@ -692,7 +749,15 @@ def _run_asr_pass(
 
     raw_text = " ".join(s.text for s in raw_segments if s.text).strip()
     kept_text = " ".join(s.text for s in kept if s.text).strip()
-    return raw_text, kept_text, dropped, strict_hits, contextual_hits, round(vad_removed, 2)
+    return (
+        raw_text,
+        kept_text,
+        dropped,
+        strict_hits,
+        contextual_hits,
+        round(vad_removed, 2),
+        sentences,
+    )
 
 
 def _diagnose_chunk(
@@ -708,6 +773,8 @@ def _diagnose_chunk(
         return "CAUGHT_BOTH"
     if modal_only_spans:
         return "CAUGHT_MODAL"
+    if local_asr is not None and local_asr.local_action == "SOFT_INTERVENTION":
+        return "CAUGHT_JSON3_AND_LOCAL_L2B" if json3_spans else "LOCAL_L2B_HIT"
     if json3_spans:
         if local_asr is not None:
             if (
@@ -795,6 +862,13 @@ def _print_report(
             print(f"  ASR text   : {la.kept_text or '(empty)'}")
             if la.dropped_segments:
                 print(f"  T3 dropped : {'; '.join(la.dropped_segments)}")
+            if la.visobert_max_prob is not None:
+                print(
+                    f"  ViSoBERT   : max_tox={la.visobert_max_prob:.4f} "
+                    f"action={la.local_action} "
+                    f"soft_hits={la.soft_phonetic_hits or '-'} "
+                    f"spans={_fmt_spans(la.local_beep_spans or [])}"
+                )
             if la.vad_off_checked:
                 print(
                     f"  VAD=OFF    : strict={la.vad_off_strict_hits or '-'} "
@@ -824,6 +898,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--local-asr",
         action="store_true",
         help="Run pinned PhoWhisper-small / faster-whisper-small locally on CPU to inspect raw ASR",
+    )
+    parser.add_argument(
+        "--local-visobert",
+        action="store_true",
+        help="Load pinned ViSoBERT locally to score ASR sentences and run full Layer 2B build_beep_spans",
     )
     parser.add_argument(
         "--model",
@@ -960,7 +1039,7 @@ def main(argv: list[str] | None = None) -> int:
                 chunk_audio = audio_samples[rel_start:rel_end]
                 use_vad = _should_use_vad_filter(chunk_audio)
                 t0 = time.perf_counter()
-                _rt, kept_t, _dr, s_hits, c_hits, vad_cut = _run_asr_pass(
+                _rt, kept_t, _dr, s_hits, c_hits, vad_cut, _sents = _run_asr_pass(
                     model_obj,
                     chunk_audio,
                     lang=lang,
@@ -1032,6 +1111,9 @@ def main(argv: list[str] | None = None) -> int:
     audio_window_start = chunks[0].start_sec
     whisper_model: Any = None
     whisper_model_id = ""
+    visobert_tokenizer: Any = None
+    visobert_model: Any = None
+    is_vi_lang = (lang or "").lower().startswith("vi")
     matcher = LexiconMatcher.default(lang or "en")
 
     if args.local_asr:
@@ -1052,6 +1134,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"      Loading pinned local Whisper model for lang={lang or 'auto'} ...")
         whisper_model, whisper_model_id = _load_local_whisper_model(lang, model_preset=args.model)
+        if args.local_visobert and is_vi_lang:
+            print(
+                f"      Loading pinned local ViSoBERT ({DEFAULT_VISOBERT_MODEL_ID}@{DEFAULT_VISOBERT_REVISION[:8]}) ..."
+            )
+            visobert_tokenizer, visobert_model = _load_local_visobert()
     else:
         print("[3/4] Skipping local ASR (pass --local-asr for deep 5-stage inspection).")
 
@@ -1108,7 +1195,7 @@ def main(argv: list[str] | None = None) -> int:
             rel_end = max(rel_start + 1, int(round((chunk.end_sec - audio_window_start) * _SAMPLE_RATE)))
             chunk_audio = audio_samples[rel_start:rel_end]
             use_vad = _should_use_vad_filter(chunk_audio)
-            raw_t, kept_t, dropped, s_hits, c_hits, vad_cut = _run_asr_pass(
+            raw_t, kept_t, dropped, s_hits, c_hits, vad_cut, sentences = _run_asr_pass(
                 whisper_model,
                 chunk_audio,
                 lang=lang,
@@ -1127,13 +1214,50 @@ def main(argv: list[str] | None = None) -> int:
                 vad_removed_sec=vad_cut,
                 vad_bypassed=not use_vad,
             )
+            if (
+                args.local_visobert
+                and is_vi_lang
+                and visobert_tokenizer is not None
+                and visobert_model is not None
+            ):
+                sent_texts = [" ".join(w.word.strip() for w in s.words).strip() for s in sentences]
+                toxic_probs = _score_sentences_visobert(
+                    visobert_tokenizer,
+                    visobert_model,
+                    sent_texts,
+                )
+                soft_hits: list[str] = []
+                for sent, prob in zip(sentences, toxic_probs, strict=True):
+                    if prob >= DEFAULT_VI_SOFT_PHONETIC_THRESHOLD:
+                        tokens = [w.word for w in sent.words]
+                        sp_idx = _VI_SOFT_PHONETIC_MATCHER.find_matched_indices(tokens)
+                        for idx in sorted(sp_idx):
+                            soft_hits.append(sent.words[idx].word.strip())
+                l2b_spans, max_tox, l2b_action = build_beep_spans(
+                    sentences,
+                    toxic_probs,
+                    matcher,
+                    own_start=chunk.start_sec,
+                    own_end=chunk.end_sec,
+                    toxic_beep_threshold=DEFAULT_VI_TOXIC_BEEP_THRESHOLD,
+                    toxic_mute_threshold=DEFAULT_VI_TOXIC_MUTE_THRESHOLD,
+                    strict_matcher=_STRICT_LEXICON_MATCHER,
+                    soft_phonetic_matcher=_VI_SOFT_PHONETIC_MATCHER,
+                    soft_phonetic_threshold=DEFAULT_VI_SOFT_PHONETIC_THRESHOLD,
+                )
+                local_analysis.visobert_max_prob = round(float(max_tox), 4)
+                local_analysis.soft_phonetic_hits = soft_hits
+                local_analysis.local_action = l2b_action.value
+                local_analysis.local_beep_spans = [
+                    (round(sp.start_sec, 3), round(sp.end_sec, 3)) for sp in l2b_spans
+                ]
             need_vad_off = use_vad and bool(
                 (chunk.check_marks or vad_cut > _VAD_COMPARE_MIN_CUT_SEC)
                 and not s_hits
                 and not c_hits
             )
             if need_vad_off:
-                _rt2, kept_t2, _dr2, s_hits2, c_hits2, _vc2 = _run_asr_pass(
+                _rt2, kept_t2, _dr2, s_hits2, c_hits2, _vc2, _sents2 = _run_asr_pass(
                     whisper_model,
                     chunk_audio,
                     lang=lang,

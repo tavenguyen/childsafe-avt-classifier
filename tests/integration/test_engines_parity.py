@@ -17,12 +17,14 @@ from scripts.export_roberta_onnx import verify_label_order_sanity
 from childsafe_api.adapters.av_engine import forward_causal_with_start_pos
 from childsafe_api.adapters.transcript_engine import (
     _STRICT_LEXICON_MATCHER,
+    _VI_SOFT_PHONETIC_MATCHER,
     DEFAULT_STICKY_LANG_MAX_VIDEOS,
     DEFAULT_VAD_MIN_SILENCE_MS,
     DEFAULT_VAD_MIN_SPEECH_MS,
     DEFAULT_VAD_SPEECH_PAD_MS,
     DEFAULT_VAD_THRESHOLD,
     DEFAULT_VI_LEXICON_PATH,
+    DEFAULT_VI_SOFT_PHONETIC_THRESHOLD,
     DEFAULT_VI_TOXIC_MUTE_THRESHOLD,
     DEFAULT_WHISPER_MAX_DECODE_SEC_CPU,
     DEFAULT_WHISPER_MAX_DECODE_SEC_CUDA,
@@ -876,7 +878,7 @@ def test_verify_label_order_sanity_and_tr_version() -> None:
     with pytest.raises(RuntimeError, match="Label order sanity check failed"):
         verify_label_order_sanity([0.9], [0.1])
 
-    assert _TR_VERSION == "tr_v6"
+    assert _TR_VERSION == "tr_v7"
 
 
 def test_split_words_into_sentences_punctuation_and_max_words() -> None:
@@ -2413,3 +2415,187 @@ def test_extension_safe_cache_version_matches_backend_tr_version() -> None:
     assert _TR_VERSION in match.group(1), (
         f"Expected {_TR_VERSION!r} inside SAFE_CACHE_VERSION={match.group(1)!r}"
     )
+
+
+def test_strict_lexicon_ghost_syllables_and_benign_guards() -> None:
+    for positive in ("địp ảo", "địp ảnh", "địc mẹ", "đích má", "địch má"):
+        assert _STRICT_LEXICON_MATCHER.matches_text(positive) is True, (
+            f"Expected strict match for {positive!r}"
+        )
+
+    for benign in ("dịp lễ", "khổng lồ", "đẹp vãi luôn", "mục đích", "kẻ địch"):
+        assert _STRICT_LEXICON_MATCHER.matches_text(benign) is False, (
+            f"Unexpected strict false positive on {benign!r}"
+        )
+
+
+def test_soft_phonetic_fence_requires_visobert_threshold() -> None:
+    vi_matcher = LexiconMatcher.default("vi")
+
+    sent_du_ma = SentenceGroup(
+        text="mày thế đủ ma mà chạy nhanh vậy",
+        start_sec=0.0,
+        end_sec=3.0,
+        words=(
+            WordTimestamp("mày", 0.0, 0.3),
+            WordTimestamp(" thế", 0.3, 0.6),
+            WordTimestamp(" đủ", 0.6, 0.9),
+            WordTimestamp(" ma", 0.9, 1.2),
+            WordTimestamp(" mà", 1.2, 1.5),
+            WordTimestamp(" chạy", 1.5, 1.8),
+            WordTimestamp(" nhanh", 1.8, 2.2),
+            WordTimestamp(" vậy", 2.2, 2.5),
+        ),
+    )
+
+    spans_hi, max_p_hi, action_hi = build_beep_spans(
+        [sent_du_ma],
+        [0.67],
+        vi_matcher,
+        own_start=0.0,
+        own_end=5.0,
+        toxic_mute_threshold=DEFAULT_VI_TOXIC_MUTE_THRESHOLD,
+        soft_phonetic_matcher=_VI_SOFT_PHONETIC_MATCHER,
+        soft_phonetic_threshold=DEFAULT_VI_SOFT_PHONETIC_THRESHOLD,
+    )
+    assert action_hi is ActionType.SOFT_INTERVENTION
+    assert max_p_hi == pytest.approx(0.67)
+    assert len(spans_hi) == 2
+    assert all(sp.mode is BeepMode.BEEP and sp.word == "[REDACTED]" for sp in spans_hi)
+    assert (spans_hi[0].start_sec, spans_hi[0].end_sec) == (0.6, 0.9)
+    assert (spans_hi[1].start_sec, spans_hi[1].end_sec) == (0.9, 1.2)
+
+    spans_lo, _, action_lo = build_beep_spans(
+        [sent_du_ma],
+        [0.0003],
+        vi_matcher,
+        own_start=0.0,
+        own_end=5.0,
+        toxic_mute_threshold=DEFAULT_VI_TOXIC_MUTE_THRESHOLD,
+        soft_phonetic_matcher=_VI_SOFT_PHONETIC_MATCHER,
+        soft_phonetic_threshold=DEFAULT_VI_SOFT_PHONETIC_THRESHOLD,
+    )
+    assert action_lo is ActionType.ALLOW
+    assert spans_lo == ()
+
+    benign_cases = (
+        (
+            "không đủ ma lực",
+            0.0003,
+            (
+                WordTimestamp("không", 0.0, 0.3),
+                WordTimestamp(" đủ", 0.3, 0.6),
+                WordTimestamp(" ma", 0.6, 0.9),
+                WordTimestamp(" lực", 0.9, 1.2),
+            ),
+        ),
+        (
+            "kẻ địch mạng yếu",
+            0.0003,
+            (
+                WordTimestamp("kẻ", 0.0, 0.3),
+                WordTimestamp(" địch", 0.3, 0.6),
+                WordTimestamp(" mạng", 0.6, 0.9),
+                WordTimestamp(" yếu", 0.9, 1.2),
+            ),
+        ),
+        (
+            "mua tấm vải luôn",
+            0.0001,
+            (
+                WordTimestamp("mua", 0.0, 0.3),
+                WordTimestamp(" tấm", 0.3, 0.6),
+                WordTimestamp(" vải", 0.6, 0.9),
+                WordTimestamp(" luôn", 0.9, 1.2),
+            ),
+        ),
+    )
+    for text, prob, words in benign_cases:
+        sent = SentenceGroup(text=text, start_sec=0.0, end_sec=1.2, words=words)
+        spans_b, _, action_b = build_beep_spans(
+            [sent],
+            [prob],
+            vi_matcher,
+            own_start=0.0,
+            own_end=5.0,
+            toxic_mute_threshold=DEFAULT_VI_TOXIC_MUTE_THRESHOLD,
+            soft_phonetic_matcher=_VI_SOFT_PHONETIC_MATCHER,
+            soft_phonetic_threshold=DEFAULT_VI_SOFT_PHONETIC_THRESHOLD,
+        )
+        assert action_b is ActionType.ALLOW, f"Unexpected intervention for {text!r}"
+        assert spans_b == (), f"Unexpected spans for {text!r}"
+
+
+def test_vi_toxic_mute_threshold_065() -> None:
+    assert pytest.approx(0.65) == DEFAULT_VI_TOXIC_MUTE_THRESHOLD
+    vi_matcher = LexiconMatcher.default("vi")
+    sent_implicit = SentenceGroup(
+        text="Cút đi cho khuất mắt tao",
+        start_sec=2.0,
+        end_sec=3.5,
+        words=(
+            WordTimestamp("Cút", 2.0, 2.3),
+            WordTimestamp("đi", 2.3, 2.5),
+            WordTimestamp("cho", 2.5, 2.8),
+            WordTimestamp("khuất", 2.8, 3.1),
+            WordTimestamp("mắt", 3.1, 3.3),
+            WordTimestamp("tao", 3.3, 3.5),
+        ),
+    )
+
+    spans_hi, max_p_hi, action_hi = build_beep_spans(
+        [sent_implicit],
+        [0.72],
+        vi_matcher,
+        own_start=0.0,
+        own_end=5.0,
+        toxic_mute_threshold=DEFAULT_VI_TOXIC_MUTE_THRESHOLD,
+    )
+    assert action_hi is ActionType.SOFT_INTERVENTION
+    assert max_p_hi == pytest.approx(0.72)
+    assert len(spans_hi) == 1
+    assert spans_hi[0].mode is BeepMode.SILENT_MUTE
+    assert spans_hi[0].word == "[REDACTED]"
+
+    spans_lo, max_p_lo, action_lo = build_beep_spans(
+        [sent_implicit],
+        [0.55],
+        vi_matcher,
+        own_start=0.0,
+        own_end=5.0,
+        toxic_mute_threshold=DEFAULT_VI_TOXIC_MUTE_THRESHOLD,
+    )
+    assert action_lo is ActionType.ALLOW
+    assert max_p_lo == pytest.approx(0.55)
+    assert spans_lo == ()
+
+
+def test_english_branch_does_not_apply_vi_soft_phonetic_matcher(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pcm = _make_nonzero_pcm()
+    engine = HybridTranscriptEngine(device="cpu")
+    engine._en_ready = True
+    engine._vi_ready = True
+    engine._whisper = _FakeWhisper(
+        [
+            (
+                [
+                    _make_segment(
+                        "cà lồ đủ ma",
+                        [("cà", 0.1, 0.3), (" lồ", 0.3, 0.6), (" đủ", 0.7, 1.0), (" ma", 1.0, 1.3)],
+                    )
+                ],
+                _make_info("en", 0.95),
+            )
+        ]
+    )
+    monkeypatch.setattr(engine, "_score_en_sync", lambda texts: [0.45] * len(texts))
+    monkeypatch.setattr(
+        engine, "_score_vi_sync", lambda texts: pytest.fail("VI scorer must not be called for EN")
+    )
+
+    out = engine._infer_chunk_sync(pcm, 0.0, 2.0)
+    assert out.language == "en"
+    assert out.action is ActionType.ALLOW
+    assert out.beep_spans == ()
