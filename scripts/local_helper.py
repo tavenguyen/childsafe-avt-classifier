@@ -26,6 +26,7 @@ import re
 import shutil
 import signal
 import string
+import struct
 import subprocess
 import sys
 import tempfile
@@ -60,6 +61,12 @@ from childsafe_api.schemas.av import AVInferRequest  # noqa: E402
 from childsafe_api.schemas.prepare import VideoPrepareRequest, VideoPrepareResponse  # noqa: E402
 from childsafe_api.schemas.transcript import TranscriptInferRequest  # noqa: E402
 from childsafe_api.schemas.url_check import URLCheckRequest, URLCheckResponse  # noqa: E402
+from childsafe_api.schemas.visual import (  # noqa: E402
+    MAX_VIDEO_BURST_TILES,
+    MAX_VISUAL_PAYLOAD_BYTES,
+    MAX_VISUAL_TILES,
+    VisualFrameMeta,
+)
 from childsafe_api.services.single_flight import SingleFlight  # noqa: E402
 
 logger = logging.getLogger("childsafe.local_helper")
@@ -86,6 +93,11 @@ _LOG_BACKUP_COUNT = 2
 
 _MAX_AV_CHUNK_BYTES = 2 * 1024 * 1024  # 2 MB
 _MAX_TR_CHUNK_BYTES = 1 * 1024 * 1024  # 1 MB
+_MODAL_WARM_WINDOW_SEC = 80.0
+_VISUAL_META_HEADER = "X-ChildSafe-Meta"
+_VISUAL_META_MAX_CHARS = 4096
+_VISUAL_JPEG_MAGIC = b"\xff\xd8\xff"
+_BASE64URL_RE = re.compile(r"^[A-Za-z0-9_-]+={0,2}$")
 _STREAM_CACHE_TTL_SEC = 15 * 60.0  # 15 minutes
 _STREAM_CACHE_MAX_ENTRIES = 64
 _LOCAL_BUF_MAX_VIDEOS = 3
@@ -2555,12 +2567,39 @@ def _upstream_headers(
     return headers
 
 
+def _validate_visual_binary_batch_basic(payload: bytes, *, max_tiles: int) -> bool:
+    """Validate `[u8 count][count * (u32_be len + jpeg)]` framing and JPEG magic without Pillow."""
+    if not payload:
+        return False
+    count = payload[0]
+    if count < 1 or count > max_tiles:
+        return False
+    offset = 1
+    total_len = len(payload)
+    for _ in range(count):
+        if offset + 4 > total_len:
+            return False
+        (jpeg_len,) = struct.unpack_from(">I", payload, offset)
+        offset += 4
+        if jpeg_len == 0 or offset + jpeg_len > total_len:
+            return False
+        if not payload[offset : offset + len(_VISUAL_JPEG_MAGIC)].startswith(_VISUAL_JPEG_MAGIC):
+            return False
+        offset += jpeg_len
+    return offset == total_len
+
+
 def _relay_httpx_response(resp: httpx.Response) -> Response:
     content_type = resp.headers.get("content-type", "application/json")
+    headers: dict[str, str] = {}
+    retry_after = resp.headers.get("retry-after")
+    if retry_after is not None:
+        headers["Retry-After"] = retry_after
     return Response(
         content=resp.content,
         status_code=resp.status_code,
         media_type=content_type.split(";", 1)[0].strip() or "application/json",
+        headers=headers or None,
     )
 
 
@@ -2593,6 +2632,7 @@ def create_helper_app(
     bg_av_sem = asyncio.Semaphore(1)
     tr_sem = asyncio.Semaphore(1)
     seg_sem = asyncio.Semaphore(1)
+    visual_sem = asyncio.Semaphore(2)
     active_bg_procs: dict[str, set[asyncio.subprocess.Process]] = {}
     video_locks: dict[str, asyncio.Lock] = {}
     skipped_buffer_videos: OrderedDict[str, None] = OrderedDict()
@@ -2602,6 +2642,17 @@ def create_helper_app(
     segment_tasks: dict[tuple[str, int], asyncio.Task[Path | None]] = {}
     executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="helper_ytdlp")
     client_holder: dict[str, httpx.AsyncClient] = {}
+    last_modal_warm_at: float | None = None
+
+    def _mark_modal_warm() -> None:
+        nonlocal last_modal_warm_at
+        last_modal_warm_at = time.monotonic()
+
+    def _is_modal_warm() -> bool:
+        return (
+            last_modal_warm_at is not None
+            and (time.monotonic() - last_modal_warm_at) <= _MODAL_WARM_WINDOW_SEC
+        )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -2633,7 +2684,7 @@ def create_helper_app(
         allow_origins=[f"chrome-extension://{ext_id}"],
         allow_credentials=False,
         allow_methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["Content-Type", "X-Demo-Code", "X-Request-Id"],
+        allow_headers=["Content-Type", "X-Demo-Code", "X-Request-Id", "X-ChildSafe-Meta"],
     )
 
     @app.middleware("http")
@@ -3054,6 +3105,7 @@ def create_helper_app(
 
             status_code, body_bytes, media_type = _httpx_response_payload(resp)
             if status_code == 200:
+                _mark_modal_warm()
                 try:
                     parsed = json.loads(body_bytes)
                 except (ValueError, TypeError):
@@ -3506,6 +3558,8 @@ def create_helper_app(
                         content_type="application/octet-stream",
                     ),
                 )
+                if resp.status_code == 200:
+                    _mark_modal_warm()
                 if not req.is_ad and resp.status_code == 200:
                     content_type = resp.headers.get("content-type", "")
                     if "json" in content_type.lower():
@@ -3843,6 +3897,8 @@ def create_helper_app(
                     ),
                 )
                 status_code, final_content, media_type = _httpx_response_payload(resp)
+                if resp.status_code == 200:
+                    _mark_modal_warm()
                 if resp.status_code == 200 and "json" in media_type.lower():
                     caption_timed_out = False
                     if caption_task is not None:
@@ -3875,6 +3931,106 @@ def create_helper_app(
             else await single_flight.run(f"tr:{req.video_id}:{tr_chunk_idx}", _run_tr_once)
         )
         return Response(content=content, status_code=status_code, media_type=media_type)
+
+    @app.post("/api/v1/infer/visual-frame")
+    async def infer_visual_frame(request: Request) -> Response:
+        content_type_raw = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+        if content_type_raw != "application/octet-stream":
+            return _error_response(
+                415,
+                "UNSUPPORTED_MEDIA_TYPE",
+                "Expected Content-Type: application/octet-stream",
+            )
+
+        raw_cl = request.headers.get("content-length")
+        if raw_cl is not None:
+            try:
+                parsed_cl = int(raw_cl.strip())
+            except ValueError:
+                return _error_response(400, "INVALID_REQUEST", "Invalid Content-Length header")
+            if parsed_cl < 0:
+                return _error_response(400, "INVALID_REQUEST", "Invalid Content-Length header")
+            if parsed_cl > MAX_VISUAL_PAYLOAD_BYTES:
+                return _error_response(
+                    413,
+                    "PAYLOAD_TOO_LARGE",
+                    "Visual payload exceeds maximum allowed size",
+                )
+
+        raw_meta = request.headers.get(_VISUAL_META_HEADER)
+        if not raw_meta or len(raw_meta) > _VISUAL_META_MAX_CHARS:
+            return _error_response(422, "VALIDATION_ERROR", "Missing or invalid X-ChildSafe-Meta header")
+        token = raw_meta.strip()
+        if not token or not _BASE64URL_RE.fullmatch(token):
+            return _error_response(422, "VALIDATION_ERROR", "Malformed X-ChildSafe-Meta encoding")
+        padded = token + "=" * (-len(token) % 4)
+        try:
+            meta_obj = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return _error_response(422, "VALIDATION_ERROR", "Malformed X-ChildSafe-Meta JSON")
+        if not isinstance(meta_obj, dict):
+            return _error_response(422, "VALIDATION_ERROR", "X-ChildSafe-Meta must be a JSON object")
+        try:
+            meta = VisualFrameMeta.model_validate(meta_obj)
+        except Exception:  # noqa: BLE001
+            return _error_response(422, "VALIDATION_ERROR", "Invalid X-ChildSafe-Meta fields")
+
+        body_buf = bytearray()
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            body_buf.extend(chunk)
+            if len(body_buf) > MAX_VISUAL_PAYLOAD_BYTES:
+                return _error_response(
+                    413,
+                    "PAYLOAD_TOO_LARGE",
+                    "Visual payload exceeds maximum allowed size",
+                )
+
+        payload_bytes = bytes(body_buf)
+        max_tiles = MAX_VIDEO_BURST_TILES if meta.mode == "video_burst" else MAX_VISUAL_TILES
+        if not _validate_visual_binary_batch_basic(payload_bytes, max_tiles=max_tiles):
+            return _error_response(
+                400,
+                "INVALID_VISUAL_PAYLOAD",
+                "Invalid visual batch framing or JPEG magic",
+            )
+
+        # Warm-Only policy (P1-W3): avoid cold-starting Modal for low-score speculative frames.
+        if meta.score < 2 and not _is_modal_warm():
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "action": "SKIPPED_COLD",
+                    "mode": meta.mode,
+                    "nsfw_prob": 0.0,
+                    "max_tile_nsfw": 0.0,
+                    "tile_nsfw_probs": [],
+                    "latency_ms": 0.0,
+                },
+            )
+
+        # Allowlist only Content-Type, canonical X-ChildSafe-Meta, and optional X-Demo-Code (P1-W4).
+        forward_headers = _upstream_headers(
+            demo_code=demo_code,
+            incoming_demo_code=request.headers.get("X-Demo-Code"),
+            meta_payload=meta.model_dump(mode="json"),
+            content_type="application/octet-stream",
+        )
+
+        try:
+            async with visual_sem:
+                resp = await _get_client().post(
+                    "/api/v1/infer/visual-frame",
+                    content=payload_bytes,
+                    headers=forward_headers,
+                )
+        except httpx.HTTPError:
+            return _error_response(502, "UPSTREAM_UNREACHABLE", "Backend is unreachable")
+
+        if resp.status_code == 200:
+            _mark_modal_warm()
+        return _relay_httpx_response(resp)
 
     return app
 

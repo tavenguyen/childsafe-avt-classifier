@@ -22,7 +22,16 @@ from childsafe_api.adapters.mock_engines import (
     MockTranscriptEngine,
 )
 from childsafe_api.adapters.url_checker import HybridUrlChecker
-from childsafe_api.api.v1.routers import av, chunks, health, prepare, session, transcript, url_check
+from childsafe_api.api.v1.routers import (
+    av,
+    chunks,
+    health,
+    prepare,
+    session,
+    transcript,
+    url_check,
+    visual,
+)
 from childsafe_api.core.config import Settings, get_settings
 from childsafe_api.core.errors import AppError, RateLimitExceededError
 from childsafe_api.core.logging_hygiene import configure_logging
@@ -37,6 +46,7 @@ from childsafe_api.domain.protocols import (
     TranscriptEngine,
     UrlChecker,
 )
+from childsafe_api.schemas.visual import MAX_VISUAL_PAYLOAD_BYTES
 from childsafe_api.services.av_orchestrator import AVOrchestrator
 from childsafe_api.services.transcript_orchestrator import TranscriptOrchestrator
 
@@ -272,6 +282,9 @@ def create_app(
         app.state.transcript_engine = resolved_tr_engine
         app.state.media_fetcher = resolved_media_fetcher
         app.state.media_decoder = media_decoder
+        resolved_gpu_lock = gpu_lock or getattr(resolved_av_engine, "_gpu_lock", None)
+        app.state.gpu_lock = resolved_gpu_lock
+        app.state.visual_pending = 0
         app.state.rate_limiter = TieredRateLimiter()
         app.state.av_orchestrator = AVOrchestrator(
             state_store=resolved_store,
@@ -288,7 +301,7 @@ def create_app(
             demo_cache=resolved_demo_cache,
             settings=cfg,
             media_decoder=media_decoder,
-            gpu_lock=gpu_lock,
+            gpu_lock=resolved_gpu_lock,
         )
 
         logger.info("ChildSafe API started (env=%s, mock_mode=%s)", cfg.env, cfg.mock_mode)
@@ -316,6 +329,7 @@ def create_app(
         path_limits={
             "/api/v1/infer/av-chunk": cfg.max_av_chunk_bytes,
             "/api/v1/infer/transcript-chunk": cfg.max_tr_chunk_bytes,
+            "/api/v1/infer/visual-frame": MAX_VISUAL_PAYLOAD_BYTES,
         },
     )
 
@@ -360,6 +374,7 @@ def create_app(
     app.include_router(av.router)
     app.include_router(transcript.router)
     app.include_router(chunks.router)
+    app.include_router(visual.router)
     app.include_router(prepare.router)
     app.include_router(url_check.router)
     app.include_router(session.router)

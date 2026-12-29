@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any, Protocol
 
 from childsafe_api.domain.models import (
@@ -79,6 +80,13 @@ class AVInferenceEngine(Protocol):
     def is_ready(self) -> bool: ...
 
     async def infer_batch(self, items: list[dict[str, Any]]) -> list[AVInferenceOutput]: ...
+
+    def infer_static_tiles(
+        self,
+        tiles_rgb: Sequence[Any],
+        *,
+        mode: str = "static_tiles",
+    ) -> Any: ...
 
 
 class TranscriptEngine(Protocol):

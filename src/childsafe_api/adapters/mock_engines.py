@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
+from childsafe_api.adapters.av_engine import VisualScanOutput
 from childsafe_api.core.errors import UnsupportedLivestreamError, YoutubeBotBlockedError
 from childsafe_api.domain.models import (
     FEATURE_VECTOR_BYTES,
@@ -100,6 +102,27 @@ class MockAVEngine:
                     )
                 )
         return outputs
+
+    def infer_static_tiles(
+        self,
+        tiles_rgb: Sequence[Any],
+        *,
+        mode: str = "static_tiles",
+    ) -> VisualScanOutput:
+        """Return deterministic offline Layer 4 NSFW scan output without torch/PIL/HF."""
+        if not tiles_rgb:
+            raise ValueError("tiles_rgb must contain at least one tile")
+        count = len(tiles_rgb)
+        tile_probs = tuple(0.02 for _ in range(count))
+        max_tile = max(tile_probs)
+        return VisualScanOutput(
+            action=ActionType.ALLOW,
+            mode=mode,
+            nsfw_prob=max_tile,
+            max_tile_nsfw=max_tile,
+            tile_nsfw_probs=tile_probs,
+            latency_ms=1.0,
+        )
 
 
 class MockTranscriptEngine:

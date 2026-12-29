@@ -9,6 +9,8 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -17,6 +19,7 @@ import numpy as np
 
 from childsafe_api.core.errors import AppError
 from childsafe_api.domain.models import (
+    ActionType,
     AVInferenceOutput,
     DomainType,
     FeatureEntry,
@@ -46,11 +49,25 @@ EXPECTED_FEATURE_BYTES = BACKBONE_DIM * 3 * 2  # 3 * 768 float16 = 4608 bytes
 MAX_WINDOW_IDX = 43_200  # 24h video at 2s/window
 SIGLIP_N_CLIP_4_INDICES: tuple[int, ...] = (2, 6, 10, 14)
 DEFAULT_MAX_HISTORY = 8
+DEFAULT_VISUAL_NSFW_TAU_HIGH = 0.88
 DEFAULT_LABEL_ORDER: tuple[str, ...] = (
     LabelName.VIOLENCE.value,
     LabelName.DISTURBING.value,
     LabelName.NSFW.value,
 )
+_NSFW_LABEL_IDX = DEFAULT_LABEL_ORDER.index(LabelName.NSFW.value)
+
+
+@dataclass(frozen=True)
+class VisualScanOutput:
+    """Output of Layer 4 static visual-tile NSFW scan (static_4f_siglip_T3)."""
+
+    action: ActionType
+    mode: str
+    nsfw_prob: float
+    max_tile_nsfw: float
+    tile_nsfw_probs: tuple[float, ...]
+    latency_ms: float
 
 
 @dataclass(frozen=True)
@@ -96,12 +113,18 @@ def forward_causal_with_start_pos(
     min_context_len: int = DEFAULT_MAX_HISTORY,
     conv_warmup_len: int = 0,
     return_features: bool = False,
+    v_dyn_valid: Any | None = None,
+    v_stat_valid: Any | None = None,
 ) -> Any:
     """Run causal fusion forward with absolute `start_pos` PE offset and right-padding (ADR-004).
 
     Offsets `SinusoidalPositionalEncoding` by `start_pos` (fixing the Phase 0 Spike 2
     drift where max logit error dropped from 4.49 to 0.50) and right-pads sequences
     shorter than `min_context_len` with `seq_mask = False` for exact parity.
+
+    Optional `v_dyn_valid` and `v_stat_valid` bool masks (B, T) are right-padded with
+    `False` when provided so missing visual streams (e.g., Layer 4 SigLIP-only scans)
+    stay explicitly masked.
 
     If `conv_warmup_len > 0` and the caller passed extra leading history beyond
     `max_history`, those extra tokens warm up the causal convolutions and remain
@@ -131,12 +154,24 @@ def forward_causal_with_start_pos(
         audio_p = _right_pad_tensor(audio, pad_target, value=0.0)
         seq_mask_p = _right_pad_tensor(seq_mask.to(dtype=torch.bool), pad_target, value=False)
         audio_valid_p = _right_pad_tensor(audio_valid.to(dtype=torch.bool), pad_target, value=False)
+        v_dyn_valid_p = (
+            _right_pad_tensor(v_dyn_valid.to(dtype=torch.bool), pad_target, value=False)
+            if v_dyn_valid is not None
+            else None
+        )
+        v_stat_valid_p = (
+            _right_pad_tensor(v_stat_valid.to(dtype=torch.bool), pad_target, value=False)
+            if v_stat_valid is not None
+            else None
+        )
     else:
         v_dyn_p = v_dyn
         v_stat_p = v_stat
         audio_p = audio
         seq_mask_p = seq_mask.to(dtype=torch.bool)
         audio_valid_p = audio_valid.to(dtype=torch.bool)
+        v_dyn_valid_p = v_dyn_valid.to(dtype=torch.bool) if v_dyn_valid is not None else None
+        v_stat_valid_p = v_stat_valid.to(dtype=torch.bool) if v_stat_valid is not None else None
 
     if return_features:
         logits, fused = model(
@@ -147,6 +182,8 @@ def forward_causal_with_start_pos(
             audio_valid_p,
             max_history=max_history,
             return_features=True,
+            v_dyn_valid=v_dyn_valid_p,
+            v_stat_valid=v_stat_valid_p,
             start_pos=start_pos,
         )
         if orig_len < pad_target:
@@ -161,6 +198,8 @@ def forward_causal_with_start_pos(
         audio_valid_p,
         max_history=max_history,
         return_features=False,
+        v_dyn_valid=v_dyn_valid_p,
+        v_stat_valid=v_stat_valid_p,
         start_pos=start_pos,
     )
     if orig_len < pad_target:
@@ -553,3 +592,118 @@ class CausalFusionAVEngine:
                 )
         finally:
             self._pending_count -= 1
+
+    def infer_static_tiles(
+        self,
+        tiles_rgb: Sequence[np.ndarray],
+        *,
+        mode: str = "static_tiles",
+    ) -> VisualScanOutput:
+        """Run Layer 4 static visual NSFW scan using `static_4f_siglip_T3`.
+
+        Skips VideoMAE and AST completely. Encodes each `(224, 224, 3)` uint8 tile
+        via SigLIP into a raw 768-d embedding (no L2-norm, matching training), tiles
+        `v_stat` to `T=3`, and runs `CausalMultimodalClassifier` with explicit
+        `v_dyn_valid=False, v_stat_valid=True, audio_valid=False`.
+
+        Gates strictly on the calibrated `nsfw` head at `t=2` (index `-1`) against
+        `DEFAULT_VISUAL_NSFW_TAU_HIGH` (0.88). `violence` and `disturbing` heads are
+        ignored because `T=3` without `v_dyn` destabilizes `violence`.
+
+        - `mode == "static_tiles"`: `nsfw_prob = max_tile_nsfw` across tiles.
+        - `mode == "video_burst"`: averages the raw tile embeddings into a single
+          `T=3` forward pass (matching P0 V2 `static_4f_siglip_T3`: PR-AUC=0.9958,
+          Rec@0.88=93.3%); per-tile scores are still returned in `tile_nsfw_probs`.
+        """
+        import torch
+
+        if (
+            self._fusion_model is None
+            or self._calibration is None
+            or self._stat_model is None
+            or self._stat_proc is None
+        ):
+            raise AppError(
+                "AV visual engine is not loaded",
+                error_code="SERVICE_WARMING_UP",
+                status_code=503,
+            )
+        if mode not in ("static_tiles", "video_burst"):
+            raise ValueError(f"Unsupported visual scan mode: {mode!r}")
+        if not tiles_rgb:
+            raise ValueError("tiles_rgb must contain at least one tile")
+
+        t0 = time.perf_counter()
+        nsfw_temp = self._calibration.temperatures[LabelName.NSFW.value]
+
+        with torch.inference_mode():
+            inputs = self._stat_proc(images=list(tiles_rgb), return_tensors="pt")
+            pixel_values = inputs["pixel_values"].to(
+                self._device, dtype=self._dtype, non_blocking=True
+            )
+            emb_out = self._stat_model.get_image_features(pixel_values=pixel_values)
+            if isinstance(emb_out, torch.Tensor):
+                raw_embs = emb_out
+            elif getattr(emb_out, "pooler_output", None) is not None:
+                raw_embs = emb_out.pooler_output
+            else:
+                raw_embs = emb_out.last_hidden_state.mean(dim=1)
+
+            raw_embs = raw_embs.to(device=self._device, dtype=self._dtype)
+            batch_size = int(raw_embs.shape[0])
+            seq_len = 3
+
+            def _score_nsfw_t3(stat_batch: Any) -> list[float]:
+                bsz = int(stat_batch.shape[0])
+                v_stat_t = stat_batch.unsqueeze(1).expand(bsz, seq_len, BACKBONE_DIM).contiguous()
+                v_dyn_t = torch.zeros(
+                    (bsz, seq_len, BACKBONE_DIM), device=self._device, dtype=self._dtype
+                )
+                audio_t = torch.zeros(
+                    (bsz, seq_len, BACKBONE_DIM), device=self._device, dtype=self._dtype
+                )
+                seq_mask_t = torch.ones((bsz, seq_len), device=self._device, dtype=torch.bool)
+                audio_valid_t = torch.zeros((bsz, seq_len), device=self._device, dtype=torch.bool)
+                v_dyn_valid_t = torch.zeros((bsz, seq_len), device=self._device, dtype=torch.bool)
+                v_stat_valid_t = torch.ones((bsz, seq_len), device=self._device, dtype=torch.bool)
+                logits_seq = forward_causal_with_start_pos(
+                    self._fusion_model,
+                    v_dyn_t,
+                    v_stat_t,
+                    audio_t,
+                    seq_mask_t,
+                    audio_valid_t,
+                    start_pos=0,
+                    max_history=self._max_history,
+                    min_context_len=seq_len,
+                    v_dyn_valid=v_dyn_valid_t,
+                    v_stat_valid=v_stat_valid_t,
+                )
+                nsfw_logits = (
+                    logits_seq[:, -1, _NSFW_LABEL_IDX].to(dtype=torch.float32).cpu().tolist()
+                )
+                return [_sigmoid(float(logit) / nsfw_temp) for logit in nsfw_logits]
+
+            if mode == "video_burst" and batch_size > 1:
+                avg_emb = raw_embs.float().mean(dim=0, keepdim=True).to(dtype=self._dtype)
+                combined_probs = _score_nsfw_t3(torch.cat([raw_embs, avg_emb], dim=0))
+                tile_nsfw_probs = tuple(combined_probs[:batch_size])
+                max_tile_nsfw = max(tile_nsfw_probs)
+                nsfw_prob = combined_probs[batch_size]
+            else:
+                tile_nsfw_probs = tuple(_score_nsfw_t3(raw_embs))
+                max_tile_nsfw = max(tile_nsfw_probs)
+                nsfw_prob = max_tile_nsfw
+
+        action = (
+            ActionType.HARD_BLOCK if nsfw_prob >= DEFAULT_VISUAL_NSFW_TAU_HIGH else ActionType.ALLOW
+        )
+        latency_ms = max(0.0, (time.perf_counter() - t0) * 1000.0)
+        return VisualScanOutput(
+            action=action,
+            mode=mode,
+            nsfw_prob=nsfw_prob,
+            max_tile_nsfw=max_tile_nsfw,
+            tile_nsfw_probs=tile_nsfw_probs,
+            latency_ms=latency_ms,
+        )
