@@ -12,7 +12,7 @@ import httpx
 import pytest
 from PIL import Image
 from pydantic import ValidationError
-from scripts.local_helper import _VISUAL_AUTO_WAKE_COOLDOWN_SEC, create_helper_app
+from scripts.local_helper import _MODAL_WARM_WINDOW_SEC, create_helper_app
 
 from childsafe_api.core.rate_limit import DEFAULT_RATE_LIMITS
 from childsafe_api.schemas.visual import VisualFrameMeta
@@ -68,7 +68,9 @@ def test_visual_frame_rate_limit_phase_b() -> None:
 
 
 @pytest.mark.asyncio
-async def test_local_helper_wake_if_audible_cooldown(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_local_helper_active_video_never_skipped_cold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import scripts.local_helper as helper_mod
 
     fake_now = [1000.0]
@@ -101,8 +103,23 @@ async def test_local_helper_wake_if_audible_cooldown(monkeypatch: pytest.MonkeyP
         async with httpx.AsyncClient(
             transport=transport, base_url="http://127.0.0.1:8000"
         ) as client:
-            # 1. Cold + score=0 + wake_if_audible=False -> SKIPPED_COLD (0 upstream calls)
-            resp_no_wake = await client.post(
+            # 1. Cold + static_tiles + score=0 + wake_if_audible=False -> SKIPPED_COLD (0 upstream calls)
+            resp_static_cold = await client.post(
+                "/api/v1/infer/visual-frame",
+                content=payload,
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "X-ChildSafe-Meta": _encode_meta(
+                        {"mode": "static_tiles", "score": 0, "wake_if_audible": False}
+                    ),
+                },
+            )
+            assert resp_static_cold.status_code == 200
+            assert resp_static_cold.json()["action"] == "SKIPPED_COLD"
+            assert len(captured) == 0
+
+            # 2. Cold + video_burst + score=0 + wake_if_audible=False -> ALWAYS forwards
+            resp_video_burst = await client.post(
                 "/api/v1/infer/visual-frame",
                 content=payload,
                 headers={
@@ -110,29 +127,14 @@ async def test_local_helper_wake_if_audible_cooldown(monkeypatch: pytest.MonkeyP
                     "X-ChildSafe-Meta": _encode_meta(
                         {"mode": "video_burst", "score": 0, "wake_if_audible": False}
                     ),
-                },
-            )
-            assert resp_no_wake.status_code == 200
-            assert resp_no_wake.json()["action"] == "SKIPPED_COLD"
-            assert len(captured) == 0
-
-            # 2. Cold + score=0 + wake_if_audible=True -> 1st request wakes Modal
-            resp_wake_1 = await client.post(
-                "/api/v1/infer/visual-frame",
-                content=payload,
-                headers={
-                    "Content-Type": "application/octet-stream",
-                    "X-ChildSafe-Meta": _encode_meta(
-                        {"mode": "video_burst", "score": 0, "wake_if_audible": True}
-                    ),
                     "X-Demo-Code": "demo-secret",
                     "Referer": "https://private.example/watch",
                     "Cookie": "sid=leak",
                     "User-Agent": "PrivateBrowser/1.0",
                 },
             )
-            assert resp_wake_1.status_code == 200
-            assert resp_wake_1.json()["action"] == "ALLOW"
+            assert resp_video_burst.status_code == 200
+            assert resp_video_burst.json()["action"] == "ALLOW"
             assert len(captured) == 1
 
             # Verify canonical header re-encoding and strict 3-header allowlist
@@ -145,37 +147,37 @@ async def test_local_helper_wake_if_audible_cooldown(monkeypatch: pytest.MonkeyP
             assert _decode_meta(fwd_headers["x-childsafe-meta"]) == {
                 "mode": "video_burst",
                 "score": 0,
-                "wake_if_audible": True,
+                "wake_if_audible": False,
             }
 
-            # 3. Modal goes cold again (> 80 s), but still within 180 s auto-wake cooldown
-            fake_now[0] += 90.0
-            resp_cooldown = await client.post(
+            # 3. Modal goes cold again (> 170 s); static_tiles + wake_if_audible=True -> ALWAYS forwards
+            fake_now[0] += _MODAL_WARM_WINDOW_SEC + 10.0
+            resp_static_wake = await client.post(
                 "/api/v1/infer/visual-frame",
                 content=payload,
                 headers={
                     "Content-Type": "application/octet-stream",
                     "X-ChildSafe-Meta": _encode_meta(
-                        {"mode": "video_burst", "score": 0, "wake_if_audible": True}
+                        {"mode": "static_tiles", "score": 0, "wake_if_audible": True}
                     ),
                 },
             )
-            assert resp_cooldown.status_code == 200
-            assert resp_cooldown.json()["action"] == "SKIPPED_COLD"
-            assert len(captured) == 1
+            assert resp_static_wake.status_code == 200
+            assert resp_static_wake.json()["action"] == "ALLOW"
+            assert len(captured) == 2
 
-            # 4. After 180 s cooldown elapses -> allows next wake cleanly
-            fake_now[0] += _VISUAL_AUTO_WAKE_COOLDOWN_SEC - 90.0
-            resp_wake_2 = await client.post(
+            # 4. After Modal goes cold again, static_tiles + score=0 + wake_if_audible=False -> SKIPPED_COLD
+            fake_now[0] += _MODAL_WARM_WINDOW_SEC + 10.0
+            resp_static_cold_again = await client.post(
                 "/api/v1/infer/visual-frame",
                 content=payload,
                 headers={
                     "Content-Type": "application/octet-stream",
                     "X-ChildSafe-Meta": _encode_meta(
-                        {"mode": "video_burst", "score": 0, "wake_if_audible": True}
+                        {"mode": "static_tiles", "score": 0, "wake_if_audible": False}
                     ),
                 },
             )
-            assert resp_wake_2.status_code == 200
-            assert resp_wake_2.json()["action"] == "ALLOW"
+            assert resp_static_cold_again.status_code == 200
+            assert resp_static_cold_again.json()["action"] == "SKIPPED_COLD"
             assert len(captured) == 2

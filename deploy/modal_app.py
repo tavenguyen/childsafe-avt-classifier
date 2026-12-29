@@ -108,6 +108,11 @@ def _bake_hf_weights() -> None:
         revision=_PINNED_SIGLIP_REVISION,
         trust_remote_code=False,
     )
+    AutoTokenizer.from_pretrained(
+        _PINNED_SIGLIP_MODEL_ID,
+        revision=_PINNED_SIGLIP_REVISION,
+        trust_remote_code=False,
+    )
     AutoModel.from_pretrained(
         _PINNED_SIGLIP_MODEL_ID,
         revision=_PINNED_SIGLIP_REVISION,
@@ -259,7 +264,7 @@ def _preload_nvidia_cuda_libs() -> None:
     cpu=4.0,
     memory=8192,
     max_containers=1,
-    scaledown_window=90,
+    scaledown_window=180,
     secrets=[modal.Secret.from_name("childsafe-secrets")],
     volumes={_DEMO_CACHE_MOUNT.as_posix(): demo_volume},
 )

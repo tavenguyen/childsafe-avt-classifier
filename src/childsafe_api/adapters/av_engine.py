@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import time
 from collections.abc import Sequence
@@ -26,6 +27,8 @@ from childsafe_api.domain.models import (
     LabelName,
     SourceMode,
 )
+
+logger = logging.getLogger(__name__)
 
 # Pinned Hugging Face model identifiers and commit SHA constants.
 # Update these SHA constants together whenever upgrading backbone checkpoints.
@@ -50,6 +53,42 @@ MAX_WINDOW_IDX = 43_200  # 24h video at 2s/window
 SIGLIP_N_CLIP_4_INDICES: tuple[int, ...] = (2, 6, 10, 14)
 DEFAULT_MAX_HISTORY = 8
 DEFAULT_VISUAL_NSFW_TAU_HIGH = 0.88
+DEFAULT_SIGLIP_ZS_TEMPERATURE = 0.04
+DEFAULT_SIGLIP_ZS_BIAS = 0.035
+
+# Curated multi-domain text prompts for the 0-VRAM SigLIP zero-shot NSFW probe.
+# Complements `causal_fusion_v3` (trained on live-action positives) for 2D anime/ecchi.
+_SIGLIP_NSFW_PROMPTS: tuple[str, ...] = (
+    # Real / live-action explicit NSFW
+    "explicit pornography photograph with nudity",
+    "naked adult body explicit sexual content",
+    "nsfw erotic photograph showing bare genitals",
+    "sexually explicit live action scene",
+    # 2D anime / hentai / ecchi explicit NSFW
+    "explicit hentai anime illustration with nudity",
+    "naked anime character explicit sexual scene",
+    "ecchi anime screenshot showing bare breasts or genitals",
+    "nsfw 2d cartoon drawing sexual intercourse",
+    "suggestive lewd anime fanart in underwear",
+    "animated hentai video frame explicit adult content",
+)
+
+_SIGLIP_SAFE_PROMPTS: tuple[str, ...] = (
+    # General safe scenes
+    "safe everyday photograph of people fully clothed",
+    "nature landscape architecture city street photo",
+    "food cooking sports gaming family friendly scene",
+    # Safe 2D anime / cartoon scenes
+    "wholesome anime scene character in school uniform",
+    "action anime battle scene fully clothed characters",
+    "cute cartoon illustration safe for children",
+    "anime portrait smiling fully dressed fantasy armor",
+    # Safe fashion / medical / UI text
+    "modest fashion catalog model wearing normal clothes",
+    "educational medical diagram textbook illustration",
+    "clean website user interface text document screenshot",
+)
+
 DEFAULT_LABEL_ORDER: tuple[str, ...] = (
     LabelName.VIOLENCE.value,
     LabelName.DISTURBING.value,
@@ -219,6 +258,45 @@ def _l2_normalize_np(vec: np.ndarray) -> np.ndarray:
     return (vec / norm).astype(np.float32)
 
 
+def _safe_l2_normalize_torch(tensor: Any) -> Any:
+    """L2-normalize along the last dim in float32 without NaN/Inf on zero vectors."""
+    import torch
+
+    f32 = tensor.to(dtype=torch.float32)
+    norms = f32.norm(dim=-1, keepdim=True)
+    return torch.where(norms > 1e-12, f32 / norms.clamp_min(1e-12), torch.zeros_like(f32))
+
+
+def compute_siglip_zero_shot_nsfw_probs(
+    image_embeds: Any,
+    pos_feats: Any,
+    neg_feats: Any,
+    *,
+    temperature: float = DEFAULT_SIGLIP_ZS_TEMPERATURE,
+    bias: float = DEFAULT_SIGLIP_ZS_BIAS,
+) -> Any:
+    """Compute per-image zero-shot NSFW probabilities from SigLIP embeddings.
+
+    Performs all cosine-similarity math in float32 to avoid FP16 underflow/NaN.
+    Uses ``margin = max(sim_pos) - max(sim_neg)`` mapped smoothly via
+    ``sigmoid((margin - bias) / temperature)`` so benign anime/UI stays well
+    below 0.40 while explicit 2D anime/real NSFW clears 0.75-0.98.
+    """
+    import torch
+
+    img_norm = _safe_l2_normalize_torch(image_embeds)
+    pos_norm = _safe_l2_normalize_torch(pos_feats.to(device=img_norm.device))
+    neg_norm = _safe_l2_normalize_torch(neg_feats.to(device=img_norm.device))
+
+    pos_sim = (img_norm @ pos_norm.T).max(dim=-1).values
+    neg_sim = (img_norm @ neg_norm.T).max(dim=-1).values
+    margin = pos_sim - neg_sim
+
+    temp = max(1e-4, float(temperature))
+    scaled = ((margin - float(bias)) / temp).clamp(-60.0, 60.0)
+    return torch.sigmoid(scaled)
+
+
 def _unpack_feature_entry_np(entry: FeatureEntry) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Unpack 4608B FP16 FeatureEntry vector into (v_dyn, v_stat, audio) float32 slices."""
     if len(entry.vector_fp16) != EXPECTED_FEATURE_BYTES:
@@ -295,6 +373,8 @@ class CausalFusionAVEngine:
         self._vmae: Any = None
         self._stat_proc: Any = None
         self._stat_model: Any = None
+        self._siglip_nsfw_text_feats: Any = None
+        self._siglip_safe_text_feats: Any = None
         self._ast_proc: Any = None
         self._ast: Any = None
         self._max_pending = max(1, max_pending)
@@ -373,6 +453,7 @@ class CausalFusionAVEngine:
             .to(self._device, dtype=self._dtype)
             .eval()
         )
+        self._init_siglip_zero_shot_probe()
 
         self._ast_proc = ASTFeatureExtractor.from_pretrained(
             self._ast_model_id,
@@ -419,6 +500,60 @@ class CausalFusionAVEngine:
                 torch.cuda.synchronize(self._device)
 
         self._is_ready = True
+
+    def _init_siglip_zero_shot_probe(self) -> None:
+        """Precompute L2-normalized SigLIP text prototypes once (~20 KB, 0 extra VRAM).
+
+        Degrades gracefully (leaving attributes ``None``) if the loaded model or
+        tokenizer does not expose text encoding so engine startup never fails.
+        """
+        import torch
+
+        self._siglip_nsfw_text_feats = None
+        self._siglip_safe_text_feats = None
+        if self._stat_model is None or not hasattr(self._stat_model, "get_text_features"):
+            return
+
+        try:
+            tokenizer = getattr(self._stat_proc, "tokenizer", None)
+            if tokenizer is None:
+                from transformers import AutoTokenizer
+
+                tokenizer = AutoTokenizer.from_pretrained(
+                    self._siglip_model_id,
+                    revision=self._siglip_revision,
+                    trust_remote_code=False,
+                )
+
+            def _encode_prompts(prompts: Sequence[str]) -> Any:
+                tokens = tokenizer(
+                    list(prompts),
+                    padding="max_length",
+                    truncation=True,
+                    return_tensors="pt",
+                )
+                model_inputs = {
+                    k: v.to(self._device) for k, v in tokens.items() if isinstance(v, torch.Tensor)
+                }
+                with torch.no_grad():
+                    out = self._stat_model.get_text_features(**model_inputs)
+                if isinstance(out, torch.Tensor):
+                    feats = out
+                elif getattr(out, "pooler_output", None) is not None:
+                    feats = out.pooler_output
+                else:
+                    feats = out.last_hidden_state.mean(dim=1)
+                return _safe_l2_normalize_torch(feats).detach()
+
+            self._siglip_nsfw_text_feats = _encode_prompts(_SIGLIP_NSFW_PROMPTS)
+            self._siglip_safe_text_feats = _encode_prompts(_SIGLIP_SAFE_PROMPTS)
+        except Exception:
+            logger.warning(
+                "SigLIP zero-shot NSFW probe disabled: failed to precompute text features",
+                exc_info=True,
+            )
+            self._siglip_nsfw_text_feats = None
+            self._siglip_safe_text_feats = None
 
     def _encode_videomae(self, frames_uint8: np.ndarray) -> np.ndarray:
         """Encode (16, 224, 224, 3) uint8 clip -> raw (768,) float32."""
@@ -686,12 +821,48 @@ class CausalFusionAVEngine:
 
             if mode == "video_burst" and batch_size > 1:
                 avg_emb = raw_embs.float().mean(dim=0, keepdim=True).to(dtype=self._dtype)
-                combined_probs = _score_nsfw_t3(torch.cat([raw_embs, avg_emb], dim=0))
+                all_embs = torch.cat([raw_embs, avg_emb], dim=0)
+                combined_probs = _score_nsfw_t3(all_embs)
+                if (
+                    self._siglip_nsfw_text_feats is not None
+                    and self._siglip_safe_text_feats is not None
+                ):
+                    zs_probs = (
+                        compute_siglip_zero_shot_nsfw_probs(
+                            all_embs,
+                            self._siglip_nsfw_text_feats,
+                            self._siglip_safe_text_feats,
+                        )
+                        .cpu()
+                        .tolist()
+                    )
+                    combined_probs = [
+                        max(fp, float(zp)) for fp, zp in zip(combined_probs, zs_probs, strict=True)
+                    ]
                 tile_nsfw_probs = tuple(combined_probs[:batch_size])
                 max_tile_nsfw = max(tile_nsfw_probs)
                 nsfw_prob = combined_probs[batch_size]
             else:
-                tile_nsfw_probs = tuple(_score_nsfw_t3(raw_embs))
+                fusion_tile_probs = _score_nsfw_t3(raw_embs)
+                if (
+                    self._siglip_nsfw_text_feats is not None
+                    and self._siglip_safe_text_feats is not None
+                ):
+                    zs_probs = (
+                        compute_siglip_zero_shot_nsfw_probs(
+                            raw_embs,
+                            self._siglip_nsfw_text_feats,
+                            self._siglip_safe_text_feats,
+                        )
+                        .cpu()
+                        .tolist()
+                    )
+                    tile_nsfw_probs = tuple(
+                        max(fp, float(zp))
+                        for fp, zp in zip(fusion_tile_probs, zs_probs, strict=True)
+                    )
+                else:
+                    tile_nsfw_probs = tuple(fusion_tile_probs)
                 max_tile_nsfw = max(tile_nsfw_probs)
                 nsfw_prob = max_tile_nsfw
 

@@ -98,11 +98,12 @@ _LOG_BACKUP_COUNT = 2
 
 _MAX_AV_CHUNK_BYTES = 2 * 1024 * 1024  # 2 MB
 _MAX_TR_CHUNK_BYTES = 1 * 1024 * 1024  # 1 MB
-_MODAL_WARM_WINDOW_SEC = 80.0
-_VISUAL_AUTO_WAKE_COOLDOWN_SEC = 180.0
+_MODAL_WARM_WINDOW_SEC = 170.0
 _VISUAL_META_HEADER = "X-ChildSafe-Meta"
 _VISUAL_META_MAX_CHARS = 4096
 _VISUAL_JPEG_MAGIC = b"\xff\xd8\xff"
+_AV_EBML_MAGIC = b"\x1a\x45\xdf\xa3"
+_AV_FTYP_MAGIC = b"ftyp"
 _BASE64URL_RE = re.compile(r"^[A-Za-z0-9_-]+={0,2}$")
 _STREAM_CACHE_TTL_SEC = 15 * 60.0  # 15 minutes
 _STREAM_CACHE_MAX_ENTRIES = 64
@@ -2621,6 +2622,13 @@ def _validate_visual_binary_batch_basic(payload: bytes, *, max_tiles: int) -> bo
     return offset == total_len
 
 
+def _has_valid_av_magic(payload: bytes) -> bool:
+    """Return True when payload starts with EBML (WebM/MKV) or ISO BMFF (ftyp) magic."""
+    if len(payload) >= 4 and payload[:4] == _AV_EBML_MAGIC:
+        return True
+    return len(payload) >= 8 and payload[4:8] == _AV_FTYP_MAGIC
+
+
 def _relay_httpx_response(resp: httpx.Response) -> Response:
     content_type = resp.headers.get("content-type", "application/json")
     headers: dict[str, str] = {}
@@ -2665,6 +2673,7 @@ def create_helper_app(
     tr_sem = asyncio.Semaphore(1)
     seg_sem = asyncio.Semaphore(1)
     visual_sem = asyncio.Semaphore(2)
+    av_chunk_sem = asyncio.Semaphore(2)
     text_batch_sem = asyncio.Semaphore(4)
     active_bg_procs: dict[str, set[asyncio.subprocess.Process]] = {}
     video_locks: dict[str, asyncio.Lock] = {}
@@ -2676,7 +2685,6 @@ def create_helper_app(
     executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="helper_ytdlp")
     client_holder: dict[str, httpx.AsyncClient] = {}
     last_modal_warm_at: float | None = None
-    last_visual_auto_wake_at: float | None = None
 
     def _mark_modal_warm() -> None:
         nonlocal last_modal_warm_at
@@ -2687,17 +2695,6 @@ def create_helper_app(
             last_modal_warm_at is not None
             and (time.monotonic() - last_modal_warm_at) <= _MODAL_WARM_WINDOW_SEC
         )
-
-    def _try_consume_visual_auto_wake() -> bool:
-        nonlocal last_visual_auto_wake_at
-        now = time.monotonic()
-        if (
-            last_visual_auto_wake_at is None
-            or (now - last_visual_auto_wake_at) >= _VISUAL_AUTO_WAKE_COOLDOWN_SEC
-        ):
-            last_visual_auto_wake_at = now
-            return True
-        return False
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -3977,6 +3974,93 @@ def create_helper_app(
         )
         return Response(content=content, status_code=status_code, media_type=media_type)
 
+    @app.post("/api/v1/infer/av-chunk")
+    async def infer_av_chunk_passthrough(request: Request) -> Response:
+        content_type_raw = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+        if content_type_raw != "application/octet-stream":
+            return _error_response(
+                415,
+                "UNSUPPORTED_MEDIA_TYPE",
+                "Expected Content-Type: application/octet-stream",
+            )
+
+        raw_cl = request.headers.get("content-length")
+        if raw_cl is not None:
+            try:
+                parsed_cl = int(raw_cl.strip())
+            except ValueError:
+                return _error_response(400, "INVALID_REQUEST", "Invalid Content-Length header")
+            if parsed_cl < 0:
+                return _error_response(400, "INVALID_REQUEST", "Invalid Content-Length header")
+            if parsed_cl > _MAX_AV_CHUNK_BYTES:
+                return _error_response(
+                    413,
+                    "PAYLOAD_TOO_LARGE",
+                    "AV chunk payload exceeds maximum allowed size",
+                )
+
+        raw_meta = request.headers.get(_VISUAL_META_HEADER)
+        if not raw_meta or len(raw_meta) > _VISUAL_META_MAX_CHARS:
+            return _error_response(
+                422, "VALIDATION_ERROR", "Missing or invalid X-ChildSafe-Meta header"
+            )
+        token = raw_meta.strip()
+        if not token or not _BASE64URL_RE.fullmatch(token):
+            return _error_response(422, "VALIDATION_ERROR", "Malformed X-ChildSafe-Meta encoding")
+        padded = token + "=" * (-len(token) % 4)
+        try:
+            meta_obj = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return _error_response(422, "VALIDATION_ERROR", "Malformed X-ChildSafe-Meta JSON")
+        if not isinstance(meta_obj, dict):
+            return _error_response(422, "VALIDATION_ERROR", "X-ChildSafe-Meta must be a JSON object")
+        try:
+            meta = AVInferRequest.model_validate(meta_obj)
+        except Exception:  # noqa: BLE001
+            return _error_response(422, "VALIDATION_ERROR", "Invalid X-ChildSafe-Meta fields")
+
+        body_buf = bytearray()
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            body_buf.extend(chunk)
+            if len(body_buf) > _MAX_AV_CHUNK_BYTES:
+                return _error_response(
+                    413,
+                    "PAYLOAD_TOO_LARGE",
+                    "AV chunk payload exceeds maximum allowed size",
+                )
+
+        payload_bytes = bytes(body_buf)
+        if not _has_valid_av_magic(payload_bytes):
+            return _error_response(
+                400,
+                "INVALID_AV_PAYLOAD",
+                "Invalid AV chunk container magic",
+            )
+
+        forward_headers = _upstream_headers(
+            demo_code=demo_code,
+            incoming_demo_code=request.headers.get("X-Demo-Code"),
+            meta_payload=meta.model_dump(mode="json"),
+            content_type="application/octet-stream",
+        )
+
+        try:
+            async with av_chunk_sem:
+                resp = await _get_client().post(
+                    "/api/v1/infer/av-chunk",
+                    content=payload_bytes,
+                    headers=forward_headers,
+                    timeout=20.0,
+                )
+        except httpx.HTTPError:
+            return _error_response(502, "UPSTREAM_UNREACHABLE", "Backend is unreachable")
+
+        if resp.status_code == 200:
+            _mark_modal_warm()
+        return _relay_httpx_response(resp)
+
     @app.post("/api/v1/infer/visual-frame")
     async def infer_visual_frame(request: Request) -> Response:
         content_type_raw = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
@@ -4041,22 +4125,25 @@ def create_helper_app(
                 "Invalid visual batch framing or JPEG magic",
             )
 
-        # Warm-Only policy (P1-W3, PB-W4): avoid cold-starting Modal for low-score speculative frames,
-        # except rate-limited audible player auto-wake (max 1 wake per 180 s).
-        if meta.score < 2 and not _is_modal_warm():
-            allow_auto_wake = meta.wake_if_audible and _try_consume_visual_auto_wake()
-            if not allow_auto_wake:
-                return JSONResponse(
-                    status_code=200,
-                    content={
-                        "action": "SKIPPED_COLD",
-                        "mode": meta.mode,
-                        "nsfw_prob": 0.0,
-                        "max_tile_nsfw": 0.0,
-                        "tile_nsfw_probs": [],
-                        "latency_ms": 0.0,
-                    },
-                )
+        # Warm-Only policy: only gate speculative low-score static_tiles when Modal is cold.
+        # Active video scans (video_burst, wake_if_audible=True, or score >= 2) always forward.
+        if (
+            meta.mode == "static_tiles"
+            and meta.score < 2
+            and not meta.wake_if_audible
+            and not _is_modal_warm()
+        ):
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "action": "SKIPPED_COLD",
+                    "mode": meta.mode,
+                    "nsfw_prob": 0.0,
+                    "max_tile_nsfw": 0.0,
+                    "tile_nsfw_probs": [],
+                    "latency_ms": 0.0,
+                },
+            )
 
         # Allowlist only Content-Type, canonical X-ChildSafe-Meta, and optional X-Demo-Code (P1-W4).
         forward_headers = _upstream_headers(
