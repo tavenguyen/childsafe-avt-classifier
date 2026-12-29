@@ -73,6 +73,8 @@ const ALLOWED_MESSAGE_TYPES = new Set([
   "OFFSCREEN_HEARTBEAT",
   "TAB_CAPTURE_HARD_BLOCK",
   "TAB_CAPTURE_DRM_DETECTED",
+  "TAB_CAPTURE_HUD_TELEMETRY",
+  "GET_WEB_HUD_LAST",
 ]);
 
 const MEDIA_URL_CACHE_MAX_ENTRIES = 1000;
@@ -404,7 +406,68 @@ let settingsHydrated = false;
 let settingsReady = null;
 let protectionEnabledMemory = true;
 let visualLayer4EnabledMemory = true;
+let demoHudEnabledMemory = false;
+let demoHudStorageTouched = false;
 let visualScanTokenSeq = 0;
+
+const LAST_WEB_HUD_MAX_TABS = 50;
+/** @type {Map<number, Record<string, any>>} */
+const lastWebHudByTabId = new Map();
+
+function safeHostnameFromUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl) return "";
+  try {
+    return new URL(rawUrl).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+function recordLastWebHud(tabId, payload) {
+  if (!Number.isInteger(tabId) || tabId < 0) return;
+  if (lastWebHudByTabId.has(tabId)) {
+    lastWebHudByTabId.delete(tabId);
+  } else if (lastWebHudByTabId.size >= LAST_WEB_HUD_MAX_TABS) {
+    const oldest = lastWebHudByTabId.keys().next().value;
+    if (oldest !== undefined) lastWebHudByTabId.delete(oldest);
+  }
+  lastWebHudByTabId.set(tabId, payload);
+}
+
+/**
+ * Best-effort telemetry push to extension/ui/web_hud.js on non-YouTube tabs.
+ * Zero-overhead no-op when demoHudEnabled is false.
+ * @param {number | undefined} tabId
+ * @param {Record<string, any>} payload
+ */
+function emitWebHudUpdate(tabId, payload) {
+  if (!demoHudEnabledMemory) return;
+  if (!Number.isInteger(tabId) || tabId < 0) return;
+  if (!payload || typeof payload !== "object") return;
+  recordLastWebHud(tabId, payload);
+  if (
+    !globalThis.chrome ||
+    !chrome.tabs ||
+    typeof chrome.tabs.sendMessage !== "function"
+  ) {
+    return;
+  }
+  try {
+    const maybePromise = chrome.tabs.sendMessage(
+      tabId,
+      {
+        type: "CHILDSAFE_WEB_HUD_UPDATE",
+        payload,
+      },
+      { frameId: 0 }
+    );
+    if (maybePromise && typeof maybePromise.catch === "function") {
+      maybePromise.catch(() => {});
+    }
+  } catch {
+    // Ignore tabs without active receivers or unloaded scripts.
+  }
+}
 
 /** @type {Promise<Set<string>> | null} */
 let offlineLongtailPromise = null;
@@ -2387,6 +2450,22 @@ async function handleEscalateVisualScan(message, sender, tabId) {
       };
     }
 
+    emitWebHudUpdate(effectiveTabId, {
+      stream: "visual_frame",
+      action: payload.action || "ALLOW",
+      host: hostname,
+      latency_ms: payload.latency_ms,
+      cache_hit: Boolean(payload.cache_hit),
+      source_mode: payload.source_mode || mode || "visual_frame",
+      probs:
+        payload.probs && typeof payload.probs === "object"
+          ? payload.probs
+          : typeof payload.max_tile_nsfw === "number"
+            ? { max_tile_nsfw: payload.max_tile_nsfw }
+            : undefined,
+      detail: payload.reason || payload.error_code || undefined,
+    });
+
     if (payload.action === "HARD_BLOCK") {
       // BLOCKER-1: read real backend schema field tile_nsfw_probs (fallback to tile_scores).
       const tileScores = Array.isArray(payload.tile_nsfw_probs)
@@ -3103,6 +3182,7 @@ async function checkHostnameAndRedirect(hostname, tabId) {
 
   let blocked = false;
   let category = null;
+  let apiCacheHit = false;
 
   if (cached) {
     blocked = Boolean(cached.blocked);
@@ -3130,6 +3210,7 @@ async function checkHostnameAndRedirect(hostname, tabId) {
     blocked = Boolean(result.data.blocked);
     category =
       typeof result.data.category === "string" ? result.data.category : null;
+    apiCacheHit = Boolean(result.data.cache_hit);
 
     const cacheEntry = {
       blocked,
@@ -3143,6 +3224,15 @@ async function checkHostnameAndRedirect(hostname, tabId) {
       // Ignore session storage quota errors.
     }
   }
+
+  emitWebHudUpdate(tabId, {
+    stream: "url_check",
+    action: blocked ? "HARD_BLOCK" : "ALLOW",
+    host: hostname,
+    cache_hit: Boolean(cached || apiCacheHit),
+    source_mode: cached ? "session_cache" : "url_check_api",
+    detail: category || undefined,
+  });
 
   if (blocked) {
     markTabBlocked(tabId);
@@ -3691,6 +3781,23 @@ async function handleTabCaptureHardBlock(message, sender) {
 
   await muteTabByChildSafe(targetTabId, tabUrl);
 
+  emitWebHudUpdate(targetTabId, {
+    stream: "av_chunk",
+    action: "HARD_BLOCK",
+    host: hostname,
+    latency_ms: message.latency_ms,
+    cache_hit: Boolean(message.cache_hit),
+    source_mode:
+      typeof message.source_mode === "string" && message.source_mode
+        ? message.source_mode
+        : "tab_capture",
+    probs: message.probs && typeof message.probs === "object" ? message.probs : undefined,
+    detail:
+      typeof message.triggeredLabel === "string" && message.triggeredLabel
+        ? message.triggeredLabel
+        : "adult_visual",
+  });
+
   if (chrome.tabs && typeof chrome.tabs.sendMessage === "function") {
     try {
       await chrome.tabs.sendMessage(
@@ -3808,6 +3915,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   abortTabRequests(tabId);
   tabSessionIds.delete(tabId);
   recentlyBlockedTabs.delete(tabId);
+  lastWebHudByTabId.delete(tabId);
 });
 
 // Keep in-memory toggle flags & caches aligned across SW init; sync DNR only on lifecycle/changes.
@@ -3815,6 +3923,9 @@ settingsReady = getSettings()
   .then((settings) => {
     protectionEnabledMemory = settings.protectionEnabled;
     visualLayer4EnabledMemory = settings.visualLayer4Enabled;
+    if (!demoHudStorageTouched) {
+      demoHudEnabledMemory = settings.demoHudEnabled;
+    }
     settingsHydrated = true;
   })
   .catch(() => {
@@ -3862,6 +3973,13 @@ if (chrome.storage && chrome.storage.onChanged) {
       syncVisualHostDynamicDnrRules().catch(() => {});
       if (!visualLayer4EnabledMemory) {
         unmuteAllChildSafeMutedTabs().catch(() => {});
+      }
+    }
+    if (changes.demoHudEnabled) {
+      demoHudStorageTouched = true;
+      demoHudEnabledMemory = Boolean(changes.demoHudEnabled.newValue);
+      if (!demoHudEnabledMemory) {
+        lastWebHudByTabId.clear();
       }
     }
     if (changes[VISUAL_HOST_CACHE_KEY]) {
@@ -4087,6 +4205,36 @@ async function handleInferTextBatch(message, sender) {
         timed_out: false,
       };
     }
+    let maxTextProb = null;
+    if (payload && Array.isArray(payload.probs)) {
+      for (let i = 0; i < payload.probs.length; i++) {
+        const p = payload.probs[i];
+        if (typeof p === "number" && Number.isFinite(p)) {
+          if (maxTextProb === null || p > maxTextProb) maxTextProb = p;
+        }
+      }
+    }
+    const textAction =
+      payload && payload.skipped
+        ? payload.reason === "cold_modal" || !payload.reason
+          ? "SKIPPED_COLD"
+          : "SKIPPED"
+        : maxTextProb !== null && maxTextProb >= 0.5
+          ? "BLUR"
+          : "ALLOW";
+    emitWebHudUpdate(sender.tab.id, {
+      stream: "forum_text",
+      action: textAction,
+      host: safeHostnameFromUrl(authoritativeUrl),
+      latency_ms: payload ? payload.latency_ms : undefined,
+      cache_hit: false,
+      source_mode: "text_batch",
+      probs: maxTextProb !== null ? { max_text_prob: maxTextProb } : null,
+      detail:
+        payload && typeof payload.reason === "string" && payload.reason
+          ? payload.reason
+          : `${cleanedTexts.length} items`,
+    });
     return {
       ok: true,
       status: res.status,
@@ -4616,6 +4764,15 @@ async function handleEscalateMediaBatch(message, sender) {
     }
 
     if (payload.skipped || payload.action === "SKIPPED_COLD") {
+      emitWebHudUpdate(sender.tab.id, {
+        stream: "media_batch",
+        action: payload.action || "SKIPPED_COLD",
+        host: safeHostnameFromUrl(authoritativeUrl),
+        latency_ms: payload.latency_ms,
+        cache_hit: Boolean(payload.cache_hit),
+        source_mode: payload.source_mode || "media_batch",
+        detail: payload.reason || "cold_modal",
+      });
       return {
         ok: true,
         status: res.status,
@@ -4638,15 +4795,33 @@ async function handleEscalateMediaBatch(message, sender) {
         ? payload.tile_scores
         : [];
     const results = cachedResults.slice();
+    let maxBatchProb = null;
     for (let i = 0; i < encodedMeta.length; i++) {
       const p = probs[i];
       if (typeof p === "number" && Number.isFinite(p)) {
+        if (maxBatchProb === null || p > maxBatchProb) maxBatchProb = p;
         if (encodedMeta[i].hash) {
           setMediaUrlCacheEntry(encodedMeta[i].hash, p);
         }
         results.push({ id: encodedMeta[i].id, prob: p, cached: false });
       }
     }
+
+    emitWebHudUpdate(sender.tab.id, {
+      stream: "media_batch",
+      action: payload.action || "ALLOW",
+      host: safeHostnameFromUrl(authoritativeUrl),
+      latency_ms: payload.latency_ms,
+      cache_hit: Boolean(payload.cache_hit),
+      source_mode: payload.source_mode || "media_batch",
+      probs:
+        maxBatchProb !== null
+          ? { max_tile_nsfw: maxBatchProb }
+          : payload.probs && typeof payload.probs === "object"
+            ? payload.probs
+            : undefined,
+      detail: `${results.length} items`,
+    });
 
     return {
       ok: true,
@@ -5264,6 +5439,65 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return handleTabCaptureHardBlock(message, sender);
       }
 
+      case "TAB_CAPTURE_HUD_TELEMETRY": {
+        if (
+          !sender ||
+          (chrome.runtime &&
+            typeof chrome.runtime.id === "string" &&
+            sender.id !== chrome.runtime.id) ||
+          sender.tab ||
+          !activeTabCapture ||
+          message.tabId !== activeTabCapture.tabId ||
+          message.sessionId !== activeTabCapture.sessionId
+        ) {
+          return { ok: false, status: 403, error_code: "INVALID_SENDER" };
+        }
+        if (demoHudEnabledMemory) {
+          emitWebHudUpdate(activeTabCapture.tabId, {
+            stream: "av_chunk",
+            action:
+              typeof message.action === "string" && message.action
+                ? message.action
+                : "ALLOW",
+            host: safeHostnameFromUrl(activeTabCapture.origin),
+            latency_ms: message.latency_ms,
+            cache_hit: Boolean(message.cache_hit),
+            source_mode:
+              typeof message.source_mode === "string" && message.source_mode
+                ? message.source_mode
+                : "tab_capture",
+            probs:
+              message.probs && typeof message.probs === "object"
+                ? message.probs
+                : undefined,
+            detail:
+              typeof message.detail === "string" && message.detail
+                ? message.detail
+                : undefined,
+          });
+        }
+        return { ok: true, status: 200, data: { accepted: true } };
+      }
+
+      case "GET_WEB_HUD_LAST": {
+        if (
+          !sender ||
+          !sender.tab ||
+          !Number.isInteger(sender.tab.id) ||
+          sender.tab.id < 0 ||
+          sender.frameId !== 0
+        ) {
+          return { ok: false, status: 403, error_code: "INVALID_SENDER" };
+        }
+        return {
+          ok: true,
+          status: 200,
+          data: demoHudEnabledMemory
+            ? lastWebHudByTabId.get(sender.tab.id) || null
+            : null,
+        };
+      }
+
       case "TAB_CAPTURE_DRM_DETECTED": {
         if (
           !sender ||
@@ -5384,4 +5618,11 @@ globalThis.__ChildSafeBackgroundTest = {
   mutedByChildSafeTabs,
   mutedUrlByTab,
   visualBlockedUrlsByHost,
+  emitWebHudUpdate,
+  lastWebHudByTabId,
+  setDemoHudEnabledForTest: (v) => {
+    demoHudEnabledMemory = Boolean(v);
+    if (!demoHudEnabledMemory) lastWebHudByTabId.clear();
+  },
+  getDemoHudEnabledForTest: () => demoHudEnabledMemory,
 };

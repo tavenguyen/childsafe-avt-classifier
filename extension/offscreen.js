@@ -336,9 +336,24 @@
           sessionId,
           triggeredLabel: data.triggered_label || null,
           probs: data.probs || null,
+          latency_ms: data.latency_ms,
+          cache_hit: Boolean(data.cache_hit),
+          source_mode: data.source_mode || "tab_capture",
         }).catch(() => {});
         await stopCapture({ muteFirst: true, closeWindow: false });
         closeOffscreenWindow();
+      } else {
+        sendRuntimeMessage({
+          type: "TAB_CAPTURE_HUD_TELEMETRY",
+          tabId: state.tabId,
+          sessionId: state.sessionId,
+          action: typeof data.action === "string" ? data.action : "ALLOW",
+          latency_ms: data.latency_ms,
+          cache_hit: Boolean(data.cache_hit),
+          source_mode: data.source_mode || "tab_capture",
+          probs: data.probs && typeof data.probs === "object" ? data.probs : null,
+          detail: data.reason || data.triggered_label || null,
+        }).catch(() => {});
       }
     } catch (_err) {
       // Ignore transient network errors or timeouts for a single chunk.

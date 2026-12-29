@@ -90,6 +90,12 @@
       "js": ["shared/guard_core.js", "media_feed_guard.js"],
       "run_at": "document_idle",
       "all_frames": false
+    },
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["ui/web_hud.js"],
+      "run_at": "document_idle",
+      "all_frames": false
     }
   ],
   "web_accessible_resources": [
