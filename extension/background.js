@@ -182,6 +182,9 @@ const PRIVATE_FORUM_HOST_DENYLIST_BG = new Set([
 const VISUAL_HOST_CACHE_KEY = "visualHostCache";
 const VISUAL_HOST_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const VISUAL_HOST_CACHE_MAX_ENTRIES = 500;
+const VISUAL_DNR_RULE_ID_START = 50000;
+const VISUAL_DNR_RULE_ID_MAX = 50499;
+const VISUAL_DNR_HOST_RE = /^[a-z0-9.-]+$/;
 const VISUAL_SAFE_HOST_CACHE_KEY = "visualSafeHostCache";
 const VISUAL_SAFE_HOST_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const VISUAL_SAFE_HOST_CACHE_MAX_ENTRIES = 500;
@@ -1018,7 +1021,8 @@ async function reencodeFramesAtQuality(sourceFrames, quality) {
 /**
  * Loads visualHostCache from chrome.storage.local into memory and prunes expired entries.
  */
-async function syncVisualHostCacheFromStorage() {
+async function syncVisualHostCacheFromStorage(options = {}) {
+  const shouldSyncDnr = options.syncDnr !== false;
   try {
     const stored = await chrome.storage.local.get({ [VISUAL_HOST_CACHE_KEY]: {} });
     const raw = stored && stored[VISUAL_HOST_CACHE_KEY];
@@ -1036,6 +1040,9 @@ async function syncVisualHostCacheFromStorage() {
     visualHostCacheMemory = Object.create(null);
   } finally {
     visualHostCacheHydrated = true;
+  }
+  if (shouldSyncDnr) {
+    await syncVisualHostDynamicDnrRules();
   }
 }
 
@@ -1145,6 +1152,7 @@ async function persistVisualBlockedHost(hostname) {
   } catch {
     // Ignore storage quota errors.
   }
+  await syncVisualHostDynamicDnrRules();
 }
 
 /**
@@ -2574,6 +2582,102 @@ async function syncDnrRuleset(enabled) {
   }
 }
 
+let visualDnrSyncChain = Promise.resolve();
+
+/**
+ * Syncs dynamic declarativeNetRequest redirect rules for visualHostCache
+ * within the reserved ID range [VISUAL_DNR_RULE_ID_START, VISUAL_DNR_RULE_ID_MAX].
+ * Serialized via visualDnrSyncChain so concurrent triggers never race or collide on rule IDs.
+ */
+function syncVisualHostDynamicDnrRules() {
+  const run = async () => {
+    if (
+      typeof chrome === "undefined" ||
+      !chrome.declarativeNetRequest ||
+      typeof chrome.declarativeNetRequest.getDynamicRules !== "function" ||
+      typeof chrome.declarativeNetRequest.updateDynamicRules !== "function"
+    ) {
+      return;
+    }
+    if (!settingsHydrated && settingsReady) {
+      await settingsReady;
+    }
+    try {
+      const existingRules = await chrome.declarativeNetRequest.getDynamicRules();
+      const removeRuleIds = [];
+      if (Array.isArray(existingRules)) {
+        for (let i = 0; i < existingRules.length; i++) {
+          const rule = existingRules[i];
+          if (
+            rule &&
+            typeof rule.id === "number" &&
+            rule.id >= VISUAL_DNR_RULE_ID_START &&
+            rule.id <= VISUAL_DNR_RULE_ID_MAX
+          ) {
+            removeRuleIds.push(rule.id);
+          }
+        }
+      }
+
+      const addRules = [];
+      if (protectionEnabledMemory && visualLayer4EnabledMemory) {
+        const now = Date.now();
+        const maxRules = VISUAL_DNR_RULE_ID_MAX - VISUAL_DNR_RULE_ID_START + 1;
+        const seenHosts = new Set();
+        const entries = Object.entries(visualHostCacheMemory || {});
+        for (let i = 0; i < entries.length && addRules.length < maxRules; i++) {
+          const [rawHost, expiresAt] = entries[i];
+          if (typeof expiresAt !== "number" || expiresAt <= now) continue;
+          const host = String(rawHost || "")
+            .trim()
+            .toLowerCase()
+            .replace(/\.+$/, "");
+          if (
+            !host ||
+            seenHosts.has(host) ||
+            !VISUAL_DNR_HOST_RE.test(host) ||
+            host.startsWith(".") ||
+            host.endsWith(".") ||
+            host.includes("..") ||
+            isPrivateOrLocalHostBg(host) ||
+            isSafeHostBg(host)
+          ) {
+            continue;
+          }
+          seenHosts.add(host);
+          addRules.push({
+            id: VISUAL_DNR_RULE_ID_START + addRules.length,
+            priority: 1,
+            action: {
+              type: "redirect",
+              redirect: {
+                extensionPath: `/blocked.html?domain=${encodeURIComponent(host)}&category=adult_visual`,
+              },
+            },
+            condition: {
+              urlFilter: `||${host}^`,
+              resourceTypes: ["main_frame"],
+            },
+          });
+        }
+      }
+
+      if (removeRuleIds.length === 0 && addRules.length === 0) {
+        return;
+      }
+      await chrome.declarativeNetRequest.updateDynamicRules({
+        removeRuleIds,
+        addRules,
+      });
+    } catch {
+      // Ignore DNR quota/platform errors so the Service Worker never crashes.
+    }
+  };
+
+  visualDnrSyncChain = visualDnrSyncChain.then(run, run);
+  return visualDnrSyncChain;
+}
+
 /**
  * Fires a best-effort /api/v1/session/reset when a tab closes or navigates away
  * from a tracked YouTube video. Intentionally not bound to the tab AbortController.
@@ -3241,7 +3345,10 @@ settingsReady = getSettings()
   .catch(() => {
     settingsHydrated = true;
   });
-visualHostCacheReady = syncVisualHostCacheFromStorage().catch(() => {});
+visualHostCacheReady = syncVisualHostCacheFromStorage({ syncDnr: false }).catch(() => {});
+Promise.all([settingsReady, visualHostCacheReady])
+  .then(() => syncVisualHostDynamicDnrRules())
+  .catch(() => {});
 visualSafeHostCacheReady = syncVisualSafeHostCacheFromStorage().catch(() => {});
 mutedStateReady = syncMutedUrlsFromSession().catch(() => {});
 
@@ -3267,12 +3374,14 @@ if (chrome.storage && chrome.storage.onChanged) {
     if (changes.protectionEnabled) {
       protectionEnabledMemory = changes.protectionEnabled.newValue !== false;
       syncDnrRuleset(protectionEnabledMemory).catch(() => {});
+      syncVisualHostDynamicDnrRules().catch(() => {});
       if (!protectionEnabledMemory) {
         unmuteAllChildSafeMutedTabs().catch(() => {});
       }
     }
     if (changes.visualLayer4Enabled) {
       visualLayer4EnabledMemory = changes.visualLayer4Enabled.newValue !== false;
+      syncVisualHostDynamicDnrRules().catch(() => {});
       if (!visualLayer4EnabledMemory) {
         unmuteAllChildSafeMutedTabs().catch(() => {});
       }
@@ -3283,6 +3392,7 @@ if (chrome.storage && chrome.storage.onChanged) {
         visualHostCacheMemory = Object.create(null);
         visualHostCacheHydrated = true;
         mediaUrlScoreCache.clear();
+        syncVisualHostDynamicDnrRules().catch(() => {});
       } else {
         visualHostCacheReady = syncVisualHostCacheFromStorage().catch(() => {});
       }
@@ -4638,6 +4748,8 @@ globalThis.__ChildSafeBackgroundTest = {
   VISUAL_HOST_CACHE_KEY,
   VISUAL_HOST_CACHE_TTL_MS,
   VISUAL_HOST_CACHE_MAX_ENTRIES,
+  VISUAL_DNR_RULE_ID_START,
+  VISUAL_DNR_RULE_ID_MAX,
   VISUAL_SAFE_HOST_CACHE_KEY,
   VISUAL_SAFE_HOST_CACHE_TTL_MS,
   VISUAL_SAFE_HOST_CACHE_MAX_ENTRIES,
@@ -4660,6 +4772,7 @@ globalThis.__ChildSafeBackgroundTest = {
   syncVisualSafeHostCacheFromStorage,
   isHostInVisualSafeCache,
   syncDnrRuleset,
+  syncVisualHostDynamicDnrRules,
   MANAGED_RULESET_IDS,
   SAFESEARCH_RULESET_ID,
   fetchAndEncodeImageUrls,

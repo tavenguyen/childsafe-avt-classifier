@@ -1131,7 +1131,7 @@
     removePrepaintBlur(document);
   }
 
-  function notifyBlock(hostname, score) {
+  function notifyBlock(hostname, score, category) {
     try {
       if (
         document.documentElement &&
@@ -1161,7 +1161,7 @@
           {
             type: "BLOCK_ADULT_PAGE",
             domain: hostname,
-            category: "adult_heuristic",
+            category: category || "adult_heuristic",
             score,
           },
           (response) => {
@@ -1254,6 +1254,7 @@
       }
 
       let blocked = false;
+      let blockedCategory = "adult_heuristic";
       let latestScore = earlyT2Score;
       let staticScanSent = false;
       let videoBurstSent = false;
@@ -1958,7 +1959,11 @@
                   maxTileNsfw,
                   reason,
                 };
-                if (action !== "HARD_BLOCK") {
+                if (action === "HARD_BLOCK") {
+                  blocked = true;
+                  blockedCategory = "adult_visual";
+                  cleanup();
+                } else {
                   removePrepaintBlur(document);
                 }
               }
@@ -1983,8 +1988,9 @@
         latestScore = score;
         if (score >= BLOCK_THRESHOLD) {
           blocked = true;
+          blockedCategory = "adult_heuristic";
           cleanup();
-          notifyBlock(hostname, score);
+          notifyBlock(hostname, score, blockedCategory);
           return;
         }
         evaluateEpisodeGuardAndStartWatch();
@@ -2037,6 +2043,28 @@
             }
           }
         }
+      }
+
+      // Guard against Chrome bfcache restoring a blocked page when spamming Back.
+      if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+        window.addEventListener("pageshow", (event) => {
+          if (!event || !event.persisted) return;
+          readGuardSettings(hostname, (fresh) => {
+            settings.protectionEnabled = fresh.protectionEnabled;
+            settings.visualLayer4Enabled = fresh.visualLayer4Enabled;
+            settings.isVisualSafeCached = fresh.isVisualSafeCached;
+            if (!fresh.protectionEnabled) {
+              restoreBlockedVisibility();
+              return;
+            }
+            if (blocked) {
+              injectPrepaintBlur(document);
+              notifyBlock(hostname, latestScore, blockedCategory);
+            } else {
+              removePrepaintBlur(document);
+            }
+          });
+        });
       }
 
       if (
