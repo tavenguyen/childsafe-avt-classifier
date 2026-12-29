@@ -1570,3 +1570,313 @@ test("[FIX #8] media_feed_guard enforces pause/mute on playing and volumechange 
   assert.equal(pauseCalls, 3);
   assert.equal(videoEl.muted, true);
 });
+
+test("[REGRESSION] isUgcMediaFeedPage skips anime/movie poster pages with >=3 poster cards", () => {
+  const mg = loadMediaGuard();
+
+  let capturedSelector = "";
+  const makeArticleDoc = (cls) => ({
+    querySelector: () => null,
+    querySelectorAll: (sel) => {
+      capturedSelector = sel;
+      return Array.from({ length: 6 }, () => ({
+        tagName: "ARTICLE",
+        className: cls,
+      }));
+    },
+  });
+
+  // Separate media-card <article> cases -> false
+  for (const cls of ["TPostMv", "poster", "movie-poster", "MovieCard", "TPostMv poster"]) {
+    assert.equal(
+      mg.isUgcMediaFeedPage(makeArticleDoc(cls), "https://animevietsub.zone/phim/example-a123/tap-01.html"),
+      false,
+      `expected false for <article class="${cls}">`
+    );
+  }
+  assert.equal(capturedSelector.includes('[class*="post"]'), false);
+
+  // Positive controls: realistic forum post / comment / review thread class names -> true
+  for (const cls of [
+    "post-body firstpost",
+    "post-body has-thumbnail",
+    "post-content original-poster",
+    "forum-post category-anime",
+    "article-card movie-review-thread",
+  ]) {
+    assert.equal(
+      mg.isUgcMediaFeedPage(makeArticleDoc(cls), "https://forum.example.com/view/123"),
+      true,
+      `expected true for <article class="${cls}">`
+    );
+  }
+
+  // Explicit data-testid="comment" or "post" on <article> even with poster-like class -> true
+  const testIdDoc = {
+    querySelector: () => null,
+    querySelectorAll: () =>
+      Array.from({ length: 3 }, () => ({
+        tagName: "ARTICLE",
+        className: "poster",
+        getAttribute: (name) => (name === "data-testid" ? "comment" : null),
+      })),
+  };
+  assert.equal(mg.isUgcMediaFeedPage(testIdDoc, "https://site.example.com/watch/1"), true);
+
+  // Mixed DOM: 6 poster cards + 3 comments -> true
+  const mixedDoc = {
+    querySelector: () => null,
+    querySelectorAll: () => [
+      ...Array.from({ length: 6 }, () => ({ tagName: "ARTICLE", className: "TPostMv poster" })),
+      ...Array.from({ length: 3 }, () => ({ tagName: "DIV", className: "comment-body" })),
+    ],
+  };
+  assert.equal(mg.isUgcMediaFeedPage(mixedDoc, "https://site.example.com/watch/1"), true);
+});
+
+test("[REGRESSION] attachVideoGuard shares single VIDEO_PENDING_FAILSAFE_MS budget for posterless video", () => {
+  const coreCode = fs.readFileSync(GUARD_CORE_PATH, "utf8");
+  const mediaCode = fs.readFileSync(MEDIA_GUARD_PATH, "utf8");
+
+  let fakeNow = 10_000;
+  let nextTimerId = 1;
+  const scheduled = [];
+  const cleared = new Set();
+
+  const videoEl = makeMockElement({
+    tagName: "VIDEO",
+    src: "https://cdn.example.com/posterless.mp4",
+    width: 640,
+    height: 360,
+  });
+  videoEl.readyState = 0;
+  videoEl.videoWidth = 0;
+  videoEl.paused = true;
+  videoEl.ended = false;
+  const videoListeners = new Map();
+  videoEl.addEventListener = (type, fn) => {
+    videoListeners.set(type, fn);
+  };
+  videoEl.removeEventListener = (type, fn) => {
+    if (videoListeners.get(type) === fn) videoListeners.delete(type);
+  };
+
+  const doc = makeMockDoc();
+  doc.activeElement = null;
+  doc.body = {};
+  doc.hidden = false;
+  doc.querySelector = (sel) => (sel.includes("message-body") ? {} : null);
+  doc.querySelectorAll = (sel) => (sel === "video, iframe" ? [videoEl] : []);
+
+  const win = {
+    location: {
+      href: "https://xamvn.help/threads/video-budget.7/",
+      hostname: "xamvn.help",
+      pathname: "/threads/video-budget.7/",
+      protocol: "https:",
+      hash: "",
+    },
+    innerWidth: 1280,
+    innerHeight: 800,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  win.top = win;
+  win.self = win;
+
+  const chrome = {
+    runtime: {
+      id: "ext-test-id",
+      lastError: null,
+      onMessage: { addListener: () => {} },
+      sendMessage: () => {},
+    },
+    storage: {
+      local: {
+        get: (_defaults, cb) => cb({ protectionEnabled: true, visualLayer4Enabled: true }),
+      },
+      onChanged: { addListener: () => {} },
+    },
+  };
+
+  const FakeDate = class extends Date {
+    static now() {
+      return fakeNow;
+    }
+  };
+
+  const context = {
+    console,
+    Date: FakeDate,
+    performance: { now: () => fakeNow },
+    setTimeout: (fn, ms) => {
+      const id = nextTimerId++;
+      scheduled.push({ id, fn, ms, at: fakeNow });
+      return id;
+    },
+    clearTimeout: (id) => cleared.add(id),
+    setInterval: () => 1,
+    clearInterval: () => {},
+    URL,
+    WeakSet,
+    WeakMap,
+    Set,
+    Map,
+    window: win,
+    document: doc,
+    chrome,
+    globalThis: null,
+  };
+  context.globalThis = context;
+  vm.createContext(context);
+  vm.runInContext(coreCode, context, { filename: GUARD_CORE_PATH });
+  vm.runInContext(mediaCode, context, { filename: MEDIA_GUARD_PATH });
+
+  const mg = context.__ChildSafeMediaFeedGuardTest;
+  // Initial pending blur uses full VIDEO_PENDING_FAILSAFE_MS (2500 ms)
+  assert.equal(videoEl.classList.contains(mg.PENDING_BLUR_CLASS), true);
+  assert.equal(scheduled[0].ms, mg.VIDEO_PENDING_FAILSAFE_MS);
+  // Fallback timer is 800 ms
+  assert.equal(scheduled[1].ms, 800);
+
+  // Fire fallback timer at +800 ms -> initial 2500 ms timer cleared, remaining budget is 1700 ms
+  fakeNow += 800;
+  scheduled[1].fn();
+  assert.equal(cleared.has(scheduled[0].id), true);
+  const reblurTimer = scheduled.find((t, idx) => idx >= 2 && t.ms === mg.VIDEO_PENDING_FAILSAFE_MS - 800);
+  assert.ok(reblurTimer, "expected re-blur timer with remaining budget");
+  assert.equal(videoEl.classList.contains(mg.PENDING_BLUR_CLASS), true);
+  // When that remaining timer fires, blur is removed
+  reblurTimer.fn();
+  assert.equal(videoEl.classList.contains(mg.PENDING_BLUR_CLASS), false);
+});
+
+test("[REGRESSION] attachVideoGuard does not re-blur when VIDEO_PENDING_FAILSAFE_MS budget is exhausted", () => {
+  const coreCode = fs.readFileSync(GUARD_CORE_PATH, "utf8");
+  const mediaCode = fs.readFileSync(MEDIA_GUARD_PATH, "utf8");
+
+  let fakeNow = 20_000;
+  let nextTimerId = 1;
+  const scheduled = [];
+  const cleared = new Set();
+  const sentMessages = [];
+  let onMessageListener = null;
+
+  const videoEl = makeMockElement({
+    tagName: "VIDEO",
+    src: "https://cdn.example.com/slow.mp4",
+    width: 640,
+    height: 360,
+  });
+  videoEl.readyState = 0;
+  videoEl.videoWidth = 0;
+  videoEl.paused = true;
+  videoEl.ended = false;
+  videoEl.addEventListener = () => {};
+  videoEl.removeEventListener = () => {};
+
+  const doc = makeMockDoc();
+  doc.activeElement = null;
+  doc.body = {};
+  doc.hidden = false;
+  doc.querySelector = (sel) => (sel.includes("message-body") ? {} : null);
+  doc.querySelectorAll = (sel) => (sel === "video, iframe" ? [videoEl] : []);
+
+  const win = {
+    location: {
+      href: "https://xamvn.help/threads/video-exhausted.8/",
+      hostname: "xamvn.help",
+      pathname: "/threads/video-exhausted.8/",
+      protocol: "https:",
+      hash: "",
+    },
+    innerWidth: 1280,
+    innerHeight: 800,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  win.top = win;
+  win.self = win;
+
+  const chrome = {
+    runtime: {
+      id: "ext-test-id",
+      lastError: null,
+      onMessage: {
+        addListener: (fn) => {
+          onMessageListener = fn;
+        },
+      },
+      sendMessage: (msg) => {
+        sentMessages.push(msg);
+      },
+    },
+    storage: {
+      local: {
+        get: (_defaults, cb) => cb({ protectionEnabled: true, visualLayer4Enabled: true }),
+      },
+      onChanged: { addListener: () => {} },
+    },
+  };
+
+  const FakeDate = class extends Date {
+    static now() {
+      return fakeNow;
+    }
+  };
+
+  const context = {
+    console,
+    Date: FakeDate,
+    performance: { now: () => fakeNow },
+    setTimeout: (fn, ms) => {
+      const id = nextTimerId++;
+      scheduled.push({ id, fn, ms, at: fakeNow });
+      return id;
+    },
+    clearTimeout: (id) => cleared.add(id),
+    setInterval: () => 1,
+    clearInterval: () => {},
+    URL,
+    WeakSet,
+    WeakMap,
+    Set,
+    Map,
+    window: win,
+    document: doc,
+    chrome,
+    globalThis: null,
+  };
+  context.globalThis = context;
+  vm.createContext(context);
+  vm.runInContext(coreCode, context, { filename: GUARD_CORE_PATH });
+  vm.runInContext(mediaCode, context, { filename: MEDIA_GUARD_PATH });
+
+  const mg = context.__ChildSafeMediaFeedGuardTest;
+  // Advance past VIDEO_PENDING_FAILSAFE_MS before fallback fires
+  fakeNow += mg.VIDEO_PENDING_FAILSAFE_MS + 100;
+  const timerCountBefore = scheduled.length;
+  scheduled[1].fn();
+  assert.equal(cleared.has(scheduled[0].id), true);
+  assert.equal(videoEl.classList.contains(mg.PENDING_BLUR_CLASS), false);
+
+  // Only the immediate scheduleFlush timer (ms === 0) should be added — no new pending failsafe timer
+  const addedTimers = scheduled.slice(timerCountBefore);
+  assert.equal(addedTimers.length, 1);
+  assert.equal(addedTimers[0].ms, 0);
+
+  // Video is still enqueued and sent for scanning
+  addedTimers[0].fn();
+  const batchMsg = sentMessages.find((m) => m && m.type === "ESCALATE_MEDIA_BATCH");
+  assert.ok(batchMsg, "expected exhausted-budget video to still be enqueued for ESCALATE_MEDIA_BATCH");
+  assert.equal(batchMsg.items.length, 1);
+
+  // REBLUR_MEDIA_AFTER_FALLBACK must NOT re-blur an item without an active pending timer
+  assert.equal(typeof onMessageListener, "function");
+  onMessageListener(
+    { type: "REBLUR_MEDIA_AFTER_FALLBACK", itemIds: [batchMsg.items[0].id] },
+    { id: "ext-test-id" },
+    () => {}
+  );
+  assert.equal(videoEl.classList.contains(mg.PENDING_BLUR_CLASS), false);
+});

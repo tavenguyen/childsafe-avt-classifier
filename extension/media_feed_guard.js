@@ -60,6 +60,12 @@
     "/diendan",
   ];
   const FORUM_GENERATOR_RE = /(?:discourse|vbulletin|phpbb|flarum|xenforo)/i;
+  const UGC_POST_BLOCK_SELECTOR =
+    '.message-body, article, [data-testid="comment"], .post-body, .post-content, .post_content, .postbody, .forum-post, .comment-body, [data-testid="post"]';
+  const EXPLICIT_UGC_POST_CLASS_RE =
+    /(?:^|[\s_-])(?:message-body|forum-post|comment-body|post-body|post-content|post_content|postbody)(?:$|[\s_-])/i;
+  const MEDIA_CARD_CLASS_RE =
+    /\btpost(?:mv|[a-z0-9_-]*)?\b|(?:^|[\s_-])(?:movie|film|anime|video|media)[_-]?(?:card|item|poster|thumb|thumbnail|box|tile)(?:$|[\s_-])|(?:^|[\s_-])(?:poster|thumbnail)(?:$|[\s_-])/i;
   const EXCLUDED_ANCESTOR_SELECTOR =
     'header, nav, footer, .avatar, [class*="avatar"], [class*="emoji"], [class*="smilie"]';
   const EXCLUDED_CLASS_RE = /(?:avatar|emoji|smilie)/i;
@@ -290,11 +296,39 @@
 
     if (typeof doc.querySelectorAll === "function") {
       try {
-        const postBlocks = doc.querySelectorAll(
-          '.message-body, article, [data-testid="comment"], [class*="post"]'
-        );
+        const postBlocks = doc.querySelectorAll(UGC_POST_BLOCK_SELECTOR);
         if (postBlocks && postBlocks.length >= 3) {
-          return true;
+          let ugcCount = 0;
+          for (let i = 0; i < postBlocks.length; i++) {
+            const el = postBlocks[i];
+            const tag =
+              el && typeof el.tagName === "string"
+                ? el.tagName.toUpperCase()
+                : "";
+            if (tag === "ARTICLE") {
+              let cls = "";
+              if (el && typeof el.className === "string") {
+                cls = el.className;
+              } else if (el && typeof el.getAttribute === "function") {
+                cls = String(el.getAttribute("class") || "");
+              }
+              const testId =
+                el && typeof el.getAttribute === "function"
+                  ? String(el.getAttribute("data-testid") || "").toLowerCase()
+                  : "";
+              const isExplicitUgc =
+                testId === "comment" ||
+                testId === "post" ||
+                (cls && EXPLICIT_UGC_POST_CLASS_RE.test(cls));
+              if (!isExplicitUgc && cls && MEDIA_CARD_CLASS_RE.test(cls)) {
+                continue;
+              }
+            }
+            ugcCount += 1;
+            if (ugcCount >= 3) {
+              return true;
+            }
+          }
         }
       } catch (_err) {
         // Ignore invalid selector in minimal mocks.
@@ -921,6 +955,7 @@
               if (
                 el &&
                 el.classList &&
+                pendingTimers.has(ids[i]) &&
                 !el.classList.contains(NSFW_BLUR_CLASS) &&
                 !scoredEls.has(el)
               ) {
@@ -1019,15 +1054,36 @@
       }
     };
 
+    const readNowMs = () =>
+      typeof performance !== "undefined" &&
+      typeof performance.now === "function"
+        ? performance.now()
+        : Date.now();
+
     const applyPendingBlur = (id, el, failsafeMs) => {
       if (!el || !el.classList) return;
       if (el.classList.contains(NSFW_BLUR_CLASS)) return;
+      if (
+        typeof failsafeMs === "number" &&
+        Number.isFinite(failsafeMs) &&
+        failsafeMs <= 0
+      ) {
+        const prevTimer = pendingTimers.get(id);
+        if (prevTimer !== undefined) {
+          clearTimeout(prevTimer);
+          pendingTimers.delete(id);
+        }
+        el.classList.remove(PENDING_BLUR_CLASS);
+        return;
+      }
       ensureStyleInjected(document);
       el.classList.add(PENDING_BLUR_CLASS);
       const prevTimer = pendingTimers.get(id);
       if (prevTimer !== undefined) clearTimeout(prevTimer);
       const waitMs =
-        typeof failsafeMs === "number" && failsafeMs > 0
+        typeof failsafeMs === "number" &&
+        Number.isFinite(failsafeMs) &&
+        failsafeMs > 0
           ? failsafeMs
           : PENDING_FAILSAFE_MS;
       const t = setTimeout(() => {
@@ -1247,7 +1303,15 @@
         } else {
           // Immediately blur posterless <video> while capturing its first frame.
           const pendingId = `v_${++itemSeq}`;
+          const pendingStart = readNowMs();
           applyPendingBlur(pendingId, videoEl, VIDEO_PENDING_FAILSAFE_MS);
+
+          const remainingFailsafeMs = () =>
+            Math.max(
+              0,
+              VIDEO_PENDING_FAILSAFE_MS -
+                Math.max(0, readNowMs() - pendingStart)
+            );
 
           const readyState =
             typeof videoEl.readyState === "number" ? videoEl.readyState : 0;
@@ -1258,7 +1322,7 @@
             const dataUrl = tryCaptureVideoFrameDataUrl(videoEl);
             enqueueMediaItem(videoEl, null, {
               dataUrl,
-              failsafeMs: VIDEO_PENDING_FAILSAFE_MS,
+              failsafeMs: remainingFailsafeMs(),
             });
           } else {
             let captured = false;
@@ -1287,7 +1351,7 @@
               const dataUrl = tryCaptureVideoFrameDataUrl(videoEl);
               enqueueMediaItem(videoEl, null, {
                 dataUrl,
-                failsafeMs: VIDEO_PENDING_FAILSAFE_MS,
+                failsafeMs: remainingFailsafeMs(),
               });
             };
             if (typeof videoEl.addEventListener === "function") {
@@ -1679,6 +1743,7 @@
     BADGE_ATTR,
     BADGE_TEXT,
     VIDEO_BADGE_TEXT,
+    VIDEO_PENDING_FAILSAFE_MS,
     VIDEO_WATCH_INTERVAL_MS,
   };
 
