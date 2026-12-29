@@ -22,6 +22,7 @@ class VisualFrameMeta(BaseModel):
 
     mode: VisualScanMode = "static_tiles"
     score: int = Field(default=0, ge=0, le=10)
+    wake_if_audible: bool = False
 
 
 class VisualFrameResponse(BaseModel):

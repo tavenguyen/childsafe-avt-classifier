@@ -63,6 +63,7 @@ const ALLOWED_MESSAGE_TYPES = new Set([
   "ABORT_TAB",
   "BLOCK_ADULT_PAGE",
   "ESCALATE_VISUAL_SCAN",
+  "MUTE_CURRENT_TAB",
 ]);
 
 const VISUAL_HOST_CACHE_KEY = "visualHostCache";
@@ -74,6 +75,11 @@ const VISUAL_SAFE_HOST_CACHE_MAX_ENTRIES = 500;
 const VISUAL_SAFE_MAX_TILE_NSFW = 0.35;
 const VISUAL_SCAN_COOLDOWN_MS = 10_000;
 const MAX_VISUAL_SCANS_PER_PAGE = 2;
+const PLAYER_WATCH_COOLDOWN_MS = 2_000;
+const MAX_PLAYER_WATCH_SCANS_PER_HOUR = 120;
+const PLAYER_WATCH_HOUR_MS = 60 * 60 * 1000;
+const PLAYER_WATCH_AUDIBLE_WAKE_MS = 5_000;
+const PLAYER_WATCH_BURST_FRAMES = 3;
 const VISUAL_BURST_FRAMES = 4;
 const VISUAL_BURST_INTERVAL_MS = 550;
 const VISUAL_MAX_PAYLOAD_BYTES = 200 * 1024;
@@ -213,6 +219,36 @@ const activeVisualScans = new Map();
  * @type {Map<number, { url: string, count: number, lastAtByMode: { static_tiles: number, video_burst: number } }>}
  */
 const visualScanStats = new Map();
+
+/**
+ * Per-tab continuous player_watch rate-limit state (separate from static_tiles cap).
+ * @type {Map<number, { windowStartAt: number, count: number, lastAt: number }>}
+ */
+const playerWatchStats = new Map();
+
+/**
+ * Timestamp when each tab first became continuously audible (PB-W4).
+ * @type {Map<number, number>}
+ */
+const tabAudibleSince = new Map();
+
+/**
+ * Tabs muted automatically by ChildSafe so they can be auto-unmuted on safe navigation (RB-3).
+ * @type {Set<number>}
+ */
+const mutedByChildSafeTabs = new Set();
+
+/**
+ * URL for which ChildSafe muted each tab (RB-3).
+ * @type {Map<number, string>}
+ */
+const mutedUrlByTab = new Map();
+
+/**
+ * Distinct blocked URLs per host for player_watch score===0 escalation (PB-W2).
+ * @type {Map<string, Set<string>>}
+ */
+const visualBlockedUrlsByHost = new Map();
 
 /**
  * In-memory mirror of visualHostCache for < 1 ms webNavigation.onCommitted lookup.
@@ -597,16 +633,125 @@ function isSensitiveUrlForCaptureBg(rawUrl) {
   return false;
 }
 
+const MUTED_URLS_SESSION_KEY = "mutedUrlByTabSession";
+const VISUAL_BLOCKED_URLS_MAX_HOSTS = 500;
+let mutedStateHydrated = false;
+let mutedStateReady = null;
+
+async function syncMutedUrlsFromSession() {
+  if (
+    typeof chrome === "undefined" ||
+    !chrome.storage ||
+    !chrome.storage.session ||
+    typeof chrome.storage.session.get !== "function"
+  ) {
+    mutedStateHydrated = true;
+    return;
+  }
+  try {
+    const stored = await chrome.storage.session.get({ [MUTED_URLS_SESSION_KEY]: {} });
+    const raw = stored && stored[MUTED_URLS_SESSION_KEY];
+    if (raw && typeof raw === "object") {
+      for (const [k, v] of Object.entries(raw)) {
+        const id = Number(k);
+        if (Number.isInteger(id) && id >= 0 && typeof v === "string") {
+          mutedByChildSafeTabs.add(id);
+          mutedUrlByTab.set(id, v);
+        }
+      }
+    }
+  } catch {
+    // Ignore session storage errors.
+  } finally {
+    mutedStateHydrated = true;
+  }
+}
+
+async function persistMutedUrlsToSession() {
+  if (
+    typeof chrome === "undefined" ||
+    !chrome.storage ||
+    !chrome.storage.session ||
+    typeof chrome.storage.session.set !== "function"
+  ) {
+    return;
+  }
+  const obj = {};
+  for (const id of mutedByChildSafeTabs) {
+    obj[String(id)] = mutedUrlByTab.get(id) || "";
+  }
+  try {
+    await chrome.storage.session.set({ [MUTED_URLS_SESSION_KEY]: obj });
+  } catch {
+    // Ignore session storage errors.
+  }
+}
+
+function normalizeUrlForHostBlockKey(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    return u.origin + u.pathname + u.search;
+  } catch {
+    return String(rawUrl || "").split("#")[0];
+  }
+}
+
+async function muteTabByChildSafe(tabId, url) {
+  if (typeof tabId !== "number" || tabId < 0) return;
+  mutedByChildSafeTabs.add(tabId);
+  if (typeof url === "string" && url) {
+    mutedUrlByTab.set(tabId, url);
+  }
+  await persistMutedUrlsToSession();
+  if (chrome.tabs && typeof chrome.tabs.update === "function") {
+    try {
+      await chrome.tabs.update(tabId, { muted: true });
+    } catch {
+      // Tab may already be closed.
+    }
+  }
+}
+
+async function unmuteTabIfChildSafeMuted(tabId) {
+  if (typeof tabId !== "number" || tabId < 0) return;
+  if (!mutedByChildSafeTabs.has(tabId)) return;
+  mutedByChildSafeTabs.delete(tabId);
+  mutedUrlByTab.delete(tabId);
+  await persistMutedUrlsToSession();
+  if (chrome.tabs && typeof chrome.tabs.update === "function") {
+    try {
+      await chrome.tabs.update(tabId, { muted: false });
+    } catch {
+      // Tab may already be closed.
+    }
+  }
+}
+
+async function unmuteAllChildSafeMutedTabs() {
+  if (!mutedStateHydrated) {
+    await syncMutedUrlsFromSession();
+  }
+  const ids = Array.from(mutedByChildSafeTabs);
+  for (let i = 0; i < ids.length; i++) {
+    await unmuteTabIfChildSafeMuted(ids[i]);
+  }
+}
+
 /**
  * Encodes visual frame request metadata into a base64url JSON string for X-ChildSafe-Meta.
- * @param {{ mode: string, score: number }} meta
+ * @param {{ mode: string, score: number, wake_if_audible?: boolean }} meta
  * @returns {string}
  */
 function encodeVisualMetaHeader(meta) {
-  const payload = JSON.stringify({
-    mode: meta && meta.mode === "video_burst" ? "video_burst" : "static_tiles",
+  const mode = meta && meta.mode === "video_burst" ? "video_burst" : "static_tiles";
+  const obj = {
+    mode,
     score: clampVisualScore(meta && meta.score),
-  });
+  };
+  if (mode === "video_burst" && meta && meta.wake_if_audible === true) {
+    obj.wake_if_audible = true;
+  }
+  const payload = JSON.stringify(obj);
   const bytes = new TextEncoder().encode(payload);
   let binary = "";
   for (let i = 0; i < bytes.length; i++) {
@@ -1493,7 +1638,11 @@ async function handleEscalateVisualScan(message, sender, tabId) {
     };
   }
 
-  const mode = message.mode === "video_burst" ? "video_burst" : "static_tiles";
+  const isPlayerWatch = message.mode === "player_watch";
+  const wireMode =
+    isPlayerWatch || message.mode === "video_burst" ? "video_burst" : "static_tiles";
+  const mode = isPlayerWatch ? "player_watch" : wireMode;
+
   if (mode === "static_tiles" && isHostInVisualSafeCache(hostname)) {
     return {
       ok: true,
@@ -1504,6 +1653,25 @@ async function handleEscalateVisualScan(message, sender, tabId) {
       aborted: false,
       timed_out: false,
     };
+  }
+
+  // PB-W1 / RB-2: iframe gating for continuous player_watch.
+  if (isPlayerWatch) {
+    const hasPlayingVideo = message.hasPlayingVideo === true;
+    const isAudible = initialTab.audible === true;
+    const iframeInteracted = message.iframeInteracted === true;
+    const episodeSuspicion = message.episodeSuspicion === true;
+    if (!hasPlayingVideo && !isAudible && !iframeInteracted && !episodeSuspicion) {
+      return {
+        ok: true,
+        status: 200,
+        data: { action: "SKIPPED", reason: "idle_iframe" },
+        error_code: null,
+        detail: null,
+        aborted: false,
+        timed_out: false,
+      };
+    }
   }
 
   // MAJOR-5: verify host permission via chrome.permissions.contains when API exists.
@@ -1542,40 +1710,81 @@ async function handleEscalateVisualScan(message, sender, tabId) {
 
   const score = clampVisualScore(message.score);
 
-  // Enforce per-page cap and per-mode cooldown (allows video_burst upgrade after static_tiles).
+  // Enforce per-mode rate limits: player_watch uses separate cooldown + hourly safety cap.
   const now = Date.now();
-  const prevStats = visualScanStats.get(effectiveTabId);
-  const stats =
-    prevStats && prevStats.url === expectedUrl
-      ? prevStats
-      : {
-          url: expectedUrl,
-          count: 0,
-          lastAtByMode: { static_tiles: 0, video_burst: 0 },
-        };
+  let wakeIfAudible = false;
 
-  if (stats.count >= MAX_VISUAL_SCANS_PER_PAGE) {
-    return {
-      ok: true,
-      status: 200,
-      data: { action: "SKIPPED", reason: "max_scans_reached" },
-      error_code: null,
-      detail: null,
-      aborted: false,
-      timed_out: false,
-    };
-  }
-  const lastModeAt = stats.lastAtByMode[mode] || 0;
-  if (lastModeAt > 0 && now - lastModeAt < VISUAL_SCAN_COOLDOWN_MS) {
-    return {
-      ok: true,
-      status: 200,
-      data: { action: "SKIPPED", reason: "cooldown" },
-      error_code: null,
-      detail: null,
-      aborted: false,
-      timed_out: false,
-    };
+  if (isPlayerWatch) {
+    if (initialTab.audible === true) {
+      if (!tabAudibleSince.has(effectiveTabId)) {
+        tabAudibleSince.set(effectiveTabId, now);
+      }
+    } else {
+      tabAudibleSince.delete(effectiveTabId);
+    }
+
+    const prevPw = playerWatchStats.get(effectiveTabId);
+    const pwStats =
+      prevPw && now - prevPw.windowStartAt < PLAYER_WATCH_HOUR_MS
+        ? prevPw
+        : { windowStartAt: now, count: 0, lastAt: 0 };
+
+    if (pwStats.count >= MAX_PLAYER_WATCH_SCANS_PER_HOUR) {
+      return {
+        ok: true,
+        status: 200,
+        data: { action: "SKIPPED", reason: "hourly_cap_reached" },
+        error_code: null,
+        detail: null,
+        aborted: false,
+        timed_out: false,
+      };
+    }
+    if (pwStats.lastAt > 0 && now - pwStats.lastAt < PLAYER_WATCH_COOLDOWN_MS) {
+      return {
+        ok: true,
+        status: 200,
+        data: { action: "SKIPPED", reason: "cooldown" },
+        error_code: null,
+        detail: null,
+        aborted: false,
+        timed_out: false,
+      };
+    }
+  } else {
+    const prevStats = visualScanStats.get(effectiveTabId);
+    const stats =
+      prevStats && prevStats.url === expectedUrl
+        ? prevStats
+        : {
+            url: expectedUrl,
+            count: 0,
+            lastAtByMode: { static_tiles: 0, video_burst: 0 },
+          };
+
+    if (stats.count >= MAX_VISUAL_SCANS_PER_PAGE) {
+      return {
+        ok: true,
+        status: 200,
+        data: { action: "SKIPPED", reason: "max_scans_reached" },
+        error_code: null,
+        detail: null,
+        aborted: false,
+        timed_out: false,
+      };
+    }
+    const lastModeAt = stats.lastAtByMode[mode] || 0;
+    if (lastModeAt > 0 && now - lastModeAt < VISUAL_SCAN_COOLDOWN_MS) {
+      return {
+        ok: true,
+        status: 200,
+        data: { action: "SKIPPED", reason: "cooldown" },
+        error_code: null,
+        detail: null,
+        aborted: false,
+        timed_out: false,
+      };
+    }
   }
 
   const viewportWidth =
@@ -1596,7 +1805,10 @@ async function handleEscalateVisualScan(message, sender, tabId) {
     viewportHeight
   );
 
-  if (mode === "video_burst" && (!playerRect || viewportWidth <= 0 || viewportHeight <= 0)) {
+  if (
+    (wireMode === "video_burst") &&
+    (!playerRect || viewportWidth <= 0 || viewportHeight <= 0)
+  ) {
     return {
       ok: true,
       status: 200,
@@ -1606,6 +1818,20 @@ async function handleEscalateVisualScan(message, sender, tabId) {
       aborted: false,
       timed_out: false,
     };
+  }
+
+  // PB-W4: compute wake_if_audible strictly for player_watch video_burst uploads.
+  if (isPlayerWatch) {
+    const audibleSince = tabAudibleSince.get(effectiveTabId);
+    const audibleLongEnough =
+      initialTab.audible === true &&
+      typeof audibleSince === "number" &&
+      now - audibleSince >= PLAYER_WATCH_AUDIBLE_WAKE_MS;
+    wakeIfAudible =
+      !isFastSafeHost(hostname) &&
+      initialTab.active === true &&
+      Boolean(playerRect) &&
+      (audibleLongEnough || message.episodeSuspicion === true || score >= 1);
   }
 
   // Cancel any prior scan on this tab and register the new one.
@@ -1618,9 +1844,29 @@ async function handleEscalateVisualScan(message, sender, tabId) {
     abortController: new AbortController(),
   };
   activeVisualScans.set(effectiveTabId, scanState);
-  stats.count += 1;
-  stats.lastAtByMode[mode] = now;
-  visualScanStats.set(effectiveTabId, stats);
+  if (isPlayerWatch) {
+    const prevPw = playerWatchStats.get(effectiveTabId);
+    const pwStats =
+      prevPw && now - prevPw.windowStartAt < PLAYER_WATCH_HOUR_MS
+        ? prevPw
+        : { windowStartAt: now, count: 0, lastAt: 0 };
+    pwStats.count += 1;
+    pwStats.lastAt = now;
+    playerWatchStats.set(effectiveTabId, pwStats);
+  } else {
+    const prevStats = visualScanStats.get(effectiveTabId);
+    const stats =
+      prevStats && prevStats.url === expectedUrl
+        ? prevStats
+        : {
+            url: expectedUrl,
+            count: 0,
+            lastAtByMode: { static_tiles: 0, video_burst: 0 },
+          };
+    stats.count += 1;
+    stats.lastAtByMode[mode] = now;
+    visualScanStats.set(effectiveTabId, stats);
+  }
 
   /** @type {string[]} */
   const rawDataUrls = [];
@@ -1683,7 +1929,11 @@ async function handleEscalateVisualScan(message, sender, tabId) {
         };
       }
 
-      const captureCount = mode === "video_burst" ? VISUAL_BURST_FRAMES : 1;
+      const captureCount = isPlayerWatch
+        ? PLAYER_WATCH_BURST_FRAMES
+        : mode === "video_burst"
+          ? VISUAL_BURST_FRAMES
+          : 1;
 
       for (let i = 0; i < captureCount; i++) {
         if (i > 0) {
@@ -1889,7 +2139,11 @@ async function handleEscalateVisualScan(message, sender, tabId) {
 
     const headers = {
       "Content-Type": "application/octet-stream",
-      "X-ChildSafe-Meta": encodeVisualMetaHeader({ mode, score }),
+      "X-ChildSafe-Meta": encodeVisualMetaHeader({
+        mode: wireMode,
+        score,
+        wake_if_audible: isPlayerWatch ? wakeIfAudible : false,
+      }),
     };
     if (settings.demoAccessCode) {
       headers["X-Demo-Code"] = settings.demoAccessCode;
@@ -1982,6 +2236,88 @@ async function handleEscalateVisualScan(message, sender, tabId) {
       const tileScores = Array.isArray(payload.tile_nsfw_probs)
         ? payload.tile_nsfw_probs
         : payload.tile_scores;
+
+      if (isPlayerWatch || (mode === "video_burst" && score === 0)) {
+        // PB-W2 / MAJOR-1: Avoid poisoning whole clean movie/anime domain on a single score===0 episode.
+        const normalizedUrlKey = normalizeUrlForHostBlockKey(expectedUrl);
+        let blockedUrls = visualBlockedUrlsByHost.get(hostname);
+        if (!blockedUrls) {
+          if (visualBlockedUrlsByHost.size >= VISUAL_BLOCKED_URLS_MAX_HOSTS) {
+            const oldestHost = visualBlockedUrlsByHost.keys().next().value;
+            if (oldestHost !== undefined) {
+              visualBlockedUrlsByHost.delete(oldestHost);
+            }
+          }
+          blockedUrls = new Set();
+          visualBlockedUrlsByHost.set(hostname, blockedUrls);
+        }
+        blockedUrls.add(normalizedUrlKey);
+
+        const escalateToDomainBlock = score >= 1 || blockedUrls.size >= 2;
+        if (escalateToDomainBlock) {
+          await persistVisualBlockedHost(hostname);
+          let didRedirect = false;
+          if (!scanState.cancelled) {
+            let stillSameTab = false;
+            try {
+              const latestTab = await chrome.tabs.get(effectiveTabId);
+              stillSameTab = Boolean(latestTab && latestTab.url === expectedUrl);
+            } catch {
+              stillSameTab = false;
+            }
+            if (!scanState.cancelled && stillSameTab) {
+              markTabBlocked(effectiveTabId);
+              await redirectTabToBlocked(effectiveTabId, hostname, "adult_visual");
+              didRedirect = true;
+            }
+          }
+          return {
+            ok: true,
+            status: res.status,
+            data: { ...payload, redirected: didRedirect },
+            error_code: null,
+            detail: null,
+            aborted: false,
+            timed_out: false,
+          };
+        }
+
+        // First score===0 episode hit: mute tab + apply player curtain, do NOT cache host 24h.
+        let didCurtain = false;
+        if (!scanState.cancelled) {
+          let stillSameTab = false;
+          try {
+            const latestTab = await chrome.tabs.get(effectiveTabId);
+            stillSameTab = Boolean(latestTab && latestTab.url === expectedUrl);
+          } catch {
+            stillSameTab = false;
+          }
+          if (!scanState.cancelled && stillSameTab) {
+            await muteTabByChildSafe(effectiveTabId, expectedUrl);
+            if (chrome.tabs && typeof chrome.tabs.sendMessage === "function") {
+              try {
+                await chrome.tabs.sendMessage(effectiveTabId, {
+                  type: "APPLY_PLAYER_CURTAIN",
+                  reason: "adult_visual",
+                  hostname,
+                });
+                didCurtain = true;
+              } catch {
+                // Content script may have unloaded.
+              }
+            }
+          }
+        }
+        return {
+          ok: true,
+          status: res.status,
+          data: { ...payload, redirected: false, curtain_applied: didCurtain },
+          error_code: null,
+          detail: null,
+          aborted: false,
+          timed_out: false,
+        };
+      }
 
       // P2-W5: only persist whole domain for 24h when high-confidence.
       if (
@@ -2693,10 +3029,33 @@ if (chrome.tabs && chrome.tabs.onActivated) {
 
 if (chrome.tabs && chrome.tabs.onUpdated) {
   chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-    if (
-      changeInfo &&
-      (typeof changeInfo.url === "string" || changeInfo.status === "loading")
-    ) {
+    if (!changeInfo) return;
+    if (typeof changeInfo.audible === "boolean") {
+      if (changeInfo.audible) {
+        if (!tabAudibleSince.has(tabId)) {
+          tabAudibleSince.set(tabId, Date.now());
+        }
+      } else {
+        tabAudibleSince.delete(tabId);
+      }
+    }
+    if (typeof changeInfo.url === "string") {
+      tabAudibleSince.delete(tabId);
+      const handleUrlChangeUnmute = () => {
+        const mutedUrl = mutedUrlByTab.get(tabId);
+        if (mutedByChildSafeTabs.has(tabId) && (!mutedUrl || changeInfo.url !== mutedUrl)) {
+          unmuteTabIfChildSafeMuted(tabId).catch(() => {});
+        }
+      };
+      if (mutedStateHydrated) {
+        handleUrlChangeUnmute();
+      } else {
+        (mutedStateReady || syncMutedUrlsFromSession())
+          .then(handleUrlChangeUnmute)
+          .catch(() => {});
+      }
+    }
+    if (typeof changeInfo.url === "string" || changeInfo.status === "loading") {
       cancelVisualScan(tabId);
     }
   });
@@ -2718,6 +3077,11 @@ if (chrome.windows && chrome.windows.onFocusChanged) {
 chrome.tabs.onRemoved.addListener((tabId) => {
   cancelVisualScan(tabId);
   visualScanStats.delete(tabId);
+  playerWatchStats.delete(tabId);
+  tabAudibleSince.delete(tabId);
+  mutedByChildSafeTabs.delete(tabId);
+  mutedUrlByTab.delete(tabId);
+  persistMutedUrlsToSession().catch(() => {});
   sendTabClosedReset(tabId);
   abortTabRequests(tabId);
   tabSessionIds.delete(tabId);
@@ -2736,6 +3100,7 @@ settingsReady = getSettings()
   });
 visualHostCacheReady = syncVisualHostCacheFromStorage().catch(() => {});
 visualSafeHostCacheReady = syncVisualSafeHostCacheFromStorage().catch(() => {});
+mutedStateReady = syncMutedUrlsFromSession().catch(() => {});
 
 if (chrome.runtime.onStartup) {
   chrome.runtime.onStartup.addListener(() => {
@@ -2759,9 +3124,15 @@ if (chrome.storage && chrome.storage.onChanged) {
     if (changes.protectionEnabled) {
       protectionEnabledMemory = changes.protectionEnabled.newValue !== false;
       syncDnrRuleset(protectionEnabledMemory).catch(() => {});
+      if (!protectionEnabledMemory) {
+        unmuteAllChildSafeMutedTabs().catch(() => {});
+      }
     }
     if (changes.visualLayer4Enabled) {
       visualLayer4EnabledMemory = changes.visualLayer4Enabled.newValue !== false;
+      if (!visualLayer4EnabledMemory) {
+        unmuteAllChildSafeMutedTabs().catch(() => {});
+      }
     }
     if (changes[VISUAL_HOST_CACHE_KEY]) {
       const newVal = changes[VISUAL_HOST_CACHE_KEY].newValue;
@@ -3109,6 +3480,48 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         );
       }
 
+      case "MUTE_CURRENT_TAB": {
+        if (
+          !sender ||
+          !sender.tab ||
+          typeof sender.tab.id !== "number" ||
+          sender.tab.id < 0 ||
+          sender.frameId !== 0
+        ) {
+          return {
+            ok: false,
+            status: 403,
+            data: null,
+            error_code: "INVALID_SENDER",
+            detail: "MUTE_CURRENT_TAB must originate from a top-level content frame",
+            aborted: false,
+            timed_out: false,
+          };
+        }
+        const muteSettings = await getSettings();
+        if (!muteSettings.protectionEnabled) {
+          return {
+            ok: true,
+            status: 200,
+            data: { muted: false, reason: "disabled" },
+            error_code: null,
+            detail: null,
+            aborted: false,
+            timed_out: false,
+          };
+        }
+        await muteTabByChildSafe(sender.tab.id, sender.tab.url || "");
+        return {
+          ok: true,
+          status: 200,
+          data: { muted: true },
+          error_code: null,
+          detail: null,
+          aborted: false,
+          timed_out: false,
+        };
+      }
+
       default:
         return {
           ok: false,
@@ -3181,4 +3594,9 @@ globalThis.__ChildSafeBackgroundTest = {
   cancelAllVisualScans,
   activeVisualScans,
   visualScanStats,
+  playerWatchStats,
+  tabAudibleSince,
+  mutedByChildSafeTabs,
+  mutedUrlByTab,
+  visualBlockedUrlsByHost,
 };

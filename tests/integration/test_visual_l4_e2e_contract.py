@@ -276,21 +276,21 @@ async def test_e2e_node_wire_backend_error_contracts() -> None:
             assert resp_dim.status_code == 400
             assert resp_dim.json()["error_code"] == "INVALID_VISUAL_PAYLOAD"
 
-    # 4. Rate limit burst = 4 on a clean app; 5th request returns 429
+    # 4. Rate limit burst = 6 on a clean app; 7th request returns 429
     rl_app = _make_backend_app()
     async with rl_app.router.lifespan_context(rl_app):
         transport = httpx.ASGITransport(app=rl_app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             statuses = []
-            for _ in range(5):
+            for _ in range(7):
                 r = await client.post(
                     "/api/v1/infer/visual-frame",
                     content=body_ok,
                     headers={"Content-Type": "application/octet-stream", "X-ChildSafe-Meta": hdr_ok},
                 )
                 statuses.append(r.status_code)
-            assert statuses[:4] == [200, 200, 200, 200]
-            assert statuses[4] == 429
+            assert statuses[:6] == [200, 200, 200, 200, 200, 200]
+            assert statuses[6] == 429
 
     # 5. 503 SERVICE_WARMING_UP when unloaded
     unloaded_app = _make_backend_app(av_engine=MockAVEngine(ready=False))
@@ -397,6 +397,7 @@ async def test_e2e_node_wire_local_helper_contract() -> None:
             assert _decode_meta_header(fwd_headers["x-childsafe-meta"]) == {
                 "mode": "video_burst",
                 "score": 3,
+                "wake_if_audible": False,
             }
             assert captured[0].content == body_burst
 

@@ -95,6 +95,7 @@ _LOG_BACKUP_COUNT = 2
 _MAX_AV_CHUNK_BYTES = 2 * 1024 * 1024  # 2 MB
 _MAX_TR_CHUNK_BYTES = 1 * 1024 * 1024  # 1 MB
 _MODAL_WARM_WINDOW_SEC = 80.0
+_VISUAL_AUTO_WAKE_COOLDOWN_SEC = 180.0
 _VISUAL_META_HEADER = "X-ChildSafe-Meta"
 _VISUAL_META_MAX_CHARS = 4096
 _VISUAL_JPEG_MAGIC = b"\xff\xd8\xff"
@@ -2670,6 +2671,7 @@ def create_helper_app(
     executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="helper_ytdlp")
     client_holder: dict[str, httpx.AsyncClient] = {}
     last_modal_warm_at: float | None = None
+    last_visual_auto_wake_at: float | None = None
 
     def _mark_modal_warm() -> None:
         nonlocal last_modal_warm_at
@@ -2680,6 +2682,17 @@ def create_helper_app(
             last_modal_warm_at is not None
             and (time.monotonic() - last_modal_warm_at) <= _MODAL_WARM_WINDOW_SEC
         )
+
+    def _try_consume_visual_auto_wake() -> bool:
+        nonlocal last_visual_auto_wake_at
+        now = time.monotonic()
+        if (
+            last_visual_auto_wake_at is None
+            or (now - last_visual_auto_wake_at) >= _VISUAL_AUTO_WAKE_COOLDOWN_SEC
+        ):
+            last_visual_auto_wake_at = now
+            return True
+        return False
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -4023,19 +4036,22 @@ def create_helper_app(
                 "Invalid visual batch framing or JPEG magic",
             )
 
-        # Warm-Only policy (P1-W3): avoid cold-starting Modal for low-score speculative frames.
+        # Warm-Only policy (P1-W3, PB-W4): avoid cold-starting Modal for low-score speculative frames,
+        # except rate-limited audible player auto-wake (max 1 wake per 180 s).
         if meta.score < 2 and not _is_modal_warm():
-            return JSONResponse(
-                status_code=200,
-                content={
-                    "action": "SKIPPED_COLD",
-                    "mode": meta.mode,
-                    "nsfw_prob": 0.0,
-                    "max_tile_nsfw": 0.0,
-                    "tile_nsfw_probs": [],
-                    "latency_ms": 0.0,
-                },
-            )
+            allow_auto_wake = meta.wake_if_audible and _try_consume_visual_auto_wake()
+            if not allow_auto_wake:
+                return JSONResponse(
+                    status_code=200,
+                    content={
+                        "action": "SKIPPED_COLD",
+                        "mode": meta.mode,
+                        "nsfw_prob": 0.0,
+                        "max_tile_nsfw": 0.0,
+                        "tile_nsfw_probs": [],
+                        "latency_ms": 0.0,
+                    },
+                )
 
         # Allowlist only Content-Type, canonical X-ChildSafe-Meta, and optional X-Demo-Code (P1-W4).
         forward_headers = _upstream_headers(

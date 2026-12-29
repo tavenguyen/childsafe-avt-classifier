@@ -387,7 +387,7 @@ async def test_visual_frame_gpu_lock_timeout_returns_503(
 
 
 @pytest.mark.asyncio
-async def test_visual_frame_rate_limit_burst_4() -> None:
+async def test_visual_frame_rate_limit_burst_6() -> None:
     app = _make_backend_app()
     payload = _pack_visual_batch([_make_jpeg_bytes(64, 64)])
     headers = {
@@ -398,13 +398,13 @@ async def test_visual_frame_rate_limit_burst_4() -> None:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             statuses = []
-            for _ in range(5):
+            for _ in range(7):
                 resp = await client.post(
                     "/api/v1/infer/visual-frame", content=payload, headers=headers
                 )
                 statuses.append(resp.status_code)
-            assert statuses[:4] == [200, 200, 200, 200]
-            assert statuses[4] == 429
+            assert statuses[:6] == [200, 200, 200, 200, 200, 200]
+            assert statuses[6] == 429
 
 
 def test_mock_av_engine_rejects_empty_tiles() -> None:

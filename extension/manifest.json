@@ -58,7 +58,7 @@
     },
     {
       "matches": ["http://*/*", "https://*/*"],
-      "js": ["shared/guard_core.js", "adult_dom_guard.js"],
+      "js": ["shared/guard_core.js", "ui/player_curtain.js", "adult_dom_guard.js"],
       "run_at": "document_start",
       "all_frames": false
     },

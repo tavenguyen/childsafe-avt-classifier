@@ -40,6 +40,38 @@
   const LARGE_IMG_ESCALATE_COUNT = 6;
   const VISUAL_SAFE_HOST_CACHE_KEY = "visualSafeHostCache";
 
+  const PLAYER_WATCH_INTERVAL_MS = 8000;
+  const PLAYER_WATCH_SUSPICION_INTERVAL_MS = 4000;
+  const PLAYER_WATCH_BOOST_INTERVAL_MS = 2500;
+  const PLAYER_WATCH_BACKOFF_INTERVAL_MS = 15000;
+  const PLAYER_WATCH_BOOST_MAX_TICKS = 3;
+  const PLAYER_WATCH_CLEAN_BACKOFF_TICKS = 5;
+  const PLAYER_WATCH_BOOST_THRESHOLD = 0.45;
+  const PLAYER_WATCH_CLEAN_THRESHOLD = 0.25;
+  const PLAYER_WATCH_HYSTERESIS_THRESHOLD = 0.55;
+  const PLAYER_WATCH_HYSTERESIS_SUSPICION_THRESHOLD = 0.50;
+  const PLAYER_WATCH_HYSTERESIS_HITS = 2;
+  const PLAYER_WATCH_HIGH_CONF_THRESHOLD = 0.88;
+
+  const EPISODE_EXPLICIT_LABELS = [
+    "rx - hentai",
+    "phim cap 3",
+    "phim 18+",
+    "hentai",
+    "jav",
+  ];
+
+  const EPISODE_BORDERLINE_LABELS = [
+    "r+ - mild nudity",
+    "canh nong",
+    "ecchi",
+    "smut",
+    "18+",
+  ];
+
+  const EPISODE_LD_TYPES = new Set(["videoobject", "movie", "tvepisode"]);
+  const EXCLUDED_LANDMARK_TAGS = new Set(["header", "nav", "footer", "aside"]);
+
   const T2_STRONG_HOST_PATTERNS = core
     ? core.T2_STRONG_HOST_PATTERNS
     : [
@@ -770,6 +802,259 @@
     }
   }
 
+  function findProminentPlayerElement(options) {
+    const opts = options && typeof options === "object" ? options : {};
+    const doc =
+      opts.doc !== undefined
+        ? opts.doc
+        : typeof document !== "undefined"
+          ? document
+          : null;
+    const win =
+      opts.win !== undefined
+        ? opts.win
+        : typeof window !== "undefined"
+          ? window
+          : null;
+
+    const vw = win && typeof win.innerWidth === "number" ? win.innerWidth : 0;
+    const vh = win && typeof win.innerHeight === "number" ? win.innerHeight : 0;
+    if (!doc || typeof doc.querySelectorAll !== "function" || vw <= 0 || vh <= 0) {
+      return null;
+    }
+
+    let bestEl = null;
+    let bestRect = null;
+    let bestArea = 0;
+
+    const players = doc.querySelectorAll("video, iframe");
+    for (let i = 0; i < players.length; i++) {
+      const el = players[i];
+      if (!el || typeof el.getBoundingClientRect !== "function") continue;
+      const rect = el.getBoundingClientRect();
+      if (
+        rect.width >= MIN_PLAYER_WIDTH_PX &&
+        rect.height >= MIN_PLAYER_HEIGHT_PX &&
+        isRectIntersectingViewport(rect, vw, vh)
+      ) {
+        const clamped = clampRectToViewport(rect, vw, vh);
+        const clampedArea = clamped.width * clamped.height;
+        if (
+          clamped.width >= MIN_PLAYER_WIDTH_PX &&
+          clamped.height >= MIN_PLAYER_HEIGHT_PX &&
+          clampedArea > bestArea
+        ) {
+          bestArea = clampedArea;
+          bestEl = el;
+          bestRect = clamped;
+        }
+      }
+    }
+
+    return bestEl ? { el: bestEl, rect: bestRect } : null;
+  }
+
+  function isInsideExcludedLandmark(el) {
+    if (!el) return false;
+    if (typeof el.closest === "function") {
+      try {
+        if (el.closest('header, nav, footer, aside, [role="navigation"]')) {
+          return true;
+        }
+      } catch (_err) {
+        // Fall through to manual parent walk.
+      }
+    }
+    let cur = el.parentElement || el.parentNode || null;
+    let depth = 0;
+    while (cur && depth < 32) {
+      const tag = typeof cur.tagName === "string" ? cur.tagName.toLowerCase() : "";
+      if (EXCLUDED_LANDMARK_TAGS.has(tag)) return true;
+      if (typeof cur.getAttribute === "function") {
+        const role = String(cur.getAttribute("role") || "").toLowerCase().trim();
+        if (role === "navigation") return true;
+      }
+      cur = cur.parentElement || cur.parentNode || null;
+      depth++;
+    }
+    return false;
+  }
+
+  function extractLdJsonEpisodeTexts(doc) {
+    const out = [];
+    if (!doc || typeof doc.querySelectorAll !== "function") return out;
+    const scripts = doc.querySelectorAll('script[type="application/ld+json"]');
+    if (!scripts) return out;
+
+    const visit = (node) => {
+      if (!node || typeof node !== "object") return;
+      if (Array.isArray(node)) {
+        for (let i = 0; i < node.length; i++) visit(node[i]);
+        return;
+      }
+      if (Array.isArray(node["@graph"])) {
+        visit(node["@graph"]);
+      }
+      const rawType = node["@type"];
+      const types = Array.isArray(rawType) ? rawType : [rawType];
+      const matchesType = types.some(
+        (t) => typeof t === "string" && EPISODE_LD_TYPES.has(t.toLowerCase().trim())
+      );
+      if (!matchesType) return;
+
+      const pushVal = (v) => {
+        if (typeof v === "string" && v.trim()) {
+          out.push(v.trim());
+        } else if (Array.isArray(v)) {
+          for (let i = 0; i < v.length; i++) pushVal(v[i]);
+        }
+      };
+      pushVal(node.genre);
+      pushVal(node.contentRating);
+    };
+
+    for (let i = 0; i < scripts.length; i++) {
+      const s = scripts[i];
+      const raw = s && typeof s.textContent === "string" ? s.textContent.trim() : "";
+      if (!raw) continue;
+      try {
+        visit(JSON.parse(raw));
+      } catch (_err) {
+        // Ignore malformed JSON-LD blocks.
+      }
+    }
+    return out;
+  }
+
+  function classifyEpisodeMetadata(options) {
+    const opts = options && typeof options === "object" ? options : {};
+    const doc =
+      opts.doc !== undefined
+        ? opts.doc
+        : typeof document !== "undefined"
+          ? document
+          : null;
+
+    const cleanResult = { tier: "clean", matched: [], sources: [] };
+    if (!doc) return cleanResult;
+
+    const samples = [];
+
+    // 1. JSON-LD (VideoObject, Movie, TVEpisode -> genre, contentRating)
+    const ldTexts = extractLdJsonEpisodeTexts(doc);
+    for (let i = 0; i < ldTexts.length; i++) {
+      samples.push({ source: "json_ld", text: normalizeViText(ldTexts[i]) });
+    }
+
+    // 2. og:title, og:description, <h1>
+    const metas =
+      typeof doc.getElementsByTagName === "function"
+        ? doc.getElementsByTagName("meta")
+        : [];
+    for (let i = 0; i < metas.length; i++) {
+      const meta = metas[i];
+      if (!meta || typeof meta.getAttribute !== "function") continue;
+      const prop = String(meta.getAttribute("property") || "").toLowerCase().trim();
+      if (prop === "og:title" || prop === "og:description") {
+        const content = meta.getAttribute("content") || "";
+        if (content) {
+          samples.push({ source: prop, text: truncateNormalized(content) });
+        }
+      }
+    }
+
+    if (typeof doc.querySelector === "function") {
+      const h1 = doc.querySelector("h1");
+      if (h1 && h1.textContent && !isInsideExcludedLandmark(h1)) {
+        samples.push({ source: "h1", text: truncateNormalized(h1.textContent) });
+      }
+    }
+
+    // 3. Genre/tag links inside main content (excluding header/nav/footer/aside)
+    if (typeof doc.querySelectorAll === "function") {
+      const mainContainers = doc.querySelectorAll('main, article, [role="main"]');
+      for (let c = 0; c < mainContainers.length; c++) {
+        const container = mainContainers[c];
+        if (!container || typeof container.querySelectorAll !== "function") continue;
+        if (isInsideExcludedLandmark(container)) continue;
+        const links = container.querySelectorAll("a");
+        for (let i = 0; i < links.length && i < 120; i++) {
+          const link = links[i];
+          if (!link || isInsideExcludedLandmark(link)) continue;
+          const rawText = String(link.textContent || "").trim();
+          if (!rawText || rawText.length > 60) continue;
+          samples.push({ source: "main_tag", text: normalizeViText(rawText) });
+        }
+      }
+    }
+
+    const explicitMatched = [];
+    const explicitSources = new Set();
+    const borderlineMatched = [];
+    const borderlineSources = new Set();
+
+    for (let s = 0; s < samples.length; s++) {
+      const { source, text } = samples[s];
+      if (!text) continue;
+      for (let i = 0; i < EPISODE_EXPLICIT_LABELS.length; i++) {
+        const label = EPISODE_EXPLICIT_LABELS[i];
+        if (hasWordOrPhrase(text, label)) {
+          if (!explicitMatched.includes(label)) explicitMatched.push(label);
+          explicitSources.add(source);
+        }
+      }
+      for (let i = 0; i < EPISODE_BORDERLINE_LABELS.length; i++) {
+        const label = EPISODE_BORDERLINE_LABELS[i];
+        if (hasWordOrPhrase(text, label)) {
+          if (!borderlineMatched.includes(label)) borderlineMatched.push(label);
+          borderlineSources.add(source);
+        }
+      }
+    }
+
+    if (explicitMatched.length > 0) {
+      return {
+        tier: "episode_explicit",
+        matched: explicitMatched,
+        sources: Array.from(explicitSources),
+      };
+    }
+    if (borderlineMatched.length > 0) {
+      return {
+        tier: "episode_borderline",
+        matched: borderlineMatched,
+        sources: Array.from(borderlineSources),
+      };
+    }
+    return cleanResult;
+  }
+
+  function computeAdaptivePollInterval(state) {
+    const s = state && typeof state === "object" ? state : {};
+    const episodeSuspicion = Boolean(s.episodeSuspicion);
+    const boostTicksRemaining =
+      typeof s.boostTicksRemaining === "number" ? s.boostTicksRemaining : 0;
+    const cleanConsecutiveTicks =
+      typeof s.cleanConsecutiveTicks === "number" ? s.cleanConsecutiveTicks : 0;
+    const maxTileNsfw =
+      typeof s.maxTileNsfw === "number" && Number.isFinite(s.maxTileNsfw)
+        ? s.maxTileNsfw
+        : null;
+
+    if (
+      boostTicksRemaining > 0 ||
+      (maxTileNsfw !== null && maxTileNsfw >= PLAYER_WATCH_BOOST_THRESHOLD)
+    ) {
+      return PLAYER_WATCH_BOOST_INTERVAL_MS;
+    }
+    if (cleanConsecutiveTicks >= PLAYER_WATCH_CLEAN_BACKOFF_TICKS) {
+      return PLAYER_WATCH_BACKOFF_INTERVAL_MS;
+    }
+    return episodeSuspicion
+      ? PLAYER_WATCH_SUSPICION_INTERVAL_MS
+      : PLAYER_WATCH_INTERVAL_MS;
+  }
+
   function sendEscalateVisualScan(payload, onResponse) {
     try {
       if (
@@ -787,6 +1072,11 @@
         };
         if (Array.isArray(payload.imageUrls) && payload.imageUrls.length > 0) {
           msg.imageUrls = payload.imageUrls;
+        }
+        if (payload.mode === "player_watch") {
+          msg.hasPlayingVideo = Boolean(payload.hasPlayingVideo);
+          msg.iframeInteracted = Boolean(payload.iframeInteracted);
+          msg.episodeSuspicion = Boolean(payload.episodeSuspicion);
         }
         chrome.runtime.sendMessage(
           msg,
@@ -879,6 +1169,27 @@
     }
   }
 
+  function sendMuteCurrentTab(reason) {
+    try {
+      if (
+        typeof chrome !== "undefined" &&
+        chrome.runtime &&
+        typeof chrome.runtime.sendMessage === "function"
+      ) {
+        chrome.runtime.sendMessage(
+          { type: "MUTE_CURRENT_TAB", reason: reason || "episode_explicit" },
+          () => {
+            if (chrome.runtime && chrome.runtime.lastError) {
+              // Ignore lastError.
+            }
+          }
+        );
+      }
+    } catch (_err) {
+      // Ignore sendMessage errors.
+    }
+  }
+
   function startGuard() {
     if (!isTopFrame()) return;
 
@@ -932,6 +1243,287 @@
       let observerTimer = null;
       let domReadyHandler = null;
       let messageListener = null;
+      let storageListener = null;
+      let blurListener = null;
+      let visibilityListener = null;
+
+      // Phase B: Continuous Non-YouTube Player Watch & Episode Guard state
+      let episodeGuardChecked = false;
+      let episodeSuspicion = false;
+      let curtainActiveForUrl = null;
+      let playerWatchTimer = null;
+      let playerWatchInFlight = false;
+      let iframeInteracted = false;
+      let boostTicksRemaining = 0;
+      let cleanConsecutiveTicks = 0;
+      let hysteresisHitCount = 0;
+      let lastKnownHref = String(window.location.href || "");
+
+      function getCurtainApi() {
+        return typeof globalThis !== "undefined" && globalThis.ChildSafePlayerCurtain
+          ? globalThis.ChildSafePlayerCurtain
+          : null;
+      }
+
+      function stopPlayerWatchTimer() {
+        if (playerWatchTimer !== null) {
+          clearTimeout(playerWatchTimer);
+          playerWatchTimer = null;
+        }
+      }
+
+      function resetPlayerCurtainState() {
+        curtainActiveForUrl = null;
+        hysteresisHitCount = 0;
+        boostTicksRemaining = 0;
+        cleanConsecutiveTicks = 0;
+        const api = getCurtainApi();
+        if (api && typeof api.hidePlayerCurtain === "function") {
+          api.hidePlayerCurtain();
+        }
+      }
+
+      function activatePlayerCurtain(targetEl, reason) {
+        const currentHref = String(window.location.href || "");
+        let resolvedTarget =
+          targetEl || (findProminentPlayerElement({ doc: document, win: window }) || {}).el;
+        if (!resolvedTarget && typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
+          const fallbackPlayers = document.querySelectorAll("video, iframe");
+          let bestArea = -1;
+          for (let i = 0; i < fallbackPlayers.length; i++) {
+            const el = fallbackPlayers[i];
+            if (!el) continue;
+            let area = 0;
+            if (typeof el.getBoundingClientRect === "function") {
+              const r = el.getBoundingClientRect();
+              if (r && typeof r.width === "number" && typeof r.height === "number") {
+                area = Math.max(0, r.width * r.height);
+              }
+            }
+            if (area > bestArea) {
+              bestArea = area;
+              resolvedTarget = el;
+            }
+          }
+        }
+        const api = getCurtainApi();
+        if (api && typeof api.showPlayerCurtain === "function" && resolvedTarget) {
+          const shown = api.showPlayerCurtain(resolvedTarget, {
+            reason: reason || "adult_visual",
+            hostname,
+          });
+          if (shown) {
+            curtainActiveForUrl = currentHref;
+            stopPlayerWatchTimer();
+            removePrepaintBlur(document);
+            return true;
+          }
+        }
+        return false;
+      }
+
+      function syncUrlChangeIfNeeded() {
+        const currentHref = String(window.location.href || "");
+        if (currentHref === lastKnownHref) return false;
+        lastKnownHref = currentHref;
+        episodeGuardChecked = false;
+        episodeSuspicion = false;
+        iframeInteracted = false;
+        staticScanSent = false;
+        videoBurstSent = false;
+        hysteresisHitCount = 0;
+        boostTicksRemaining = 0;
+        cleanConsecutiveTicks = 0;
+        if (curtainActiveForUrl !== null && curtainActiveForUrl !== currentHref) {
+          resetPlayerCurtainState();
+        }
+        return true;
+      }
+
+      function hasTopFramePlayingVideo() {
+        if (typeof document.querySelectorAll !== "function") return false;
+        const videos = document.querySelectorAll("video");
+        for (let i = 0; i < videos.length; i++) {
+          const v = videos[i];
+          if (v && v.paused === false && v.ended === false) {
+            return true;
+          }
+        }
+        return false;
+      }
+
+      function scheduleNextPlayerWatch(delayMs) {
+        stopPlayerWatchTimer();
+        if (blocked || !settings.protectionEnabled || !settings.visualLayer4Enabled) return;
+        if (curtainActiveForUrl === String(window.location.href || "")) return;
+        if (
+          typeof document !== "undefined" &&
+          document.visibilityState === "hidden"
+        ) {
+          return;
+        }
+        const safeDelay =
+          typeof delayMs === "number" && Number.isFinite(delayMs) && delayMs >= 1000
+            ? delayMs
+            : computeAdaptivePollInterval({
+                episodeSuspicion,
+                boostTicksRemaining,
+                cleanConsecutiveTicks,
+              });
+        playerWatchTimer = setTimeout(() => {
+          playerWatchTimer = null;
+          runPlayerWatchTick();
+        }, safeDelay);
+        if (playerWatchTimer && typeof playerWatchTimer.unref === "function") {
+          playerWatchTimer.unref();
+        }
+      }
+
+      function runPlayerWatchTick() {
+        syncUrlChangeIfNeeded();
+        if (blocked || !settings.protectionEnabled || !settings.visualLayer4Enabled) return;
+        if (curtainActiveForUrl === String(window.location.href || "")) return;
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+        if (playerWatchInFlight) {
+          scheduleNextPlayerWatch();
+          return;
+        }
+
+        const pathname = String(window.location.pathname || "");
+        const hash = String(window.location.hash || "");
+        if (isSensitivePageForCapture(hostname, pathname, { hash })) {
+          return;
+        }
+
+        const player = findProminentPlayerElement({ doc: document, win: window });
+        if (!player) {
+          scheduleNextPlayerWatch(PLAYER_WATCH_BACKOFF_INTERVAL_MS);
+          return;
+        }
+
+        const tickHref = String(window.location.href || "");
+        const hasPlayingVideo = hasTopFramePlayingVideo();
+        playerWatchInFlight = true;
+        sendEscalateVisualScan(
+          {
+            mode: "player_watch",
+            score: latestScore,
+            hasPlayingVideo,
+            iframeInteracted,
+            episodeSuspicion,
+            playerRect: player.rect,
+            viewportWidth: window.innerWidth,
+            viewportHeight: window.innerHeight,
+          },
+          (response) => {
+            playerWatchInFlight = false;
+            if (
+              blocked ||
+              !settings.protectionEnabled ||
+              !settings.visualLayer4Enabled ||
+              String(window.location.href || "") !== tickHref ||
+              curtainActiveForUrl === tickHref
+            ) {
+              return;
+            }
+
+            const data = response && response.data ? response.data : null;
+            const action = data && typeof data.action === "string" ? data.action : "";
+            const maxTileNsfw =
+              data && typeof data.max_tile_nsfw === "number" && Number.isFinite(data.max_tile_nsfw)
+                ? data.max_tile_nsfw
+                : null;
+
+            if (action === "HARD_BLOCK") {
+              if (!data || !data.redirected) {
+                activatePlayerCurtain(player.el, "adult_visual");
+              } else {
+                curtainActiveForUrl = String(window.location.href || "");
+                stopPlayerWatchTimer();
+              }
+              return;
+            }
+
+            if (maxTileNsfw !== null) {
+              if (maxTileNsfw >= PLAYER_WATCH_HIGH_CONF_THRESHOLD) {
+                activatePlayerCurtain(player.el, "adult_visual");
+                sendMuteCurrentTab("adult_visual");
+                return;
+              }
+
+              const hitThreshold = episodeSuspicion
+                ? PLAYER_WATCH_HYSTERESIS_SUSPICION_THRESHOLD
+                : PLAYER_WATCH_HYSTERESIS_THRESHOLD;
+              if (maxTileNsfw >= hitThreshold) {
+                hysteresisHitCount += 1;
+                if (hysteresisHitCount >= PLAYER_WATCH_HYSTERESIS_HITS) {
+                  activatePlayerCurtain(player.el, "adult_visual");
+                  sendMuteCurrentTab("adult_visual");
+                  return;
+                }
+              } else {
+                hysteresisHitCount = 0;
+              }
+
+              if (maxTileNsfw >= PLAYER_WATCH_BOOST_THRESHOLD) {
+                boostTicksRemaining = PLAYER_WATCH_BOOST_MAX_TICKS;
+                cleanConsecutiveTicks = 0;
+              } else if (maxTileNsfw < PLAYER_WATCH_CLEAN_THRESHOLD) {
+                if (boostTicksRemaining > 0) boostTicksRemaining -= 1;
+                cleanConsecutiveTicks += 1;
+              } else {
+                if (boostTicksRemaining > 0) boostTicksRemaining -= 1;
+                cleanConsecutiveTicks = 0;
+              }
+            }
+
+            const nextInterval = computeAdaptivePollInterval({
+              episodeSuspicion,
+              boostTicksRemaining,
+              cleanConsecutiveTicks,
+              maxTileNsfw,
+            });
+            scheduleNextPlayerWatch(nextInterval);
+          }
+        );
+      }
+
+      function evaluateEpisodeGuardAndStartWatch() {
+        syncUrlChangeIfNeeded();
+        if (blocked || !settings.protectionEnabled) return;
+        if (curtainActiveForUrl === String(window.location.href || "")) return;
+
+        const pathname = String(window.location.pathname || "");
+        const hash = String(window.location.hash || "");
+        if (isSensitivePageForCapture(hostname, pathname, { hash })) return;
+
+        const player = findProminentPlayerElement({ doc: document, win: window });
+        if (!player) return;
+
+        // RB-1 / PB-W7: Structural Episode Genre/Rating Guard on any non-root page with a prominent player
+        if (!episodeGuardChecked && pathname !== "/") {
+          episodeGuardChecked = true;
+          const classification = classifyEpisodeMetadata({ doc: document, pathname });
+          if (classification.tier === "episode_explicit") {
+            activatePlayerCurtain(player.el, "episode_explicit");
+            sendMuteCurrentTab("episode_explicit");
+            return;
+          }
+          if (classification.tier === "episode_borderline") {
+            episodeSuspicion = true;
+          }
+        }
+
+        if (settings.visualLayer4Enabled && playerWatchTimer === null && !playerWatchInFlight) {
+          scheduleNextPlayerWatch(
+            computeAdaptivePollInterval({
+              episodeSuspicion,
+              boostTicksRemaining,
+              cleanConsecutiveTicks,
+            })
+          );
+        }
+      }
 
       function detachMessageListener() {
         if (
@@ -963,12 +1555,109 @@
             if (typeof sendResponse === "function") {
               sendResponse({ ok: true });
             }
+          } else if (msg && msg.type === "APPLY_PLAYER_CURTAIN") {
+            const player = findProminentPlayerElement({ doc: document, win: window });
+            activatePlayerCurtain(
+              player ? player.el : null,
+              msg.reason || "adult_visual"
+            );
+            if (typeof sendResponse === "function") {
+              sendResponse({ ok: true });
+            }
           }
         };
         try {
           chrome.runtime.onMessage.addListener(messageListener);
         } catch (_err) {
           messageListener = null;
+        }
+      }
+
+      if (
+        typeof chrome !== "undefined" &&
+        chrome.storage &&
+        chrome.storage.onChanged &&
+        typeof chrome.storage.onChanged.addListener === "function"
+      ) {
+        storageListener = (changes, areaName) => {
+          if (areaName !== "local" || !changes) return;
+          if (changes.protectionEnabled) {
+            settings.protectionEnabled = changes.protectionEnabled.newValue !== false;
+          }
+          if (changes.visualLayer4Enabled) {
+            settings.visualLayer4Enabled = changes.visualLayer4Enabled.newValue !== false;
+          }
+          if (!settings.protectionEnabled || !settings.visualLayer4Enabled) {
+            stopPlayerWatchTimer();
+            resetPlayerCurtainState();
+          }
+        };
+        try {
+          chrome.storage.onChanged.addListener(storageListener);
+        } catch (_err) {
+          storageListener = null;
+        }
+      }
+
+      if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+        blurListener = () => {
+          try {
+            const active =
+              typeof document !== "undefined" ? document.activeElement : null;
+            if (
+              active &&
+              typeof active.tagName === "string" &&
+              active.tagName.toLowerCase() === "iframe" &&
+              typeof active.getBoundingClientRect === "function"
+            ) {
+              const r = active.getBoundingClientRect();
+              if (r && r.width >= MIN_PLAYER_WIDTH_PX && r.height >= MIN_PLAYER_HEIGHT_PX) {
+                iframeInteracted = true;
+                if (
+                  settings.protectionEnabled &&
+                  settings.visualLayer4Enabled &&
+                  curtainActiveForUrl !== String(window.location.href || "") &&
+                  playerWatchTimer === null &&
+                  !playerWatchInFlight
+                ) {
+                  scheduleNextPlayerWatch(
+                    computeAdaptivePollInterval({
+                      episodeSuspicion,
+                      boostTicksRemaining,
+                      cleanConsecutiveTicks,
+                    })
+                  );
+                }
+              }
+            }
+          } catch (_err) {
+            // Ignore activeElement access errors.
+          }
+        };
+        try {
+          window.addEventListener("blur", blurListener);
+        } catch (_err) {
+          blurListener = null;
+        }
+      }
+
+      if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+        visibilityListener = () => {
+          if (document.visibilityState === "hidden") {
+            stopPlayerWatchTimer();
+          } else if (
+            !blocked &&
+            settings.protectionEnabled &&
+            settings.visualLayer4Enabled &&
+            curtainActiveForUrl !== String(window.location.href || "")
+          ) {
+            evaluateEpisodeGuardAndStartWatch();
+          }
+        };
+        try {
+          document.addEventListener("visibilitychange", visibilityListener);
+        } catch (_err) {
+          visibilityListener = null;
         }
       }
 
@@ -986,8 +1675,47 @@
       }
 
       function cleanup() {
+        stopPlayerWatchTimer();
         detachPlayListeners();
         detachMessageListener();
+        if (
+          storageListener &&
+          typeof chrome !== "undefined" &&
+          chrome.storage &&
+          chrome.storage.onChanged &&
+          typeof chrome.storage.onChanged.removeListener === "function"
+        ) {
+          try {
+            chrome.storage.onChanged.removeListener(storageListener);
+          } catch (_err) {
+            // Ignore removeListener errors.
+          }
+          storageListener = null;
+        }
+        if (
+          blurListener &&
+          typeof window !== "undefined" &&
+          typeof window.removeEventListener === "function"
+        ) {
+          try {
+            window.removeEventListener("blur", blurListener);
+          } catch (_err) {
+            // Ignore removeEventListener errors.
+          }
+          blurListener = null;
+        }
+        if (
+          visibilityListener &&
+          typeof document !== "undefined" &&
+          typeof document.removeEventListener === "function"
+        ) {
+          try {
+            document.removeEventListener("visibilitychange", visibilityListener);
+          } catch (_err) {
+            // Ignore removeEventListener errors.
+          }
+          visibilityListener = null;
+        }
         if (
           domReadyHandler &&
           typeof document !== "undefined" &&
@@ -1034,6 +1762,12 @@
               { hash: String(window.location.hash || "") }
             )
           ) {
+            return;
+          }
+          // MAJOR-1: When score === 0, route play trigger through player_watch so PB-W2
+          // curtain+mute guard applies instead of poisoning visualHostCache 24h.
+          if (latestScore === 0) {
+            runPlayerWatchTick();
             return;
           }
           const signals = detectGreyZoneSignals(latestScore);
@@ -1120,12 +1854,17 @@
 
       function evaluate() {
         if (blocked) return;
+        syncUrlChangeIfNeeded();
         const score = computeScore(hostname);
         latestScore = score;
         if (score >= BLOCK_THRESHOLD) {
           blocked = true;
           cleanup();
           notifyBlock(hostname, score);
+          return;
+        }
+        evaluateEpisodeGuardAndStartWatch();
+        if (curtainActiveForUrl === String(window.location.href || "")) {
           return;
         }
         maybeEscalateVisualScan(score);
@@ -1196,11 +1935,15 @@
     SENSITIVE_PATH_SEGMENTS,
     PREPAINT_BLUR_MAX_MS,
     PREPAINT_BLUR_STYLE_ID,
+    PLAYER_WATCH_INTERVAL_MS,
     isSafeHost,
     isPrivateOrLocalHost,
     hasSensitivePathSegment,
     isSensitivePageForCapture,
     detectGreyZoneSignals,
+    findProminentPlayerElement,
+    classifyEpisodeMetadata,
+    computeAdaptivePollInterval,
     collectTopImageUrls,
     injectPrepaintBlur,
     removePrepaintBlur,
