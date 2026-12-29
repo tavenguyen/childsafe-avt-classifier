@@ -61,9 +61,64 @@
     "microsoft.com",
     "apple.com",
     "amazon.com",
+    "accounts.google.com",
+    "mail.google.com",
+    "docs.google.com",
+    "drive.google.com",
+    "login.microsoftonline.com",
+    "outlook.live.com",
+    "appleid.apple.com",
+    "icloud.com",
+    "vietcombank.com.vn",
+    "techcombank.com.vn",
+    "mbbank.com.vn",
+    "bidv.com.vn",
+    "acb.com.vn",
+    "tpb.vn",
+    "vpbank.com.vn",
+    "agribank.com.vn",
+    "momo.vn",
+    "zalopay.vn",
+    "vnpay.vn",
+    "paypal.com",
+    "stripe.com",
   ]);
 
   const SAFE_TLD_SUFFIXES = [".edu", ".edu.vn", ".gov", ".gov.vn"];
+
+  const SENSITIVE_PATH_SEGMENTS = new Set([
+    "login",
+    "signin",
+    "sign-in",
+    "signup",
+    "sign-up",
+    "log-in",
+    "register",
+    "account",
+    "auth",
+    "oauth",
+    "sso",
+    "otp",
+    "2fa",
+    "mfa",
+    "checkout",
+    "payment",
+    "billing",
+    "banking",
+    "wallet",
+    "mail",
+    "inbox",
+    "messages",
+    "admin",
+    "wp-login.php",
+    "wp-admin",
+  ]);
+
+  const MIN_PLAYER_WIDTH_PX = 320;
+  const MIN_PLAYER_HEIGHT_PX = 200;
+  const MIN_LARGE_IMG_WIDTH_PX = 150;
+  const MIN_LARGE_IMG_HEIGHT_PX = 100;
+  const LARGE_IMG_ESCALATE_COUNT = 6;
 
   const T2_STRONG_HOST_PATTERNS = [
     "pornhub",
@@ -215,6 +270,259 @@
       if (hostname.endsWith("." + allowed)) return true;
     }
     return false;
+  }
+
+  function safeDecodeURIComponent(value) {
+    try {
+      return decodeURIComponent(value);
+    } catch (_err) {
+      return value;
+    }
+  }
+
+  function isPrivateOrLocalHost(rawHostname) {
+    const hostname = normalizeHostname(rawHostname);
+    if (!hostname) return true;
+
+    if (
+      hostname === "localhost" ||
+      hostname.endsWith(".localhost") ||
+      hostname === "127.0.0.1"
+    ) {
+      return true;
+    }
+
+    if (
+      hostname.endsWith(".local") ||
+      hostname.endsWith(".internal") ||
+      hostname.endsWith(".lan") ||
+      hostname.endsWith(".home.arpa")
+    ) {
+      return true;
+    }
+
+    // IPv6 literals (including IPv4-mapped like [::ffff:127.0.0.1], [fe80::1], [fc00::1])
+    if (hostname.includes("[") || hostname.includes(":")) {
+      return true;
+    }
+
+    // Single-label intranet hostnames (e.g., "intranet", "router", "nas")
+    if (!hostname.includes(".")) {
+      return true;
+    }
+
+    // Compact / hex / octal IPv4 literals (e.g., 127.1, 0x7f000001, 0x7f.0.0.1)
+    const parts = hostname.split(".");
+    if (
+      parts.length >= 2 &&
+      parts.length <= 4 &&
+      parts.every((p) => /^(?:0x[0-9a-f]+|\d+)$/i.test(p))
+    ) {
+      if (parts.length < 4 || parts.some((p) => /^0x/i.test(p))) {
+        return true;
+      }
+      const a = Number(parts[0]);
+      const b = Number(parts[1]);
+      if (a === 0) return true; // 0.0.0.0/8
+      if (a === 127) return true; // 127.0.0.0/8
+      if (a === 10) return true; // 10.0.0.0/8
+      if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT/Tailscale)
+      if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+      if (a === 192 && b === 168) return true; // 192.168.0.0/16
+      if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local
+    }
+
+    return false;
+  }
+
+  function hasSensitivePathSegment(pathname, hash) {
+    const checkPart = (raw) => {
+      if (typeof raw !== "string" || !raw) return false;
+      const decoded = safeDecodeURIComponent(raw);
+      const noQuery = decoded.split("?")[0];
+      const segments = noQuery.split("/");
+      for (let i = 0; i < segments.length; i++) {
+        const seg = segments[i].trim().toLowerCase();
+        if (seg && SENSITIVE_PATH_SEGMENTS.has(seg)) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    if (typeof pathname === "string" && pathname) {
+      const hashIdx = pathname.indexOf("#");
+      if (hashIdx !== -1) {
+        if (checkPart(pathname.slice(0, hashIdx))) return true;
+        if (checkPart(pathname.slice(hashIdx + 1))) return true;
+      } else if (checkPart(pathname)) {
+        return true;
+      }
+    }
+
+    if (typeof hash === "string" && hash) {
+      const trimmedHash = hash.startsWith("#") ? hash.slice(1) : hash;
+      if (checkPart(trimmedHash)) return true;
+    }
+
+    return false;
+  }
+
+  /**
+   * 4-layer Never-Capture Privacy Gate (P2-W4).
+   * Returns true if the page MUST NOT be captured by Layer 4 visual scan.
+   *
+   * @param {string} rawHostname
+   * @param {string} rawPathname
+   * @param {{ protocol?: string, hash?: string, doc?: Document }} [options]
+   * @returns {boolean}
+   */
+  function isSensitivePageForCapture(rawHostname, rawPathname, options) {
+    const opts = options && typeof options === "object" ? options : {};
+    const protocolRaw =
+      typeof opts.protocol === "string"
+        ? opts.protocol
+        : typeof window !== "undefined" && window.location && typeof window.location.protocol === "string"
+          ? window.location.protocol
+          : "https:";
+    const protocol = protocolRaw.toLowerCase();
+    if (protocol !== "http:" && protocol !== "https:") return true;
+
+    const hostname = normalizeHostname(rawHostname);
+    // Layer 1: empty, local, RFC1918, CGNAT, 0/8, link-local, IPv6 literals, single-label, internal TLDs
+    if (isPrivateOrLocalHost(hostname)) return true;
+
+    // Layer 2: allowlist + .edu/.gov TLDs
+    if (isSafeHost(hostname)) return true;
+
+    // Layer 3: sensitive URL path & hash segments (segment-boundary match)
+    const rawHash =
+      typeof opts.hash === "string"
+        ? opts.hash
+        : typeof window !== "undefined" && window.location && typeof window.location.hash === "string"
+          ? window.location.hash
+          : "";
+    if (hasSensitivePathSegment(rawPathname, rawHash)) return true;
+
+    // Layer 4: live DOM visibility & PII inputs
+    const doc =
+      opts.doc !== undefined
+        ? opts.doc
+        : typeof document !== "undefined"
+          ? document
+          : null;
+    if (doc) {
+      if (typeof doc.visibilityState === "string" && doc.visibilityState !== "visible") {
+        return true;
+      }
+      if (typeof doc.querySelector === "function") {
+        const sensitiveInput = doc.querySelector(
+          'input[type="password" i], input[autocomplete^="cc-" i], input[autocomplete="one-time-code" i], input[autocomplete="current-password" i], input[autocomplete="new-password" i]'
+        );
+        if (sensitiveInput) return true;
+      }
+    }
+
+    return false;
+  }
+
+  function isRectIntersectingViewport(rect, vw, vh) {
+    if (!rect || typeof rect.width !== "number" || typeof rect.height !== "number") {
+      return false;
+    }
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    const right = typeof rect.right === "number" ? rect.right : rect.left + rect.width;
+    const bottom = typeof rect.bottom === "number" ? rect.bottom : rect.top + rect.height;
+    return right > 0 && bottom > 0 && rect.left < vw && rect.top < vh;
+  }
+
+  function clampRectToViewport(rect, vw, vh) {
+    const right = typeof rect.right === "number" ? rect.right : rect.left + rect.width;
+    const bottom = typeof rect.bottom === "number" ? rect.bottom : rect.top + rect.height;
+    const x = Math.max(0, Math.round(rect.left));
+    const y = Math.max(0, Math.round(rect.top));
+    const clampedRight = Math.min(vw, Math.round(right));
+    const clampedBottom = Math.min(vh, Math.round(bottom));
+    return {
+      x,
+      y,
+      width: Math.max(0, clampedRight - x),
+      height: Math.max(0, clampedBottom - y),
+    };
+  }
+
+  /**
+   * Detects grey-zone visual signals on a non-sensitive page.
+   *
+   * @param {number} score
+   * @param {{ doc?: Document, win?: Window }} [options]
+   * @returns {{ shouldEscalate: boolean, playerRect: { x: number, y: number, width: number, height: number } | null, largeImgCount: number }}
+   */
+  function detectGreyZoneSignals(score, options) {
+    const opts = options && typeof options === "object" ? options : {};
+    const doc =
+      opts.doc !== undefined
+        ? opts.doc
+        : typeof document !== "undefined"
+          ? document
+          : null;
+    const win =
+      opts.win !== undefined
+        ? opts.win
+        : typeof window !== "undefined"
+          ? window
+          : null;
+
+    const vw = win && typeof win.innerWidth === "number" ? win.innerWidth : 0;
+    const vh = win && typeof win.innerHeight === "number" ? win.innerHeight : 0;
+
+    let playerRect = null;
+    let bestArea = 0;
+    let largeImgCount = 0;
+
+    if (doc && typeof doc.querySelectorAll === "function" && vw > 0 && vh > 0) {
+      const players = doc.querySelectorAll("video, iframe");
+      for (let i = 0; i < players.length; i++) {
+        const el = players[i];
+        if (!el || typeof el.getBoundingClientRect !== "function") continue;
+        const rect = el.getBoundingClientRect();
+        if (
+          rect.width >= MIN_PLAYER_WIDTH_PX &&
+          rect.height >= MIN_PLAYER_HEIGHT_PX &&
+          isRectIntersectingViewport(rect, vw, vh)
+        ) {
+          const clamped = clampRectToViewport(rect, vw, vh);
+          const clampedArea = clamped.width * clamped.height;
+          if (
+            clamped.width >= MIN_PLAYER_WIDTH_PX &&
+            clamped.height >= MIN_PLAYER_HEIGHT_PX &&
+            clampedArea > bestArea
+          ) {
+            bestArea = clampedArea;
+            playerRect = clamped;
+          }
+        }
+      }
+
+      const imgs = doc.querySelectorAll("img");
+      for (let i = 0; i < imgs.length; i++) {
+        const el = imgs[i];
+        if (!el || typeof el.getBoundingClientRect !== "function") continue;
+        const rect = el.getBoundingClientRect();
+        if (
+          rect.width >= MIN_LARGE_IMG_WIDTH_PX &&
+          rect.height >= MIN_LARGE_IMG_HEIGHT_PX &&
+          isRectIntersectingViewport(rect, vw, vh)
+        ) {
+          largeImgCount++;
+        }
+      }
+    }
+
+    const shouldEscalate =
+      score >= 1 || playerRect !== null || largeImgCount >= LARGE_IMG_ESCALATE_COUNT;
+
+    return { shouldEscalate, playerRect, largeImgCount };
   }
 
   function normalizeViText(str) {
@@ -438,7 +746,8 @@
     return t1 + t2 + t3 + t4 + t5 + t6;
   }
 
-  function readProtectionEnabled(callback) {
+  function readGuardSettings(callback) {
+    const defaults = { protectionEnabled: true, visualLayer4Enabled: true };
     try {
       if (
         typeof chrome === "undefined" ||
@@ -446,22 +755,55 @@
         !chrome.storage.local ||
         typeof chrome.storage.local.get !== "function"
       ) {
-        callback(true);
+        callback(defaults);
         return;
       }
-      chrome.storage.local.get({ protectionEnabled: true }, (result) => {
+      chrome.storage.local.get(defaults, (result) => {
         try {
           if (chrome.runtime && chrome.runtime.lastError) {
-            callback(true);
+            callback(defaults);
             return;
           }
-          callback(result ? result.protectionEnabled !== false : true);
+          callback({
+            protectionEnabled: result ? result.protectionEnabled !== false : true,
+            visualLayer4Enabled: result ? result.visualLayer4Enabled !== false : true,
+          });
         } catch (_err) {
-          callback(true);
+          callback(defaults);
         }
       });
     } catch (_err) {
-      callback(true);
+      callback(defaults);
+    }
+  }
+
+  function sendEscalateVisualScan(payload, onResponse) {
+    try {
+      if (
+        typeof chrome !== "undefined" &&
+        chrome.runtime &&
+        typeof chrome.runtime.sendMessage === "function"
+      ) {
+        chrome.runtime.sendMessage(
+          {
+            type: "ESCALATE_VISUAL_SCAN",
+            mode: payload.mode,
+            score: payload.score,
+            playerRect: payload.playerRect,
+            viewportWidth: payload.viewportWidth,
+            viewportHeight: payload.viewportHeight,
+          },
+          (response) => {
+            if (chrome.runtime && chrome.runtime.lastError) {
+              if (typeof onResponse === "function") onResponse(null);
+              return;
+            }
+            if (typeof onResponse === "function") onResponse(response || null);
+          }
+        );
+      }
+    } catch (_err) {
+      // Ignore Extension context invalidated errors.
     }
   }
 
@@ -504,15 +846,35 @@
     const hostname = normalizeHostname(window.location.hostname);
     if (!hostname || isSafeHost(hostname)) return;
 
-    readProtectionEnabled((enabled) => {
-      if (!enabled) return;
+    readGuardSettings((settings) => {
+      if (!settings.protectionEnabled) return;
 
       let blocked = false;
+      let latestScore = 0;
+      let staticScanSent = false;
+      let videoBurstSent = false;
+      let videoBurstInFlight = false;
+      let playListenerAttached = false;
+      const attachedVideos = [];
       let observer = null;
       let rescanTimer = null;
       let observerTimer = null;
 
+      function detachPlayListeners() {
+        for (let i = 0; i < attachedVideos.length; i++) {
+          const entry = attachedVideos[i];
+          try {
+            entry.el.removeEventListener("play", entry.handler);
+          } catch (_err) {
+            // Ignore removeEventListener errors.
+          }
+        }
+        attachedVideos.length = 0;
+        playListenerAttached = false;
+      }
+
       function cleanup() {
+        detachPlayListeners();
         if (observer) {
           try {
             observer.disconnect();
@@ -531,14 +893,91 @@
         }
       }
 
+      function attachVideoPlayBurstListener() {
+        if (playListenerAttached || videoBurstSent || !settings.visualLayer4Enabled) return;
+        if (typeof document.querySelectorAll !== "function") return;
+        const videos = document.querySelectorAll("video");
+        if (!videos || videos.length === 0) return;
+
+        playListenerAttached = true;
+        const onPlay = () => {
+          if (blocked || videoBurstSent || videoBurstInFlight) return;
+          if (
+            isSensitivePageForCapture(
+              hostname,
+              String(window.location.pathname || ""),
+              { hash: String(window.location.hash || "") }
+            )
+          ) {
+            return;
+          }
+          const signals = detectGreyZoneSignals(latestScore);
+          if (!signals.playerRect) return;
+          videoBurstInFlight = true;
+          sendEscalateVisualScan(
+            {
+              mode: "video_burst",
+              score: latestScore,
+              playerRect: signals.playerRect,
+              viewportWidth: window.innerWidth,
+              viewportHeight: window.innerHeight,
+            },
+            (response) => {
+              videoBurstInFlight = false;
+              const reason =
+                response && response.data && typeof response.data.reason === "string"
+                  ? response.data.reason
+                  : "";
+              if (reason === "cooldown") {
+                return;
+              }
+              videoBurstSent = true;
+              detachPlayListeners();
+            }
+          );
+        };
+
+        for (let i = 0; i < videos.length; i++) {
+          const videoEl = videos[i];
+          if (!videoEl || typeof videoEl.addEventListener !== "function") continue;
+          videoEl.addEventListener("play", onPlay);
+          attachedVideos.push({ el: videoEl, handler: onPlay });
+        }
+      }
+
+      function maybeEscalateVisualScan(currentScore) {
+        if (blocked || !settings.visualLayer4Enabled) return;
+        const pathname = String(window.location.pathname || "");
+        const hash = String(window.location.hash || "");
+        if (isSensitivePageForCapture(hostname, pathname, { hash })) return;
+
+        const signals = detectGreyZoneSignals(currentScore);
+        if (!staticScanSent && signals.shouldEscalate) {
+          staticScanSent = true;
+          // P2-W3: NEVER blur DOM before sending ESCALATE_VISUAL_SCAN.
+          sendEscalateVisualScan({
+            mode: "static_tiles",
+            score: currentScore,
+            playerRect: signals.playerRect,
+            viewportWidth: window.innerWidth,
+            viewportHeight: window.innerHeight,
+          });
+        }
+
+        attachVideoPlayBurstListener();
+      }
+
       function evaluate() {
         if (blocked) return;
         const score = computeScore(hostname);
+        latestScore = score;
         if (score >= BLOCK_THRESHOLD) {
           blocked = true;
           cleanup();
           notifyBlock(hostname, score);
+          return;
         }
+        maybeEscalateVisualScan(score);
       }
 
       // Immediate scan (0 ms)
@@ -586,5 +1025,19 @@
     });
   }
 
-  startGuard();
+  globalThis.__ChildSafeAdultGuardTest = {
+    SAFE_HOST_ALLOWLIST,
+    SENSITIVE_PATH_SEGMENTS,
+    isSafeHost,
+    isPrivateOrLocalHost,
+    hasSensitivePathSegment,
+    isSensitivePageForCapture,
+    detectGreyZoneSignals,
+    normalizeHostname,
+    computeScore,
+  };
+
+  if (typeof window !== "undefined" && typeof document !== "undefined") {
+    startGuard();
+  }
 })();

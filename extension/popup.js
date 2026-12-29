@@ -16,10 +16,12 @@
     demoAccessCode: "demoAccessCode",
     demoHudEnabled: "demoHudEnabled",
     beepMode: "beepMode",
-    protectionEnabled: "protectionEnabled"
+    protectionEnabled: "protectionEnabled",
+    visualLayer4Enabled: "visualLayer4Enabled"
   };
 
   const SAFE_CACHE_KEY = "localSafeSeenCache";
+  const VISUAL_HOST_CACHE_KEY = "visualHostCache";
 
   /**
    * Validates the configured backend URL per SEC-5.
@@ -200,7 +202,7 @@
         return;
       }
       try {
-        chrome.storage.local.remove(SAFE_CACHE_KEY, () => {
+        chrome.storage.local.remove([SAFE_CACHE_KEY, VISUAL_HOST_CACHE_KEY], () => {
           if (chrome.runtime && chrome.runtime.lastError) {
             resolve(false);
             return;
@@ -300,6 +302,7 @@
     const statusDot = document.getElementById("status-dot");
     const statusLine = document.getElementById("server-status");
     const protectionToggle = document.getElementById("toggle-protection");
+    const visualL4Toggle = document.getElementById("visual-l4-toggle");
     const demoHudToggle = document.getElementById("toggle-demo-hud");
     const beepModeSelect = document.getElementById("beep-mode");
     const testBeepBtn = document.getElementById("test-beep-btn");
@@ -316,6 +319,9 @@
     }
     if (protectionToggle) {
       protectionToggle.checked = stored.protectionEnabled !== false;
+    }
+    if (visualL4Toggle) {
+      visualL4Toggle.checked = stored.visualLayer4Enabled !== false;
     }
     if (demoHudToggle) {
       demoHudToggle.checked = Boolean(stored.demoHudEnabled);
@@ -340,6 +346,7 @@
           [STORAGE_KEYS.backendUrl]: check.normalized,
           [STORAGE_KEYS.demoAccessCode]: accessCodeInput ? accessCodeInput.value.trim() : "",
           [STORAGE_KEYS.protectionEnabled]: protectionToggle ? Boolean(protectionToggle.checked) : true,
+          [STORAGE_KEYS.visualLayer4Enabled]: visualL4Toggle ? Boolean(visualL4Toggle.checked) : true,
           [STORAGE_KEYS.demoHudEnabled]: demoHudToggle ? Boolean(demoHudToggle.checked) : false,
           [STORAGE_KEYS.beepMode]:
             beepModeSelect && beepModeSelect.value === "silent_mute" ? "silent_mute" : "beep"
@@ -403,6 +410,14 @@
       });
     }
 
+    if (visualL4Toggle) {
+      visualL4Toggle.addEventListener("change", async () => {
+        await saveSettings({
+          [STORAGE_KEYS.visualLayer4Enabled]: Boolean(visualL4Toggle.checked)
+        });
+      });
+    }
+
     if (demoHudToggle) {
       demoHudToggle.addEventListener("change", async () => {
         await saveSettings({ [STORAGE_KEYS.demoHudEnabled]: Boolean(demoHudToggle.checked) });
@@ -415,8 +430,8 @@
         const ok = await clearSafeCache();
         if (cacheFeedback) {
           cacheFeedback.textContent = ok
-            ? "Đã xóa cache video an toàn."
-            : "Không thể xóa cache video an toàn.";
+            ? "Đã xóa cache an toàn & web chặn."
+            : "Không thể xóa cache an toàn & web chặn.";
         }
       });
     }

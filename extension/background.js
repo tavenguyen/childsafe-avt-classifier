@@ -55,6 +55,128 @@ const ALLOWED_MESSAGE_TYPES = new Set([
   "GET_VIDEO_CAPTIONS",
   "ABORT_TAB",
   "BLOCK_ADULT_PAGE",
+  "ESCALATE_VISUAL_SCAN",
+]);
+
+const VISUAL_HOST_CACHE_KEY = "visualHostCache";
+const VISUAL_HOST_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const VISUAL_HOST_CACHE_MAX_ENTRIES = 500;
+const VISUAL_SCAN_COOLDOWN_MS = 10_000;
+const MAX_VISUAL_SCANS_PER_PAGE = 2;
+const VISUAL_BURST_FRAMES = 4;
+const VISUAL_BURST_INTERVAL_MS = 550;
+const VISUAL_MAX_PAYLOAD_BYTES = 200 * 1024;
+const VISUAL_TILE_SIZE = 224;
+const VISUAL_JPEG_QUALITY = 0.72;
+const VISUAL_JPEG_FALLBACK_QUALITY = 0.55;
+const VISUAL_CAPTURE_QUALITY = 72;
+const VISUAL_HIGH_CONF_TILE_THRESHOLD = 0.88;
+const VISUAL_INFER_TIMEOUT_MS = 8_000;
+
+const SAFE_HOST_ALLOWLIST_BG = new Set([
+  "google.com",
+  "google.com.vn",
+  "bing.com",
+  "duckduckgo.com",
+  "search.brave.com",
+  "coccoc.com",
+  "github.com",
+  "gitlab.com",
+  "stackoverflow.com",
+  "npmjs.com",
+  "pypi.org",
+  "localhost",
+  "127.0.0.1",
+  "wikipedia.org",
+  "wikimedia.org",
+  "who.int",
+  "cdc.gov",
+  "nih.gov",
+  "vinmec.com",
+  "hellobacsi.com",
+  "tamanhhospital.vn",
+  "vnexpress.net",
+  "tuoitre.vn",
+  "thanhnien.vn",
+  "dantri.com.vn",
+  "vietnamnet.vn",
+  "znews.vn",
+  "tienphong.vn",
+  "laodong.vn",
+  "vtv.vn",
+  "vov.vn",
+  "bbc.com",
+  "reuters.com",
+  "cnn.com",
+  "youtube.com",
+  "facebook.com",
+  "messenger.com",
+  "zalo.me",
+  "shopee.vn",
+  "lazada.vn",
+  "tiki.vn",
+  "netflix.com",
+  "spotify.com",
+  "reddit.com",
+  "x.com",
+  "discord.com",
+  "notion.so",
+  "figma.com",
+  "canva.com",
+  "microsoft.com",
+  "apple.com",
+  "amazon.com",
+  "accounts.google.com",
+  "mail.google.com",
+  "docs.google.com",
+  "drive.google.com",
+  "login.microsoftonline.com",
+  "outlook.live.com",
+  "appleid.apple.com",
+  "icloud.com",
+  "vietcombank.com.vn",
+  "techcombank.com.vn",
+  "mbbank.com.vn",
+  "bidv.com.vn",
+  "acb.com.vn",
+  "tpb.vn",
+  "vpbank.com.vn",
+  "agribank.com.vn",
+  "momo.vn",
+  "zalopay.vn",
+  "vnpay.vn",
+  "paypal.com",
+  "stripe.com",
+]);
+
+const SAFE_TLD_SUFFIXES_BG = [".edu", ".edu.vn", ".gov", ".gov.vn"];
+
+const SENSITIVE_PATH_SEGMENTS_BG = new Set([
+  "login",
+  "signin",
+  "sign-in",
+  "signup",
+  "sign-up",
+  "log-in",
+  "register",
+  "account",
+  "auth",
+  "oauth",
+  "sso",
+  "otp",
+  "2fa",
+  "mfa",
+  "checkout",
+  "payment",
+  "billing",
+  "banking",
+  "wallet",
+  "mail",
+  "inbox",
+  "messages",
+  "admin",
+  "wp-login.php",
+  "wp-admin",
 ]);
 
 /** @type {Map<number, Set<AbortController>>} */
@@ -68,6 +190,30 @@ const tabVideoIds = new Map();
 
 /** @type {Map<number, number>} */
 const recentlyBlockedTabs = new Map();
+
+/**
+ * Active Layer 4 visual scans keyed by tabId for anti-tab-switch cancellation (P2-W1).
+ * @type {Map<number, { abortToken: number, expectedUrl: string, windowId: number, cancelled: boolean, abortController: AbortController }>}
+ */
+const activeVisualScans = new Map();
+
+/**
+ * Per-tab visual scan rate-limit state (cooldown tracked per mode while capping total per page).
+ * @type {Map<number, { url: string, count: number, lastAtByMode: { static_tiles: number, video_burst: number } }>}
+ */
+const visualScanStats = new Map();
+
+/**
+ * In-memory mirror of visualHostCache for < 1 ms webNavigation.onCommitted lookup.
+ * @type {Record<string, number>}
+ */
+let visualHostCacheMemory = Object.create(null);
+let visualHostCacheHydrated = false;
+/** @type {Promise<void> | null} */
+let visualHostCacheReady = null;
+let protectionEnabledMemory = true;
+let visualLayer4EnabledMemory = true;
+let visualScanTokenSeq = 0;
 
 /** @type {Promise<Set<string>> | null} */
 let offlineLongtailPromise = null;
@@ -257,7 +403,7 @@ function generateUuidV4() {
 
 /**
  * Reads extension settings from chrome.storage.local safely.
- * @returns {Promise<{backendUrl: string, demoAccessCode: string, demoHudEnabled: boolean, beepMode: string, protectionEnabled: boolean}>}
+ * @returns {Promise<{backendUrl: string, demoAccessCode: string, demoHudEnabled: boolean, beepMode: string, protectionEnabled: boolean, visualLayer4Enabled: boolean}>}
  */
 async function getSettings() {
   const stored = await chrome.storage.local.get({
@@ -266,6 +412,7 @@ async function getSettings() {
     demoHudEnabled: false,
     beepMode: "beep",
     protectionEnabled: true,
+    visualLayer4Enabled: true,
   });
 
   const validUrl = validateBackendUrl(stored.backendUrl) || DEFAULT_BACKEND_URL;
@@ -280,7 +427,1112 @@ async function getSettings() {
     demoHudEnabled: Boolean(stored.demoHudEnabled),
     beepMode: stored.beepMode === "silent_mute" ? "silent_mute" : "beep",
     protectionEnabled: stored.protectionEnabled !== false,
+    visualLayer4Enabled: stored.visualLayer4Enabled !== false,
   };
+}
+
+function clampVisualScore(raw) {
+  const num = typeof raw === "number" && Number.isFinite(raw) ? raw : 0;
+  return Math.max(0, Math.min(10, Math.trunc(num)));
+}
+
+function safeDecodeURIComponentBg(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function isPrivateOrLocalHostBg(rawHostname) {
+  const hostname = String(rawHostname || "")
+    .trim()
+    .toLowerCase()
+    .replace(/\.+$/, "");
+  if (!hostname) return true;
+  if (
+    hostname === "localhost" ||
+    hostname.endsWith(".localhost") ||
+    hostname === "127.0.0.1"
+  ) {
+    return true;
+  }
+  if (
+    hostname.endsWith(".local") ||
+    hostname.endsWith(".internal") ||
+    hostname.endsWith(".lan") ||
+    hostname.endsWith(".home.arpa")
+  ) {
+    return true;
+  }
+  if (hostname.includes("[") || hostname.includes(":")) return true;
+  if (!hostname.includes(".")) return true;
+
+  const parts = hostname.split(".");
+  if (
+    parts.length >= 2 &&
+    parts.length <= 4 &&
+    parts.every((p) => /^(?:0x[0-9a-f]+|\d+)$/i.test(p))
+  ) {
+    if (parts.length < 4 || parts.some((p) => /^0x/i.test(p))) return true;
+    const a = Number(parts[0]);
+    const b = Number(parts[1]);
+    if (a === 0) return true;
+    if (a === 127) return true;
+    if (a === 10) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 169 && b === 254) return true;
+  }
+  return false;
+}
+
+function isSafeHostBg(rawHostname) {
+  const hostname = String(rawHostname || "")
+    .trim()
+    .toLowerCase()
+    .replace(/\.+$/, "");
+  if (!hostname) return false;
+  if (SAFE_HOST_ALLOWLIST_BG.has(hostname)) return true;
+  for (let i = 0; i < SAFE_TLD_SUFFIXES_BG.length; i++) {
+    if (hostname.endsWith(SAFE_TLD_SUFFIXES_BG[i])) return true;
+  }
+  for (const allowed of SAFE_HOST_ALLOWLIST_BG) {
+    if (hostname.endsWith("." + allowed)) return true;
+  }
+  return false;
+}
+
+function hasSensitivePathSegmentBg(pathname, hash) {
+  const checkPart = (raw) => {
+    if (typeof raw !== "string" || !raw) return false;
+    const decoded = safeDecodeURIComponentBg(raw);
+    const noQuery = decoded.split("?")[0];
+    const segments = noQuery.split("/");
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i].trim().toLowerCase();
+      if (seg && SENSITIVE_PATH_SEGMENTS_BG.has(seg)) return true;
+    }
+    return false;
+  };
+  if (typeof pathname === "string" && pathname) {
+    const hashIdx = pathname.indexOf("#");
+    if (hashIdx !== -1) {
+      if (checkPart(pathname.slice(0, hashIdx))) return true;
+      if (checkPart(pathname.slice(hashIdx + 1))) return true;
+    } else if (checkPart(pathname)) {
+      return true;
+    }
+  }
+  if (typeof hash === "string" && hash) {
+    const trimmed = hash.startsWith("#") ? hash.slice(1) : hash;
+    if (checkPart(trimmed)) return true;
+  }
+  return false;
+}
+
+/**
+ * Defense-in-depth URL-level Never-Capture Privacy Gate inside the Service Worker.
+ * @param {string} rawUrl
+ * @returns {boolean}
+ */
+function isSensitiveUrlForCaptureBg(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl) return true;
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return true;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return true;
+  const hostname = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+  if (isPrivateOrLocalHostBg(hostname)) return true;
+  if (isSafeHostBg(hostname)) return true;
+  if (hasSensitivePathSegmentBg(parsed.pathname, parsed.hash)) return true;
+  return false;
+}
+
+/**
+ * Encodes visual frame request metadata into a base64url JSON string for X-ChildSafe-Meta.
+ * @param {{ mode: string, score: number }} meta
+ * @returns {string}
+ */
+function encodeVisualMetaHeader(meta) {
+  const payload = JSON.stringify({
+    mode: meta && meta.mode === "video_burst" ? "video_burst" : "static_tiles",
+    score: clampVisualScore(meta && meta.score),
+  });
+  const bytes = new TextEncoder().encode(payload);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  const b64 =
+    typeof btoa === "function"
+      ? btoa(binary)
+      : Buffer.from(bytes).toString("base64");
+  return b64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+/**
+ * Packs JPEG frames into the Plan P1 binary batch format:
+ *   [u8 count][count * (u32_be len + jpeg)]
+ *
+ * @param {Uint8Array[]} jpegUint8Arrays
+ * @returns {Uint8Array}
+ */
+function packVisualBinaryBatch(jpegUint8Arrays) {
+  if (!Array.isArray(jpegUint8Arrays)) {
+    throw new TypeError("jpegUint8Arrays must be an array");
+  }
+  const count = jpegUint8Arrays.length;
+  if (count > 255) {
+    throw new RangeError("Binary batch frame count exceeds uint8 max (255)");
+  }
+
+  let totalBytes = 1;
+  for (let i = 0; i < count; i++) {
+    const frame = jpegUint8Arrays[i];
+    if (!(frame instanceof Uint8Array)) {
+      throw new TypeError(`Frame ${i} must be a Uint8Array`);
+    }
+    totalBytes += 4 + frame.byteLength;
+  }
+
+  const out = new Uint8Array(totalBytes);
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  out[0] = count;
+  let offset = 1;
+  for (let i = 0; i < count; i++) {
+    const frame = jpegUint8Arrays[i];
+    view.setUint32(offset, frame.byteLength, false); // big-endian
+    offset += 4;
+    out.set(frame, offset);
+    offset += frame.byteLength;
+  }
+  return out;
+}
+
+/**
+ * Zeros out and clears an array of Uint8Array frame buffers in RAM.
+ * @param {Uint8Array[]} frames
+ */
+function clearFrameBuffers(frames) {
+  if (!Array.isArray(frames)) return;
+  for (let i = 0; i < frames.length; i++) {
+    const buf = frames[i];
+    if (buf instanceof Uint8Array) {
+      buf.fill(0);
+    }
+  }
+  frames.length = 0;
+}
+
+/**
+ * Cancels a single scanState (marks cancelled, aborts in-flight fetch, removes from map).
+ * @param {number} tabId
+ * @param {{ cancelled: boolean, abortController?: AbortController }} scanState
+ */
+function cancelScanState(tabId, scanState) {
+  if (!scanState) return;
+  scanState.cancelled = true;
+  if (scanState.abortController && typeof scanState.abortController.abort === "function") {
+    try {
+      scanState.abortController.abort("scan_cancelled");
+    } catch {
+      // Ignore abort errors.
+    }
+  }
+  if (activeVisualScans.get(tabId) === scanState) {
+    activeVisualScans.delete(tabId);
+  }
+}
+
+/**
+ * Cancels an active visual scan for a specific tab.
+ * @param {number} tabId
+ */
+function cancelVisualScan(tabId) {
+  const active = activeVisualScans.get(tabId);
+  if (!active) return;
+  cancelScanState(tabId, active);
+}
+
+/**
+ * Cancels all active visual scans except optionally one tabId.
+ * @param {number} [keepTabId]
+ */
+function cancelAllVisualScans(keepTabId) {
+  for (const [tabId, active] of activeVisualScans.entries()) {
+    if (typeof keepTabId === "number" && tabId === keepTabId) continue;
+    cancelScanState(tabId, active);
+  }
+}
+
+/**
+ * Loads visualHostCache from chrome.storage.local into memory and prunes expired entries.
+ */
+async function syncVisualHostCacheFromStorage() {
+  try {
+    const stored = await chrome.storage.local.get({ [VISUAL_HOST_CACHE_KEY]: {} });
+    const raw = stored && stored[VISUAL_HOST_CACHE_KEY];
+    const next = Object.create(null);
+    const now = Date.now();
+    if (raw && typeof raw === "object") {
+      for (const [domain, expiresAt] of Object.entries(raw)) {
+        if (typeof expiresAt === "number" && expiresAt > now) {
+          next[domain.toLowerCase()] = expiresAt;
+        }
+      }
+    }
+    visualHostCacheMemory = next;
+  } catch {
+    visualHostCacheMemory = Object.create(null);
+  } finally {
+    visualHostCacheHydrated = true;
+  }
+}
+
+/**
+ * Checks in-memory visualHostCache (< 1 ms) for a blocked hostname.
+ * @param {string} hostname
+ * @returns {boolean}
+ */
+function isHostInVisualCache(hostname) {
+  if (!hostname) return false;
+  const key = hostname.toLowerCase();
+  const expiresAt = visualHostCacheMemory[key];
+  if (typeof expiresAt !== "number") return false;
+  if (expiresAt <= Date.now()) {
+    delete visualHostCacheMemory[key];
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Cache poisoning guard (P2-W5): determines if a HARD_BLOCK verdict is high-confidence
+ * enough to persist the entire domain in visualHostCache for 24h.
+ *
+ * @param {{ score?: number, mode?: string, tileScores?: number[], highConfidenceTiles?: number }} info
+ * @returns {boolean}
+ */
+function shouldPersistVisualBlock(info) {
+  if (!info || typeof info !== "object") return false;
+  if (typeof info.score === "number" && info.score >= 1) return true;
+  if (info.mode === "video_burst") return true;
+
+  if (
+    typeof info.highConfidenceTiles === "number" &&
+    info.highConfidenceTiles >= 2
+  ) {
+    return true;
+  }
+
+  if (Array.isArray(info.tileScores)) {
+    let highCount = 0;
+    for (let i = 0; i < info.tileScores.length; i++) {
+      if (
+        typeof info.tileScores[i] === "number" &&
+        info.tileScores[i] >= VISUAL_HIGH_CONF_TILE_THRESHOLD
+      ) {
+        highCount++;
+      }
+    }
+    if (highCount >= 2) return true;
+  }
+
+  return false;
+}
+
+/**
+ * Persists a domain into visualHostCache (TTL 24h, max 500 entries).
+ * @param {string} hostname
+ */
+async function persistVisualBlockedHost(hostname) {
+  const key = typeof hostname === "string" ? hostname.trim().toLowerCase() : "";
+  if (!key) return;
+  if (visualHostCacheReady) {
+    await visualHostCacheReady;
+  } else if (!visualHostCacheHydrated) {
+    await syncVisualHostCacheFromStorage();
+  }
+  const now = Date.now();
+  const expiresAt = now + VISUAL_HOST_CACHE_TTL_MS;
+
+  const next = Object.create(null);
+  for (const [domain, exp] of Object.entries(visualHostCacheMemory)) {
+    if (typeof exp === "number" && exp > now) {
+      next[domain] = exp;
+    }
+  }
+  next[key] = expiresAt;
+
+  // Enforce max entries by dropping earliest-expiring domains.
+  const entries = Object.entries(next);
+  if (entries.length > VISUAL_HOST_CACHE_MAX_ENTRIES) {
+    entries.sort((a, b) => a[1] - b[1]);
+    const trimCount = entries.length - VISUAL_HOST_CACHE_MAX_ENTRIES;
+    for (let i = 0; i < trimCount; i++) {
+      delete next[entries[i][0]];
+    }
+  }
+
+  visualHostCacheMemory = next;
+  try {
+    await chrome.storage.local.set({ [VISUAL_HOST_CACHE_KEY]: { ...next } });
+  } catch {
+    // Ignore storage quota errors.
+  }
+}
+
+/**
+ * Verifies the target tab is still active in the expected window on the exact expected URL (P2-W1).
+ * @param {number} tabId
+ * @param {number} windowId
+ * @param {string} expectedUrl
+ * @param {{ cancelled: boolean }} scanState
+ * @returns {Promise<boolean>}
+ */
+async function verifyActiveTabMatches(tabId, windowId, expectedUrl, scanState) {
+  if (!scanState || scanState.cancelled) return false;
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    if (!tab) {
+      scanState.cancelled = true;
+      return false;
+    }
+    const ok =
+      tab.active === true &&
+      tab.windowId === windowId &&
+      tab.url === expectedUrl;
+    if (!ok) {
+      scanState.cancelled = true;
+    }
+    return ok;
+  } catch {
+    scanState.cancelled = true;
+    return false;
+  }
+}
+
+/**
+ * Crops a rectangle from an ImageBitmap onto a 224x224 OffscreenCanvas and encodes as JPEG Uint8Array.
+ * @param {ImageBitmap} bitmap
+ * @param {number} sx
+ * @param {number} sy
+ * @param {number} sw
+ * @param {number} sh
+ * @param {number} quality
+ * @returns {Promise<Uint8Array>}
+ */
+async function cropBitmapToJpegBytes(bitmap, sx, sy, sw, sh, quality) {
+  const clampedX = Math.max(0, Math.min(bitmap.width - 1, Math.floor(sx)));
+  const clampedY = Math.max(0, Math.min(bitmap.height - 1, Math.floor(sy)));
+  const clampedW = Math.max(1, Math.min(bitmap.width - clampedX, Math.round(sw)));
+  const clampedH = Math.max(1, Math.min(bitmap.height - clampedY, Math.round(sh)));
+
+  const canvas = new OffscreenCanvas(VISUAL_TILE_SIZE, VISUAL_TILE_SIZE);
+  const ctx = canvas.getContext("2d");
+  ctx.drawImage(
+    bitmap,
+    clampedX,
+    clampedY,
+    clampedW,
+    clampedH,
+    0,
+    0,
+    VISUAL_TILE_SIZE,
+    VISUAL_TILE_SIZE
+  );
+  const blob = await canvas.convertToBlob({ type: "image/jpeg", quality });
+  const arrayBuffer = await blob.arrayBuffer();
+  return new Uint8Array(arrayBuffer);
+}
+
+/**
+ * Converts a data URL into an ImageBitmap.
+ * @param {string} dataUrl
+ * @returns {Promise<ImageBitmap>}
+ */
+async function dataUrlToImageBitmap(dataUrl) {
+  const res = await fetch(dataUrl);
+  const blob = await res.blob();
+  return createImageBitmap(blob);
+}
+
+/**
+ * Encodes 1 full + 4 quadrant (2x2) tiles from a single captured data URL.
+ * @param {string} dataUrl
+ * @param {number} quality
+ * @returns {Promise<Uint8Array[]>}
+ */
+async function encodeStaticTiles(dataUrl, quality) {
+  const bitmap = await dataUrlToImageBitmap(dataUrl);
+  const frames = [];
+  try {
+    const w = bitmap.width;
+    const h = bitmap.height;
+    const hw = Math.max(1, Math.floor(w / 2));
+    const hh = Math.max(1, Math.floor(h / 2));
+
+    // 1 full frame + 4 quadrants (2x2)
+    const regions = [
+      [0, 0, w, h],
+      [0, 0, hw, hh],
+      [hw, 0, w - hw, hh],
+      [0, hh, hw, h - hh],
+      [hw, hh, w - hw, h - hh],
+    ];
+    for (let i = 0; i < regions.length; i++) {
+      const [sx, sy, sw, sh] = regions[i];
+      frames.push(await cropBitmapToJpegBytes(bitmap, sx, sy, sw, sh, quality));
+    }
+    return frames;
+  } finally {
+    if (typeof bitmap.close === "function") {
+      bitmap.close();
+    }
+  }
+}
+
+function normalizeClampedPlayerRect(rawRect, viewportWidth, viewportHeight) {
+  if (
+    !rawRect ||
+    typeof rawRect !== "object" ||
+    !Number.isFinite(rawRect.x) ||
+    !Number.isFinite(rawRect.y) ||
+    !Number.isFinite(rawRect.width) ||
+    !Number.isFinite(rawRect.height) ||
+    rawRect.width <= 0 ||
+    rawRect.height <= 0 ||
+    !Number.isFinite(viewportWidth) ||
+    !Number.isFinite(viewportHeight) ||
+    viewportWidth <= 0 ||
+    viewportHeight <= 0
+  ) {
+    return null;
+  }
+
+  const left = Math.max(0, rawRect.x);
+  const top = Math.max(0, rawRect.y);
+  const right = Math.min(viewportWidth, rawRect.x + rawRect.width);
+  const bottom = Math.min(viewportHeight, rawRect.y + rawRect.height);
+  const width = right - left;
+  const height = bottom - top;
+  if (width <= 0 || height <= 0) return null;
+
+  return { x: left, y: top, width, height };
+}
+
+/**
+ * Encodes a DPI-scaled playerRect crop from a captured data URL.
+ * @param {string} dataUrl
+ * @param {{ x: number, y: number, width: number, height: number }} playerRect
+ * @param {number} viewportWidth
+ * @param {number} viewportHeight
+ * @param {number} quality
+ * @returns {Promise<Uint8Array>}
+ */
+async function encodePlayerRectCrop(
+  dataUrl,
+  playerRect,
+  viewportWidth,
+  viewportHeight,
+  quality
+) {
+  const clamped = normalizeClampedPlayerRect(playerRect, viewportWidth, viewportHeight);
+  if (!clamped) {
+    throw new RangeError("Invalid playerRect or viewport dimensions");
+  }
+  const bitmap = await dataUrlToImageBitmap(dataUrl);
+  try {
+    const scaleX = bitmap.width / viewportWidth;
+    const scaleY = bitmap.height / viewportHeight;
+
+    const sx = clamped.x * scaleX;
+    const sy = clamped.y * scaleY;
+    const sw = clamped.width * scaleX;
+    const sh = clamped.height * scaleY;
+    return await cropBitmapToJpegBytes(bitmap, sx, sy, sw, sh, quality);
+  } finally {
+    if (typeof bitmap.close === "function") {
+      bitmap.close();
+    }
+  }
+}
+
+/**
+ * Cancellable sleep helper used between video burst captures.
+ * @param {number} ms
+ * @param {{ cancelled: boolean }} scanState
+ */
+async function sleepForScan(ms, scanState) {
+  const step = 50;
+  let elapsed = 0;
+  while (elapsed < ms) {
+    if (!scanState || scanState.cancelled) return false;
+    const wait = Math.min(step, ms - elapsed);
+    await new Promise((resolve) => setTimeout(resolve, wait));
+    elapsed += wait;
+  }
+  return Boolean(scanState && !scanState.cancelled);
+}
+
+/**
+ * Handles ESCALATE_VISUAL_SCAN from adult_dom_guard.js with:
+ * - anti-tab-switch cancellation (P2-W1)
+ * - DPI-safe OffscreenCanvas cropping (P2-W2)
+ * - binary batch packing & strict zero-PII headers
+ * - cache poisoning guard (P2-W5)
+ *
+ * @param {any} message
+ * @param {any} sender
+ * @param {number | undefined} tabId
+ */
+async function handleEscalateVisualScan(message, sender, tabId) {
+  const settings = await getSettings();
+  protectionEnabledMemory = settings.protectionEnabled;
+  visualLayer4EnabledMemory = settings.visualLayer4Enabled;
+
+  if (!settings.protectionEnabled || !settings.visualLayer4Enabled) {
+    return {
+      ok: true,
+      status: 200,
+      data: { action: "SKIPPED", reason: "disabled" },
+      error_code: null,
+      detail: null,
+      aborted: false,
+      timed_out: false,
+    };
+  }
+
+  // BLOCKER-3: require sender.tab.id + top frame (frameId === 0); never trust message.tabId.
+  if (
+    !sender ||
+    !sender.tab ||
+    typeof sender.tab.id !== "number" ||
+    sender.tab.id < 0 ||
+    (sender.frameId !== undefined && sender.frameId !== 0)
+  ) {
+    return {
+      ok: false,
+      status: 403,
+      data: null,
+      error_code: "INVALID_SENDER",
+      detail: "ESCALATE_VISUAL_SCAN must originate from a top-level content frame",
+      aborted: false,
+      timed_out: false,
+    };
+  }
+  const effectiveTabId = sender.tab.id;
+
+  if (visualHostCacheReady) {
+    await visualHostCacheReady;
+  } else if (!visualHostCacheHydrated) {
+    await syncVisualHostCacheFromStorage();
+  }
+
+  let initialTab;
+  try {
+    initialTab = await chrome.tabs.get(effectiveTabId);
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      data: null,
+      error_code: "TAB_UNAVAILABLE",
+      detail: "Unable to read tab state",
+      aborted: true,
+      timed_out: false,
+    };
+  }
+
+  if (
+    !initialTab ||
+    !initialTab.active ||
+    typeof initialTab.url !== "string" ||
+    typeof sender.tab.url !== "string" ||
+    initialTab.url !== sender.tab.url
+  ) {
+    return {
+      ok: true,
+      status: 200,
+      data: { action: "SKIPPED", reason: "inactive_or_url_mismatch" },
+      error_code: null,
+      detail: null,
+      aborted: true,
+      timed_out: false,
+    };
+  }
+
+  const expectedUrl = initialTab.url;
+  const windowId = initialTab.windowId;
+
+  // BLOCKER-3: re-run URL-level Never-Capture Gate on authoritative initialTab.url;
+  // NEVER trust message.hostname.
+  if (isSensitiveUrlForCaptureBg(expectedUrl)) {
+    return {
+      ok: true,
+      status: 200,
+      data: { action: "SKIPPED", reason: "sensitive_url" },
+      error_code: null,
+      detail: null,
+      aborted: false,
+      timed_out: false,
+    };
+  }
+
+  let parsedExpectedUrl;
+  try {
+    parsedExpectedUrl = new URL(expectedUrl);
+  } catch {
+    return {
+      ok: true,
+      status: 200,
+      data: { action: "SKIPPED", reason: "invalid_url" },
+      error_code: null,
+      detail: null,
+      aborted: false,
+      timed_out: false,
+    };
+  }
+  const hostname = parsedExpectedUrl.hostname.toLowerCase().replace(/\.+$/, "");
+
+  if (!hostname || isHostInVisualCache(hostname)) {
+    if (hostname && isHostInVisualCache(hostname)) {
+      markTabBlocked(effectiveTabId);
+      await redirectTabToBlocked(effectiveTabId, hostname, "adult_visual");
+    }
+    return {
+      ok: true,
+      status: 200,
+      data: { action: hostname ? "HARD_BLOCK" : "SKIPPED", cached: Boolean(hostname) },
+      error_code: null,
+      detail: null,
+      aborted: false,
+      timed_out: false,
+    };
+  }
+
+  // MAJOR-5: verify host permission via chrome.permissions.contains when API exists.
+  if (
+    typeof chrome !== "undefined" &&
+    chrome.permissions &&
+    typeof chrome.permissions.contains === "function"
+  ) {
+    try {
+      const hasPerm = await chrome.permissions.contains({
+        origins: [`${parsedExpectedUrl.origin}/*`],
+      });
+      if (!hasPerm) {
+        return {
+          ok: true,
+          status: 200,
+          data: { action: "SKIPPED", reason: "missing_permission" },
+          error_code: null,
+          detail: null,
+          aborted: false,
+          timed_out: false,
+        };
+      }
+    } catch {
+      return {
+        ok: true,
+        status: 200,
+        data: { action: "SKIPPED", reason: "permission_check_failed" },
+        error_code: null,
+        detail: null,
+        aborted: false,
+        timed_out: false,
+      };
+    }
+  }
+
+  const mode = message.mode === "video_burst" ? "video_burst" : "static_tiles";
+  const score = clampVisualScore(message.score);
+
+  // Enforce per-page cap and per-mode cooldown (allows video_burst upgrade after static_tiles).
+  const now = Date.now();
+  const prevStats = visualScanStats.get(effectiveTabId);
+  const stats =
+    prevStats && prevStats.url === expectedUrl
+      ? prevStats
+      : {
+          url: expectedUrl,
+          count: 0,
+          lastAtByMode: { static_tiles: 0, video_burst: 0 },
+        };
+
+  if (stats.count >= MAX_VISUAL_SCANS_PER_PAGE) {
+    return {
+      ok: true,
+      status: 200,
+      data: { action: "SKIPPED", reason: "max_scans_reached" },
+      error_code: null,
+      detail: null,
+      aborted: false,
+      timed_out: false,
+    };
+  }
+  const lastModeAt = stats.lastAtByMode[mode] || 0;
+  if (lastModeAt > 0 && now - lastModeAt < VISUAL_SCAN_COOLDOWN_MS) {
+    return {
+      ok: true,
+      status: 200,
+      data: { action: "SKIPPED", reason: "cooldown" },
+      error_code: null,
+      detail: null,
+      aborted: false,
+      timed_out: false,
+    };
+  }
+
+  const viewportWidth =
+    typeof message.viewportWidth === "number" &&
+    Number.isFinite(message.viewportWidth) &&
+    message.viewportWidth > 0
+      ? message.viewportWidth
+      : 0;
+  const viewportHeight =
+    typeof message.viewportHeight === "number" &&
+    Number.isFinite(message.viewportHeight) &&
+    message.viewportHeight > 0
+      ? message.viewportHeight
+      : 0;
+  const playerRect = normalizeClampedPlayerRect(
+    message.playerRect,
+    viewportWidth,
+    viewportHeight
+  );
+
+  if (mode === "video_burst" && (!playerRect || viewportWidth <= 0 || viewportHeight <= 0)) {
+    return {
+      ok: true,
+      status: 200,
+      data: { action: "SKIPPED", reason: "invalid_player_rect" },
+      error_code: null,
+      detail: null,
+      aborted: false,
+      timed_out: false,
+    };
+  }
+
+  // Cancel any prior scan on this tab and register the new one.
+  cancelVisualScan(effectiveTabId);
+  const scanState = {
+    abortToken: ++visualScanTokenSeq,
+    expectedUrl,
+    windowId,
+    cancelled: false,
+    abortController: new AbortController(),
+  };
+  activeVisualScans.set(effectiveTabId, scanState);
+  stats.count += 1;
+  stats.lastAtByMode[mode] = now;
+  visualScanStats.set(effectiveTabId, stats);
+
+  /** @type {string[]} */
+  const rawDataUrls = [];
+  /** @type {Uint8Array[]} */
+  let frames = [];
+  /** @type {Uint8Array | null} */
+  let batchBytes = null;
+
+  try {
+    const captureCount = mode === "video_burst" ? VISUAL_BURST_FRAMES : 1;
+
+    for (let i = 0; i < captureCount; i++) {
+      if (i > 0) {
+        const stillAlive = await sleepForScan(VISUAL_BURST_INTERVAL_MS, scanState);
+        if (!stillAlive) {
+          return {
+            ok: false,
+            status: 0,
+            data: null,
+            error_code: "SCAN_CANCELLED",
+            detail: "Visual scan cancelled due to tab/window change",
+            aborted: true,
+            timed_out: false,
+          };
+        }
+      }
+
+      // P2-W1: verify immediately BEFORE captureVisibleTab
+      const okBefore = await verifyActiveTabMatches(
+        effectiveTabId,
+        windowId,
+        expectedUrl,
+        scanState
+      );
+      if (!okBefore) {
+        return {
+          ok: false,
+          status: 0,
+          data: null,
+          error_code: "SCAN_CANCELLED",
+          detail: "Visual scan cancelled before capture",
+          aborted: true,
+          timed_out: false,
+        };
+      }
+
+      let dataUrl;
+      try {
+        dataUrl = await chrome.tabs.captureVisibleTab(windowId, {
+          format: "jpeg",
+          quality: VISUAL_CAPTURE_QUALITY,
+        });
+      } catch {
+        return {
+          ok: true,
+          status: 200,
+          data: { action: "SKIPPED", reason: "capture_failed" },
+          error_code: null,
+          detail: null,
+          aborted: false,
+          timed_out: false,
+        };
+      }
+
+      // P2-W1: verify immediately AFTER captureVisibleTab
+      const okAfter = await verifyActiveTabMatches(
+        effectiveTabId,
+        windowId,
+        expectedUrl,
+        scanState
+      );
+      if (!okAfter || !dataUrl) {
+        return {
+          ok: false,
+          status: 0,
+          data: null,
+          error_code: "SCAN_CANCELLED",
+          detail: "Visual scan cancelled after capture",
+          aborted: true,
+          timed_out: false,
+        };
+      }
+
+      rawDataUrls.push(dataUrl);
+    }
+
+    if (scanState.cancelled) {
+      return {
+        ok: false,
+        status: 0,
+        data: null,
+        error_code: "SCAN_CANCELLED",
+        detail: "Visual scan cancelled before encoding",
+        aborted: true,
+        timed_out: false,
+      };
+    }
+
+    const encodeWithQuality = async (quality) => {
+      if (mode === "static_tiles") {
+        return encodeStaticTiles(rawDataUrls[0], quality);
+      }
+      const burstFrames = [];
+      for (let i = 0; i < rawDataUrls.length; i++) {
+        burstFrames.push(
+          await encodePlayerRectCrop(
+            rawDataUrls[i],
+            playerRect,
+            viewportWidth,
+            viewportHeight,
+            quality
+          )
+        );
+      }
+      return burstFrames;
+    };
+
+    frames = await encodeWithQuality(VISUAL_JPEG_QUALITY);
+    batchBytes = packVisualBinaryBatch(frames);
+
+    if (batchBytes.byteLength > VISUAL_MAX_PAYLOAD_BYTES) {
+      clearFrameBuffers(frames);
+      batchBytes.fill(0);
+      batchBytes = null;
+      frames = await encodeWithQuality(VISUAL_JPEG_FALLBACK_QUALITY);
+      batchBytes = packVisualBinaryBatch(frames);
+    }
+
+    // MAJOR-4: if still over cap after fallback quality, zero buffer & skip fetch.
+    if (batchBytes.byteLength > VISUAL_MAX_PAYLOAD_BYTES) {
+      return {
+        ok: false,
+        status: 413,
+        data: null,
+        error_code: "PAYLOAD_TOO_LARGE",
+        detail: "Visual payload exceeded max size even after fallback compression",
+        aborted: false,
+        timed_out: false,
+      };
+    }
+
+    // Drop raw data URLs before network call.
+    rawDataUrls.length = 0;
+
+    if (scanState.cancelled) {
+      return {
+        ok: false,
+        status: 0,
+        data: null,
+        error_code: "SCAN_CANCELLED",
+        detail: "Visual scan cancelled before upload",
+        aborted: true,
+        timed_out: false,
+      };
+    }
+
+    const headers = {
+      "Content-Type": "application/octet-stream",
+      "X-ChildSafe-Meta": encodeVisualMetaHeader({ mode, score }),
+    };
+    if (settings.demoAccessCode) {
+      headers["X-Demo-Code"] = settings.demoAccessCode;
+    }
+
+    const fetchController = new AbortController();
+    let timedOut = false;
+    const onScanAbort = () => fetchController.abort("scan_cancelled");
+    scanState.abortController.signal.addEventListener("abort", onScanAbort, {
+      once: true,
+    });
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      fetchController.abort("timeout");
+    }, VISUAL_INFER_TIMEOUT_MS);
+
+    let res;
+    let payload = null;
+    try {
+      res = await fetch(`${settings.backendUrl}/api/v1/infer/visual-frame`, {
+        method: "POST",
+        headers,
+        body: batchBytes,
+        signal: fetchController.signal,
+        credentials: "omit",
+        cache: "no-store",
+        referrerPolicy: "no-referrer",
+      });
+      try {
+        payload = await res.json();
+      } catch {
+        payload = null;
+      }
+    } catch (err) {
+      if (scanState.cancelled) {
+        return {
+          ok: false,
+          status: 0,
+          data: null,
+          error_code: "SCAN_CANCELLED",
+          detail: "Visual scan cancelled during upload",
+          aborted: true,
+          timed_out: false,
+        };
+      }
+      if (timedOut) {
+        return {
+          ok: false,
+          status: 0,
+          data: null,
+          error_code: "CLIENT_TIMEOUT",
+          detail: `Visual inference timed out after ${VISUAL_INFER_TIMEOUT_MS} ms`,
+          aborted: false,
+          timed_out: true,
+        };
+      }
+      return {
+        ok: false,
+        status: 0,
+        data: null,
+        error_code: "NETWORK_ERROR",
+        detail: err instanceof Error ? err.message : "Network error",
+        aborted: false,
+        timed_out: false,
+      };
+    } finally {
+      clearTimeout(timeoutId);
+      scanState.abortController.signal.removeEventListener("abort", onScanAbort);
+      clearFrameBuffers(frames);
+      if (batchBytes) {
+        batchBytes.fill(0);
+        batchBytes = null;
+      }
+    }
+
+    if (!res.ok || !payload) {
+      return {
+        ok: false,
+        status: res ? res.status : 0,
+        data: payload,
+        error_code: res ? `HTTP_${res.status}` : "NETWORK_ERROR",
+        detail: "Visual frame inference failed",
+        aborted: false,
+        timed_out: false,
+      };
+    }
+
+    if (payload.action === "HARD_BLOCK") {
+      // BLOCKER-1: read real backend schema field tile_nsfw_probs (fallback to tile_scores).
+      const tileScores = Array.isArray(payload.tile_nsfw_probs)
+        ? payload.tile_nsfw_probs
+        : payload.tile_scores;
+
+      // P2-W5: only persist whole domain for 24h when high-confidence.
+      if (
+        shouldPersistVisualBlock({
+          score,
+          mode,
+          tileScores,
+          highConfidenceTiles: payload.high_confidence_tiles,
+        })
+      ) {
+        await persistVisualBlockedHost(hostname);
+      }
+
+      // BLOCKER-4: re-verify tab is still on expectedUrl & not cancelled before redirecting.
+      if (!scanState.cancelled) {
+        let stillSameTab = false;
+        try {
+          const latestTab = await chrome.tabs.get(effectiveTabId);
+          stillSameTab = Boolean(latestTab && latestTab.url === expectedUrl);
+        } catch {
+          stillSameTab = false;
+        }
+        if (!scanState.cancelled && stillSameTab) {
+          markTabBlocked(effectiveTabId);
+          await redirectTabToBlocked(effectiveTabId, hostname, "adult_visual");
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      status: res.status,
+      data: payload,
+      error_code: null,
+      detail: null,
+      aborted: false,
+      timed_out: false,
+    };
+  } finally {
+    rawDataUrls.length = 0;
+    clearFrameBuffers(frames);
+    if (batchBytes) {
+      batchBytes.fill(0);
+      batchBytes = null;
+    }
+    const current = activeVisualScans.get(effectiveTabId);
+    if (current && current.abortToken === scanState.abortToken) {
+      activeVisualScans.delete(effectiveTabId);
+    }
+  }
 }
 
 /**
@@ -799,6 +2051,29 @@ chrome.webNavigation.onCommitted.addListener((details) => {
     sendTabClosedReset(details.tabId);
   }
 
+  // Fast < 1 ms Layer 4 visual host cache check before any network call.
+  if (visualHostCacheHydrated) {
+    if (protectionEnabledMemory && visualLayer4EnabledMemory && isHostInVisualCache(hostname)) {
+      markTabBlocked(details.tabId);
+      redirectTabToBlocked(details.tabId, hostname, "adult_visual").catch(() => {});
+      return;
+    }
+  } else if (visualHostCacheReady) {
+    visualHostCacheReady
+      .then(() => {
+        if (
+          protectionEnabledMemory &&
+          visualLayer4EnabledMemory &&
+          isHostInVisualCache(hostname)
+        ) {
+          markTabBlocked(details.tabId);
+          return redirectTabToBlocked(details.tabId, hostname, "adult_visual");
+        }
+        return undefined;
+      })
+      .catch(() => {});
+  }
+
   // Layer 2: skip IP literals, .local, .internal, invalid RFC-1035 hostnames.
   if (isSkippableHostname(hostname)) return;
 
@@ -823,17 +2098,58 @@ if (chrome.webNavigation && chrome.webNavigation.onCreatedNavigationTarget) {
   });
 }
 
+if (chrome.tabs && chrome.tabs.onActivated) {
+  chrome.tabs.onActivated.addListener((activeInfo) => {
+    const activatedId =
+      activeInfo && typeof activeInfo.tabId === "number"
+        ? activeInfo.tabId
+        : undefined;
+    cancelAllVisualScans(activatedId);
+  });
+}
+
+if (chrome.tabs && chrome.tabs.onUpdated) {
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    if (
+      changeInfo &&
+      (typeof changeInfo.url === "string" || changeInfo.status === "loading")
+    ) {
+      cancelVisualScan(tabId);
+    }
+  });
+}
+
+if (chrome.windows && chrome.windows.onFocusChanged) {
+  chrome.windows.onFocusChanged.addListener((windowId) => {
+    for (const [tabId, scanState] of activeVisualScans.entries()) {
+      if (
+        windowId === chrome.windows.WINDOW_ID_NONE ||
+        scanState.windowId !== windowId
+      ) {
+        cancelScanState(tabId, scanState);
+      }
+    }
+  });
+}
+
 chrome.tabs.onRemoved.addListener((tabId) => {
+  cancelVisualScan(tabId);
+  visualScanStats.delete(tabId);
   sendTabClosedReset(tabId);
   abortTabRequests(tabId);
   tabSessionIds.delete(tabId);
   recentlyBlockedTabs.delete(tabId);
 });
 
-// Keep static DNR ruleset aligned with protectionEnabled across SW init and changes.
+// Keep static DNR ruleset & in-memory toggle flags aligned across SW init and changes.
 getSettings()
-  .then((settings) => syncDnrRuleset(settings.protectionEnabled))
+  .then((settings) => {
+    protectionEnabledMemory = settings.protectionEnabled;
+    visualLayer4EnabledMemory = settings.visualLayer4Enabled;
+    return syncDnrRuleset(settings.protectionEnabled);
+  })
   .catch(() => {});
+visualHostCacheReady = syncVisualHostCacheFromStorage().catch(() => {});
 
 if (chrome.runtime.onStartup) {
   chrome.runtime.onStartup.addListener(() => {
@@ -853,8 +2169,23 @@ if (chrome.runtime.onInstalled) {
 
 if (chrome.storage && chrome.storage.onChanged) {
   chrome.storage.onChanged.addListener((changes, areaName) => {
-    if (areaName !== "local" || !changes.protectionEnabled) return;
-    syncDnrRuleset(changes.protectionEnabled.newValue !== false).catch(() => {});
+    if (areaName !== "local") return;
+    if (changes.protectionEnabled) {
+      protectionEnabledMemory = changes.protectionEnabled.newValue !== false;
+      syncDnrRuleset(protectionEnabledMemory).catch(() => {});
+    }
+    if (changes.visualLayer4Enabled) {
+      visualLayer4EnabledMemory = changes.visualLayer4Enabled.newValue !== false;
+    }
+    if (changes[VISUAL_HOST_CACHE_KEY]) {
+      const newVal = changes[VISUAL_HOST_CACHE_KEY].newValue;
+      if (!newVal || typeof newVal !== "object") {
+        visualHostCacheMemory = Object.create(null);
+        visualHostCacheHydrated = true;
+      } else {
+        visualHostCacheReady = syncVisualHostCacheFromStorage().catch(() => {});
+      }
+    }
   });
 }
 
@@ -1168,6 +2499,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         };
       }
 
+      case "ESCALATE_VISUAL_SCAN": {
+        return handleEscalateVisualScan(
+          message,
+          sender,
+          sender.tab && typeof sender.tab.id === "number" ? sender.tab.id : undefined
+        );
+      }
+
       default:
         return {
           ok: false,
@@ -1195,3 +2534,33 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   return true;
 });
+
+globalThis.__ChildSafeBackgroundTest = {
+  VISUAL_HOST_CACHE_KEY,
+  VISUAL_HOST_CACHE_TTL_MS,
+  VISUAL_HOST_CACHE_MAX_ENTRIES,
+  VISUAL_SCAN_COOLDOWN_MS,
+  MAX_VISUAL_SCANS_PER_PAGE,
+  VISUAL_BURST_FRAMES,
+  VISUAL_BURST_INTERVAL_MS,
+  VISUAL_MAX_PAYLOAD_BYTES,
+  encodeVisualMetaHeader,
+  clampVisualScore,
+  packVisualBinaryBatch,
+  clearFrameBuffers,
+  shouldPersistVisualBlock,
+  persistVisualBlockedHost,
+  syncVisualHostCacheFromStorage,
+  isHostInVisualCache,
+  isPrivateOrLocalHostBg,
+  isSafeHostBg,
+  hasSensitivePathSegmentBg,
+  isSensitiveUrlForCaptureBg,
+  normalizeClampedPlayerRect,
+  encodePlayerRectCrop,
+  handleEscalateVisualScan,
+  cancelVisualScan,
+  cancelAllVisualScans,
+  activeVisualScans,
+  visualScanStats,
+};
