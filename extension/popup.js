@@ -503,7 +503,7 @@
         );
         tabCaptureBtn.textContent = isActiveOnCurrentTab
           ? "Dừng quét AV tab này"
-          : "Bật quét AV toàn diện (Beta)";
+          : "Bật quét AV toàn diện";
         if (tabCaptureStatus) {
           if (isActiveOnCurrentTab) {
             tabCaptureStatus.textContent = "Đang quét AV toàn diện trên tab này.";
@@ -526,7 +526,7 @@
             const resp = await sendRuntimeMsg({ type: "STOP_TAB_CAPTURE" });
             if (resp && resp.ok) {
               isActiveOnCurrentTab = false;
-              tabCaptureBtn.textContent = "Bật quét AV toàn diện (Beta)";
+              tabCaptureBtn.textContent = "Bật quét AV toàn diện";
               if (tabCaptureStatus) tabCaptureStatus.textContent = "Đã dừng quét AV tab này.";
             } else if (tabCaptureStatus) {
               tabCaptureStatus.textContent =
@@ -545,7 +545,7 @@
               }
             } else {
               isActiveOnCurrentTab = false;
-              tabCaptureBtn.textContent = "Bật quét AV toàn diện (Beta)";
+              tabCaptureBtn.textContent = "Bật quét AV toàn diện";
               if (tabCaptureStatus) {
                 tabCaptureStatus.textContent =
                   (resp && resp.detail) ||
@@ -555,50 +555,6 @@
           }
         } finally {
           tabCaptureBtn.disabled = false;
-        }
-      });
-    }
-
-    let lastDiagJson = "";
-    if (diagnoseBtn && diagOutput) {
-      diagnoseBtn.addEventListener("click", () => {
-        if (!globalThis.chrome || !chrome.runtime || !chrome.runtime.sendMessage) {
-          diagOutput.style.display = "block";
-          diagOutput.textContent = "Chrome runtime không khả dụng.";
-          return;
-        }
-        diagnoseBtn.disabled = true;
-        diagOutput.style.display = "block";
-        diagOutput.textContent = "Đang thu thập chẩn đoán...";
-        try {
-          chrome.runtime.sendMessage({ type: "GET_TAB_DIAGNOSTIC" }, (resp) => {
-            diagnoseBtn.disabled = false;
-            if (chrome.runtime && chrome.runtime.lastError) {
-              diagOutput.textContent = `Lỗi: ${chrome.runtime.lastError.message}`;
-              return;
-            }
-            const payload = resp && resp.data ? resp.data : resp;
-            lastDiagJson = JSON.stringify(payload || {}, null, 2);
-            diagOutput.textContent = lastDiagJson;
-            if (copyDiagBtn) copyDiagBtn.style.display = "inline-block";
-          });
-        } catch (err) {
-          diagnoseBtn.disabled = false;
-          diagOutput.textContent = `Lỗi: ${err && err.message ? err.message : String(err)}`;
-        }
-      });
-    }
-
-    if (copyDiagBtn) {
-      copyDiagBtn.addEventListener("click", async () => {
-        if (!lastDiagJson) return;
-        try {
-          if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-            await navigator.clipboard.writeText(lastDiagJson);
-            if (cacheFeedback) cacheFeedback.textContent = "Đã copy JSON chẩn đoán.";
-          }
-        } catch (_) {
-          if (cacheFeedback) cacheFeedback.textContent = "Không thể copy JSON.";
         }
       });
     }

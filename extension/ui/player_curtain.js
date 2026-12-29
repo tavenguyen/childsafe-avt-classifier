@@ -30,8 +30,67 @@
     }
   }
 
+  const savedIframeSrcs = new WeakMap();
+  const neutralizedIframes = new Set();
+
+  function neutralizeIframe(iframeEl) {
+    if (!iframeEl || typeof iframeEl.tagName !== "string") return;
+    if (iframeEl.tagName.toLowerCase() !== "iframe") return;
+    try {
+      const currentSrc =
+        typeof iframeEl.getAttribute === "function"
+          ? iframeEl.getAttribute("src")
+          : iframeEl.src;
+      if (currentSrc && currentSrc !== "about:blank" && !savedIframeSrcs.has(iframeEl)) {
+        savedIframeSrcs.set(iframeEl, currentSrc);
+      }
+      if (typeof iframeEl.setAttribute === "function") {
+        iframeEl.setAttribute("src", "about:blank");
+      } else {
+        iframeEl.src = "about:blank";
+      }
+      if (iframeEl.style) {
+        iframeEl.style.pointerEvents = "none";
+      }
+      neutralizedIframes.add(iframeEl);
+    } catch (_err) {
+      // Ignore iframe neutralization errors.
+    }
+  }
+
+  function restoreNeutralizedIframes() {
+    for (const iframeEl of neutralizedIframes) {
+      try {
+        const origSrc = savedIframeSrcs.get(iframeEl);
+        if (origSrc) {
+          if (typeof iframeEl.setAttribute === "function") {
+            iframeEl.setAttribute("src", origSrc);
+          } else {
+            iframeEl.src = origSrc;
+          }
+          savedIframeSrcs.delete(iframeEl);
+        }
+        if (iframeEl.style && iframeEl.style.pointerEvents === "none") {
+          iframeEl.style.pointerEvents = "";
+        }
+      } catch (_err) {
+        // Ignore iframe restore errors.
+      }
+    }
+    neutralizedIframes.clear();
+  }
+
   function pauseAndMuteTopFrameVideos(targetEl, pauseAll = false) {
     try {
+      const isIframeTarget = Boolean(
+        targetEl &&
+          typeof targetEl.tagName === "string" &&
+          targetEl.tagName.toLowerCase() === "iframe"
+      );
+      if (isIframeTarget) {
+        neutralizeIframe(targetEl);
+        if (!pauseAll) return;
+      }
       const isVideoTarget = Boolean(
         targetEl &&
           typeof targetEl.tagName === "string" &&
@@ -56,6 +115,12 @@
             v.muted = true;
           } catch (_err) {
             // Ignore video pause errors.
+          }
+        }
+        if (pauseAll) {
+          const iframes = document.querySelectorAll("iframe");
+          for (let i = 0; i < iframes.length; i++) {
+            neutralizeIframe(iframes[i]);
           }
         }
       }
@@ -120,6 +185,7 @@
 
   function hidePlayerCurtain() {
     detachTracking();
+    restoreNeutralizedIframes();
     if (activeHost) {
       try {
         if (typeof activeHost.remove === "function") {

@@ -196,11 +196,11 @@
     >
     <div id="url-error" class="error" role="alert"></div>
 
-    <label for="access-code" style="margin-top: 8px;">Mã truy cập Demo (tùy chọn)</label>
+    <label for="access-code" style="margin-top: 8px;">Mã truy cập (tùy chọn)</label>
     <input
       id="access-code"
       type="password"
-      placeholder="DEMO_ACCESS_CODE"
+      placeholder="ACCESS_CODE"
       autocomplete="off"
     >
 
@@ -230,11 +230,6 @@
     </div>
 
     <div class="toggle-row">
-      <label for="toggle-demo-hud" class="toggle-label">Demo HUD</label>
-      <input id="toggle-demo-hud" type="checkbox" class="switch">
-    </div>
-
-    <div class="toggle-row">
       <label for="beep-mode" class="toggle-label">Chế độ Beep</label>
       <select id="beep-mode" style="width: auto; min-width: 150px;">
         <option value="beep">Tiếng Bíp (Censor Beep)</option>
@@ -248,7 +243,7 @@
     <div id="test-beep-status" class="status-line" style="color: #94a3b8; margin-top: 4px; min-height: 14px;"></div>
 
     <div class="btn-row" style="margin-top: 10px;">
-      <button id="btn-tab-capture" type="button" class="btn-secondary">Bật quét AV toàn diện (Beta)</button>
+      <button id="btn-tab-capture" type="button" class="btn-secondary">Bật quét AV toàn diện</button>
     </div>
     <div class="status-line" style="margin-top: 4px; min-height: 14px;">
       <span id="tab-capture-status" style="color: #94a3b8;"></span>
@@ -258,12 +253,6 @@
       <button id="btn-clear-safe-cache" type="button" class="btn-secondary">Xóa cache an toàn &amp; web chặn</button>
     </div>
     <div id="cache-feedback" class="feedback"></div>
-
-    <div class="btn-row" style="margin-top: 8px;">
-      <button id="btn-diagnose-tab" type="button" class="btn-secondary">Soi chẩn đoán trang này</button>
-      <button id="btn-copy-diag" type="button" class="btn-secondary" style="flex: 0 0 auto; display: none;">Copy JSON</button>
-    </div>
-    <pre id="diag-output" class="diag-pre" style="display: none;"></pre>
   </section>
 
   <script src="popup.js"></script>

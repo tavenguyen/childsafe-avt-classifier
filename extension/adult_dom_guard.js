@@ -1389,6 +1389,7 @@
             lastDiagState.curtainActive = true;
             stopPlayerWatchTimer();
             removePrepaintBlur(document);
+            sendMuteCurrentTab(reason || "adult_visual");
             return true;
           }
         }
