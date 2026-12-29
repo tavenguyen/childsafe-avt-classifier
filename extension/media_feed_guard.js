@@ -1,0 +1,1216 @@
+/**
+ * ChildSafe AVT Guard — Universal Per-Media Scroll Guard (Phase E2)
+ *
+ * Automatically detects UGC/forum/media-feed pages (zero hardcoded adult domains),
+ * watches large post <img> and <video>/<iframe> elements via IntersectionObserver,
+ * batches viewport-settled images to ESCALATE_MEDIA_BATCH, and applies per-item
+ * blur/badge or player curtain based on tile_nsfw_probs.
+ *
+ * Security invariants:
+ * - Zero innerHTML (textContent only).
+ * - Never runs on private/sensitive pages (email, chat, banking, LAN, /login, /inbox).
+ * - Re-checks visible sensitive inputs right before sending every batch (PE-W3).
+ */
+(() => {
+  "use strict";
+
+  const core =
+    typeof globalThis !== "undefined" && globalThis.ChildSafeGuardCore
+      ? globalThis.ChildSafeGuardCore
+      : null;
+
+  const STYLE_ID = "childsafe-media-guard-style";
+  const PENDING_BLUR_CLASS = "childsafe-media-pending-blur";
+  const NSFW_BLUR_CLASS = "childsafe-media-nsfw-blur";
+  const BADGE_CLASS = "childsafe-media-badge";
+  const BADGE_ATTR = "data-childsafe-media-badge";
+  const BADGE_TEXT = "ChildSafe đã che ảnh nhạy cảm (18+)";
+
+  const IO_ROOT_MARGIN = "300px";
+  const PENDING_FAILSAFE_MS = 2200;
+  const DWELL_MS = 180;
+  const MUTATION_DEBOUNCE_MS = 200;
+  const BATCH_MAX_SIZE = 5;
+  const BATCH_MIN_INTERVAL_MS = 1200;
+
+  const MIN_IMG_WIDTH = 150;
+  const MIN_IMG_HEIGHT = 100;
+  const MIN_VIDEO_WIDTH = 200;
+  const MIN_VIDEO_HEIGHT = 140;
+
+  const NSFW_THRESHOLD_DEFAULT = 0.88;
+  const NSFW_THRESHOLD_SUSPICIOUS = 0.75;
+  const UNBLUR_THRESHOLD = 0.55;
+  const ESCALATE_NSFW_COUNT = 3;
+
+  const UGC_URL_MARKERS = [
+    "/threads/",
+    "/thread/",
+    "/forum",
+    "/topic/",
+    "/topics/",
+    "/r/",
+    "/comments/",
+    "/diendan",
+  ];
+  const FORUM_GENERATOR_RE = /(?:discourse|vbulletin|phpbb|flarum|xenforo)/i;
+  const EXCLUDED_ANCESTOR_SELECTOR =
+    'header, nav, footer, .avatar, [class*="avatar"], [class*="emoji"], [class*="smilie"]';
+  const EXCLUDED_CLASS_RE = /(?:avatar|emoji|smilie)/i;
+  const EXCLUDED_TAGS = new Set(["HEADER", "NAV", "FOOTER"]);
+
+  const PRIVATE_MEDIA_HOST_DENYLIST = new Set([
+    "mail.google.com",
+    "accounts.google.com",
+    "docs.google.com",
+    "drive.google.com",
+    "outlook.live.com",
+    "outlook.office.com",
+    "outlook.office365.com",
+    "login.microsoftonline.com",
+    "messenger.com",
+    "zalo.me",
+    "chat.zalo.me",
+    "discord.com",
+    "web.whatsapp.com",
+    "web.telegram.org",
+    "slack.com",
+    "teams.microsoft.com",
+    "appleid.apple.com",
+    "icloud.com",
+    "vietcombank.com.vn",
+    "techcombank.com.vn",
+    "mbbank.com.vn",
+    "bidv.com.vn",
+    "acb.com.vn",
+    "tpb.vn",
+    "vpbank.com.vn",
+    "agribank.com.vn",
+    "momo.vn",
+    "zalopay.vn",
+    "vnpay.vn",
+    "paypal.com",
+    "stripe.com",
+  ]);
+
+  const GENERAL_COMMUNITY_HOSTS = new Set([
+    "reddit.com",
+    "facebook.com",
+    "x.com",
+    "twitter.com",
+    "voz.vn",
+    "tinhte.vn",
+    "webtretho.com",
+    "spiderum.com",
+    "threads.net",
+    "instagram.com",
+  ]);
+
+  function normalizeHostname(rawHost) {
+    if (core && typeof core.normalizeHostname === "function") {
+      return core.normalizeHostname(rawHost);
+    }
+    return String(rawHost || "")
+      .trim()
+      .toLowerCase()
+      .replace(/\.+$/, "");
+  }
+
+  function isHostInSet(rawHostname, hostSet) {
+    const hostname = normalizeHostname(rawHostname);
+    if (!hostname) return false;
+    if (hostSet.has(hostname)) return true;
+    for (const allowed of hostSet) {
+      if (hostname.endsWith("." + allowed)) return true;
+    }
+    return false;
+  }
+
+  function isSafeHost(rawHostname) {
+    if (core && typeof core.isSafeHost === "function") {
+      return core.isSafeHost(rawHostname);
+    }
+    return false;
+  }
+
+  function isCommunityOrSafeHost(rawHostname) {
+    return (
+      isHostInSet(rawHostname, GENERAL_COMMUNITY_HOSTS) ||
+      isSafeHost(rawHostname)
+    );
+  }
+
+  function isPrivateOrLocalHost(rawHostname) {
+    if (core && typeof core.isPrivateOrLocalHost === "function") {
+      return core.isPrivateOrLocalHost(rawHostname);
+    }
+    const hostname = normalizeHostname(rawHostname);
+    if (!hostname) return true;
+    return (
+      hostname === "localhost" ||
+      hostname.endsWith(".localhost") ||
+      hostname === "127.0.0.1" ||
+      hostname.endsWith(".local") ||
+      hostname.endsWith(".internal") ||
+      hostname.endsWith(".lan") ||
+      hostname.includes(":") ||
+      !hostname.includes(".") ||
+      /^192\.168\./.test(hostname) ||
+      /^10\./.test(hostname) ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(hostname)
+    );
+  }
+
+  function hasVisibleSensitiveInputs(doc, win) {
+    if (!doc) return false;
+    if (core && typeof core.findVisibleSensitiveInputs === "function") {
+      return core.findVisibleSensitiveInputs(doc, win).hasVisible;
+    }
+    if (typeof doc.querySelector === "function") {
+      return Boolean(doc.querySelector('input[type="password" i]'));
+    }
+    return false;
+  }
+
+  function isAllowedMediaFeedUrl(rawHostname, rawPathname, options) {
+    const opts = options && typeof options === "object" ? options : {};
+    const protocolRaw =
+      typeof opts.protocol === "string"
+        ? opts.protocol
+        : typeof window !== "undefined" &&
+            window.location &&
+            typeof window.location.protocol === "string"
+          ? window.location.protocol
+          : "https:";
+    const protocol = protocolRaw.toLowerCase();
+    if (protocol !== "http:" && protocol !== "https:") return false;
+
+    const hostname = normalizeHostname(rawHostname);
+    if (!hostname) return false;
+    if (isPrivateOrLocalHost(hostname)) return false;
+    if (isHostInSet(hostname, PRIVATE_MEDIA_HOST_DENYLIST)) return false;
+
+    const hash =
+      typeof opts.hash === "string"
+        ? opts.hash
+        : typeof window !== "undefined" &&
+            window.location &&
+            typeof window.location.hash === "string"
+          ? window.location.hash
+          : "";
+    if (
+      core &&
+      typeof core.hasSensitivePathSegment === "function" &&
+      core.hasSensitivePathSegment(rawPathname, hash)
+    ) {
+      return false;
+    }
+
+    const doc =
+      opts.doc !== undefined
+        ? opts.doc
+        : typeof document !== "undefined"
+          ? document
+          : null;
+    const win =
+      opts.win !== undefined
+        ? opts.win
+        : typeof window !== "undefined"
+          ? window
+          : null;
+    if (hasVisibleSensitiveInputs(doc, win)) return false;
+
+    if (isHostInSet(hostname, GENERAL_COMMUNITY_HOSTS)) {
+      return true;
+    }
+
+    if (core && typeof core.isSensitivePageForCapture === "function") {
+      if (
+        core.isSensitivePageForCapture(hostname, rawPathname, {
+          protocol,
+          hash,
+          doc: null,
+        })
+      ) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  function isUgcMediaFeedPage(doc, url) {
+    let urlStr = "";
+    if (typeof url === "string") {
+      urlStr = url;
+    } else if (url && typeof url.href === "string") {
+      urlStr = url.href;
+    } else if (url && typeof url.pathname === "string") {
+      urlStr = url.pathname;
+    }
+
+    if (urlStr) {
+      let pathname = urlStr.toLowerCase();
+      try {
+        pathname = new URL(urlStr).pathname.toLowerCase();
+      } catch (_err) {
+        pathname = urlStr.split("?")[0].split("#")[0].toLowerCase();
+      }
+      for (let i = 0; i < UGC_URL_MARKERS.length; i++) {
+        if (pathname.includes(UGC_URL_MARKERS[i])) {
+          return true;
+        }
+      }
+    }
+
+    if (!doc) return false;
+
+    if (typeof doc.querySelector === "function") {
+      try {
+        if (doc.querySelector('html[data-app="public"]')) return true;
+        if (doc.querySelector(".p-body, .message-body")) return true;
+        const genMeta = doc.querySelector('meta[name="generator"]');
+        if (
+          genMeta &&
+          typeof genMeta.getAttribute === "function" &&
+          FORUM_GENERATOR_RE.test(String(genMeta.getAttribute("content") || ""))
+        ) {
+          return true;
+        }
+      } catch (_err) {
+        // Ignore invalid selector in minimal mocks.
+      }
+    }
+
+    if (typeof doc.querySelectorAll === "function") {
+      try {
+        const postBlocks = doc.querySelectorAll(
+          '.message-body, article, [data-testid="comment"], [class*="post"]'
+        );
+        if (postBlocks && postBlocks.length >= 3) {
+          return true;
+        }
+      } catch (_err) {
+        // Ignore invalid selector in minimal mocks.
+      }
+    }
+
+    return false;
+  }
+
+  function getElementDimensions(el) {
+    if (!el || typeof el !== "object") return { width: 0, height: 0 };
+    if (typeof el.getBoundingClientRect === "function") {
+      try {
+        const rect = el.getBoundingClientRect();
+        if (
+          rect &&
+          typeof rect.width === "number" &&
+          typeof rect.height === "number"
+        ) {
+          return { width: rect.width, height: rect.height };
+        }
+      } catch (_err) {
+        // Fall through to attribute/natural sizes.
+      }
+    }
+    const nw = typeof el.naturalWidth === "number" ? el.naturalWidth : 0;
+    const nh = typeof el.naturalHeight === "number" ? el.naturalHeight : 0;
+    if (nw > 0 || nh > 0) {
+      return { width: nw, height: nh };
+    }
+    const w = typeof el.width === "number" ? el.width : 0;
+    const h = typeof el.height === "number" ? el.height : 0;
+    return { width: w, height: h };
+  }
+
+  function hasExcludedAncestor(el) {
+    if (!el || typeof el !== "object") return true;
+    if (typeof el.closest === "function") {
+      try {
+        if (el.closest(EXCLUDED_ANCESTOR_SELECTOR)) return true;
+      } catch (_err) {
+        // Fall through to manual walk.
+      }
+    }
+    let cur = el;
+    let depth = 0;
+    while (cur && depth < 32) {
+      const tag =
+        typeof cur.tagName === "string" ? cur.tagName.toUpperCase() : "";
+      if (EXCLUDED_TAGS.has(tag)) return true;
+      const cls =
+        typeof cur.className === "string"
+          ? cur.className
+          : cur.classList && typeof cur.classList.toString === "function"
+            ? cur.classList.toString()
+            : "";
+      if (cls && EXCLUDED_CLASS_RE.test(cls)) return true;
+      cur = cur.parentElement || cur.parentNode || null;
+      depth++;
+    }
+    return false;
+  }
+
+  function getImageUrl(el) {
+    if (!el || typeof el !== "object") return "";
+    const raw = String(
+      el.currentSrc ||
+        el.src ||
+        (typeof el.getAttribute === "function" &&
+          (el.getAttribute("data-src") || el.getAttribute("src"))) ||
+        ""
+    ).trim();
+    if (!/^https?:\/\//i.test(raw)) return "";
+    return raw;
+  }
+
+  function isEligibleMediaImage(el) {
+    if (!el || typeof el !== "object") return false;
+    const tag = typeof el.tagName === "string" ? el.tagName.toUpperCase() : "";
+    if (tag && tag !== "IMG") return false;
+    if (hasExcludedAncestor(el)) return false;
+    const { width, height } = getElementDimensions(el);
+    if (width < MIN_IMG_WIDTH || height < MIN_IMG_HEIGHT) return false;
+    const url = getImageUrl(el);
+    if (!url) return false;
+    return true;
+  }
+
+  function ensureStyleInjected(doc) {
+    if (!doc || typeof doc.getElementById !== "function") return;
+    if (doc.getElementById(STYLE_ID)) return;
+    if (typeof doc.createElement !== "function") return;
+    const parent = doc.head || doc.documentElement;
+    if (!parent || typeof parent.appendChild !== "function") return;
+    try {
+      const style = doc.createElement("style");
+      style.id = STYLE_ID;
+      style.textContent = [
+        `.${PENDING_BLUR_CLASS} { filter: blur(28px) !important; transition: filter 150ms ease !important; }`,
+        `.${NSFW_BLUR_CLASS} { filter: blur(28px) !important; transition: filter 150ms ease !important; }`,
+        `.${BADGE_CLASS} { display: inline-block; width: max-content; max-width: 100%; white-space: nowrap; margin: 4px 0; padding: 3px 9px; border-radius: 6px; background: rgba(15, 23, 42, 0.92); color: #fde68a; font-size: 11px; font-weight: 600; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; line-height: 1.4; z-index: 2147483000; }`,
+      ].join("\n");
+      parent.appendChild(style);
+    } catch (_err) {
+      // Ignore style injection errors.
+    }
+  }
+
+  function attachNsfwBadge(el, doc) {
+    if (!el || !doc || typeof doc.createElement !== "function") return;
+    const parent = el.parentNode;
+    if (!parent || typeof parent.insertBefore !== "function") return;
+    const prev = el.previousElementSibling;
+    if (
+      prev &&
+      typeof prev.getAttribute === "function" &&
+      prev.getAttribute(BADGE_ATTR) === "1"
+    ) {
+      return;
+    }
+    const badge = doc.createElement("div");
+    badge.className = BADGE_CLASS;
+    if (typeof badge.setAttribute === "function") {
+      badge.setAttribute(BADGE_ATTR, "1");
+    }
+    badge.textContent = BADGE_TEXT;
+    parent.insertBefore(badge, el);
+  }
+
+  function removeAllMediaBlurs(doc) {
+    if (!doc || typeof doc.querySelectorAll !== "function") return;
+    const pending = doc.querySelectorAll(`.${PENDING_BLUR_CLASS}`);
+    for (let i = 0; i < pending.length; i++) {
+      if (pending[i] && pending[i].classList) {
+        pending[i].classList.remove(PENDING_BLUR_CLASS);
+      }
+    }
+    const blocked = doc.querySelectorAll(`.${NSFW_BLUR_CLASS}`);
+    for (let i = 0; i < blocked.length; i++) {
+      if (blocked[i] && blocked[i].classList) {
+        blocked[i].classList.remove(NSFW_BLUR_CLASS);
+      }
+    }
+    const badges = doc.querySelectorAll(`[${BADGE_ATTR}="1"]`);
+    for (let i = 0; i < badges.length; i++) {
+      const b = badges[i];
+      if (b && b.parentNode && typeof b.parentNode.removeChild === "function") {
+        b.parentNode.removeChild(b);
+      }
+    }
+  }
+
+  function applyMediaBatchVerdicts(items, results, options) {
+    const opts = options && typeof options === "object" ? options : {};
+    const doc =
+      opts.doc !== undefined
+        ? opts.doc
+        : typeof document !== "undefined"
+          ? document
+          : null;
+    const hostname = normalizeHostname(opts.hostname || "");
+    const forumSuspicion = Boolean(opts.forumSuspicion);
+    const score = typeof opts.score === "number" ? opts.score : 0;
+    const blockedUrlSet = opts.blockedUrlSet || new Set();
+    const threshold =
+      forumSuspicion || score >= 1
+        ? NSFW_THRESHOLD_SUSPICIOUS
+        : NSFW_THRESHOLD_DEFAULT;
+
+    const probById = new Map();
+    if (Array.isArray(results)) {
+      for (let i = 0; i < results.length; i++) {
+        const r = results[i];
+        if (!r || typeof r !== "object") continue;
+        if (r.id !== undefined && r.id !== null) {
+          probById.set(r.id, r.prob);
+        }
+      }
+    }
+
+    let newlyBlocked = 0;
+    let unblurred = 0;
+
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (!item || !item.el) continue;
+      const el = item.el;
+      const prob = probById.get(item.id);
+
+      if (el.classList) {
+        el.classList.remove(PENDING_BLUR_CLASS);
+      }
+
+      if (
+        typeof prob === "number" &&
+        Number.isFinite(prob) &&
+        prob >= threshold
+      ) {
+        ensureStyleInjected(doc);
+        if (el.classList && !el.classList.contains(NSFW_BLUR_CLASS)) {
+          el.classList.add(NSFW_BLUR_CLASS);
+        }
+        attachNsfwBadge(el, doc);
+        const key = String(item.url || item.id);
+        if (!blockedUrlSet.has(key)) {
+          blockedUrlSet.add(key);
+          newlyBlocked += 1;
+        }
+      } else {
+        unblurred += 1;
+      }
+    }
+
+    let escalated = false;
+    if (
+      hostname &&
+      !isCommunityOrSafeHost(hostname) &&
+      blockedUrlSet.size >= ESCALATE_NSFW_COUNT
+    ) {
+      escalated = true;
+      if (typeof opts.onEscalate === "function") {
+        opts.onEscalate({
+          type: "BLOCK_ADULT_PAGE",
+          domain: hostname,
+          category: "adult_visual",
+          score: blockedUrlSet.size,
+        });
+      }
+    }
+
+    return {
+      threshold,
+      newlyBlocked,
+      unblurred,
+      totalBlocked: blockedUrlSet.size,
+      escalated,
+    };
+  }
+
+  function isTopFrame() {
+    if (typeof window === "undefined") return true;
+    try {
+      return window.top === window.self;
+    } catch (_err) {
+      return false;
+    }
+  }
+
+  function clampRect(rect, vw, vh) {
+    if (!rect || typeof rect.width !== "number" || typeof rect.height !== "number") {
+      return null;
+    }
+    const left = Math.max(0, Math.round(rect.left || 0));
+    const top = Math.max(0, Math.round(rect.top || 0));
+    const right = Math.min(vw, Math.round((rect.left || 0) + rect.width));
+    const bottom = Math.min(vh, Math.round((rect.top || 0) + rect.height));
+    const width = right - left;
+    const height = bottom - top;
+    if (width <= 0 || height <= 0) return null;
+    return { x: left, y: top, width, height };
+  }
+
+  function sendBlockAdultPage(hostname, count) {
+    if (
+      typeof chrome === "undefined" ||
+      !chrome.runtime ||
+      typeof chrome.runtime.sendMessage !== "function"
+    ) {
+      return;
+    }
+    try {
+      chrome.runtime.sendMessage(
+        {
+          type: "BLOCK_ADULT_PAGE",
+          domain: hostname,
+          category: "adult_visual",
+          score: count,
+        },
+        () => {
+          void (chrome.runtime && chrome.runtime.lastError);
+        }
+      );
+    } catch (_err) {
+      // Ignore messaging failures.
+    }
+  }
+
+  function bootstrap() {
+    if (!isTopFrame()) return;
+    if (typeof window === "undefined" || !window.location) return;
+    if (typeof document === "undefined") return;
+
+    const hostname = normalizeHostname(window.location.hostname);
+    const pathname = String(window.location.pathname || "/");
+    const allowed = isAllowedMediaFeedUrl(hostname, pathname, {
+      protocol: window.location.protocol,
+      hash: window.location.hash,
+      doc: document,
+      win: window,
+    });
+
+    const state = {
+      enabled: true,
+      active: false,
+      isUgcFeed: isUgcMediaFeedPage(document, window.location.href),
+      forumSuspicion: false,
+      score: 0,
+      scannedImages: 0,
+      blockedImages: 0,
+      blockedVideos: 0,
+      escalated: false,
+    };
+
+    const registerDiagListener = () => {
+      if (
+        typeof chrome === "undefined" ||
+        !chrome.runtime ||
+        !chrome.runtime.onMessage ||
+        typeof chrome.runtime.onMessage.addListener !== "function"
+      ) {
+        return;
+      }
+      try {
+        chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+          if (!sender || sender.id !== chrome.runtime.id || sender.tab) return;
+          if (msg && msg.type === "GET_TAB_DIAGNOSTIC") {
+            if (msg.target !== "media") return false;
+            if (typeof sendResponse === "function") {
+              sendResponse({
+                media: {
+                  active: state.active,
+                  isUgcFeed: state.isUgcFeed,
+                  forumSuspicion: state.forumSuspicion,
+                  scannedImages: state.scannedImages,
+                  blockedImages: state.blockedImages,
+                  blockedVideos: state.blockedVideos,
+                },
+              });
+            }
+          }
+        });
+      } catch (_err) {
+        // Ignore listener errors.
+      }
+    };
+
+    registerDiagListener();
+    if (!allowed) return;
+
+    const blockedUrlSet = new Set();
+    let observedEls = new WeakSet();
+    let scoredEls = new WeakSet();
+    const activeItemEls = new Map();
+    const queuedIds = new Set();
+    const pendingTimers = new Map();
+    const dwellTimers = new Map();
+    const queue = [];
+    let itemSeq = 0;
+    let lastBatchSentAt = 0;
+    let batchFlushTimer = null;
+    let mutationDebounceTimer = null;
+    let imgObserver = null;
+    let videoObserver = null;
+    let domObserver = null;
+
+    const registerRuntimeMessageListener = () => {
+      if (
+        typeof chrome === "undefined" ||
+        !chrome.runtime ||
+        !chrome.runtime.onMessage ||
+        typeof chrome.runtime.onMessage.addListener !== "function"
+      ) {
+        return;
+      }
+      try {
+        chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+          if (!sender || sender.id !== chrome.runtime.id || sender.tab) return;
+          if (!msg || typeof msg.type !== "string") return;
+          if (msg.type === "UNBLUR_MEDIA_FOR_FALLBACK") {
+            const ids = Array.isArray(msg.itemIds) ? msg.itemIds : [];
+            for (let i = 0; i < ids.length; i++) {
+              const el = activeItemEls.get(ids[i]);
+              if (el && el.classList) {
+                el.classList.remove(PENDING_BLUR_CLASS);
+              }
+            }
+            if (typeof sendResponse === "function") sendResponse({ ok: true });
+          } else if (msg.type === "REBLUR_MEDIA_AFTER_FALLBACK") {
+            const ids = Array.isArray(msg.itemIds) ? msg.itemIds : [];
+            for (let i = 0; i < ids.length; i++) {
+              const el = activeItemEls.get(ids[i]);
+              if (
+                el &&
+                el.classList &&
+                !el.classList.contains(NSFW_BLUR_CLASS) &&
+                !scoredEls.has(el)
+              ) {
+                el.classList.add(PENDING_BLUR_CLASS);
+              }
+            }
+            if (typeof sendResponse === "function") sendResponse({ ok: true });
+          }
+        });
+      } catch (_err) {
+        // Ignore listener errors.
+      }
+    };
+    registerRuntimeMessageListener();
+
+    const clearTimerMap = (map) => {
+      for (const t of map.values()) {
+        clearTimeout(t);
+      }
+      map.clear();
+    };
+
+    const stopAll = () => {
+      state.active = false;
+      clearTimerMap(pendingTimers);
+      clearTimerMap(dwellTimers);
+      if (batchFlushTimer !== null) {
+        clearTimeout(batchFlushTimer);
+        batchFlushTimer = null;
+      }
+      if (mutationDebounceTimer !== null) {
+        clearTimeout(mutationDebounceTimer);
+        mutationDebounceTimer = null;
+      }
+      queue.length = 0;
+      queuedIds.clear();
+      activeItemEls.clear();
+      blockedUrlSet.clear();
+      observedEls = new WeakSet();
+      scoredEls = new WeakSet();
+      state.blockedImages = 0;
+      if (imgObserver) {
+        imgObserver.disconnect();
+        imgObserver = null;
+      }
+      if (videoObserver) {
+        videoObserver.disconnect();
+        videoObserver = null;
+      }
+      if (domObserver) {
+        domObserver.disconnect();
+        domObserver = null;
+      }
+    };
+
+    const unblurPendingItem = (id, el) => {
+      const timer = pendingTimers.get(id);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        pendingTimers.delete(id);
+      }
+      if (el && el.classList) {
+        el.classList.remove(PENDING_BLUR_CLASS);
+      }
+    };
+
+    const applyPendingBlur = (id, el) => {
+      if (!el || !el.classList) return;
+      if (el.classList.contains(NSFW_BLUR_CLASS)) return;
+      ensureStyleInjected(document);
+      el.classList.add(PENDING_BLUR_CLASS);
+      const prevTimer = pendingTimers.get(id);
+      if (prevTimer !== undefined) clearTimeout(prevTimer);
+      const t = setTimeout(() => {
+        pendingTimers.delete(id);
+        if (el.classList) el.classList.remove(PENDING_BLUR_CLASS);
+      }, PENDING_FAILSAFE_MS);
+      pendingTimers.set(id, t);
+    };
+
+    const scheduleFlush = () => {
+      if (!state.enabled || !state.active || queue.length === 0) return;
+      if (batchFlushTimer !== null) return;
+      const elapsed = Date.now() - lastBatchSentAt;
+      const waitMs = Math.max(0, BATCH_MIN_INTERVAL_MS - elapsed);
+      batchFlushTimer = setTimeout(() => {
+        batchFlushTimer = null;
+        flushBatch();
+      }, waitMs);
+    };
+
+    const flushBatch = () => {
+      if (!state.enabled || !state.active || queue.length === 0) return;
+      if (
+        !isAllowedMediaFeedUrl(hostname, window.location.pathname || "/", {
+          protocol: window.location.protocol,
+          hash: window.location.hash,
+          doc: document,
+          win: window,
+        })
+      ) {
+        stopAll();
+        removeAllMediaBlurs(document);
+        return;
+      }
+
+      const batchHref = String(window.location.href || "");
+      const batch = queue.splice(0, BATCH_MAX_SIZE);
+      for (let i = 0; i < batch.length; i++) {
+        queuedIds.delete(batch[i].id);
+        activeItemEls.set(batch[i].id, batch[i].el);
+      }
+      lastBatchSentAt = Date.now();
+      state.scannedImages += batch.length;
+
+      const vw = typeof window.innerWidth === "number" ? window.innerWidth : 0;
+      const vh = typeof window.innerHeight === "number" ? window.innerHeight : 0;
+      const payloadItems = batch.map((item) => ({
+        id: item.id,
+        url: item.url,
+        rect:
+          vw > 0 && vh > 0 && typeof item.el.getBoundingClientRect === "function"
+            ? clampRect(item.el.getBoundingClientRect(), vw, vh)
+            : null,
+      }));
+
+      const cleanupBatchRefs = () => {
+        for (let i = 0; i < batch.length; i++) {
+          activeItemEls.delete(batch[i].id);
+        }
+      };
+
+      if (
+        typeof chrome === "undefined" ||
+        !chrome.runtime ||
+        typeof chrome.runtime.sendMessage !== "function"
+      ) {
+        for (let i = 0; i < batch.length; i++) {
+          unblurPendingItem(batch[i].id, batch[i].el);
+        }
+        cleanupBatchRefs();
+        return;
+      }
+
+      try {
+        chrome.runtime.sendMessage(
+          {
+            type: "ESCALATE_MEDIA_BATCH",
+            items: payloadItems,
+            viewportWidth: vw,
+            viewportHeight: vh,
+            forumSuspicion: state.forumSuspicion,
+            score: state.score,
+            isUgcFeed: true,
+          },
+          (response) => {
+            cleanupBatchRefs();
+            if (chrome.runtime && chrome.runtime.lastError) {
+              for (let i = 0; i < batch.length; i++) {
+                unblurPendingItem(batch[i].id, batch[i].el);
+              }
+              return;
+            }
+            if (
+              !state.enabled ||
+              !state.active ||
+              String(window.location.href || "") !== batchHref ||
+              hasVisibleSensitiveInputs(document, window)
+            ) {
+              for (let i = 0; i < batch.length; i++) {
+                unblurPendingItem(batch[i].id, batch[i].el);
+              }
+              return;
+            }
+
+            const data = response && response.data ? response.data : null;
+            const results = data && Array.isArray(data.results) ? data.results : [];
+
+            for (let i = 0; i < batch.length; i++) {
+              const t = pendingTimers.get(batch[i].id);
+              if (t !== undefined) {
+                clearTimeout(t);
+                pendingTimers.delete(batch[i].id);
+              }
+            }
+
+            // MAJOR-5: apply cached/returned verdicts BEFORE unblurring skipped items
+            if (results.length > 0) {
+              const verdict = applyMediaBatchVerdicts(batch, results, {
+                doc: document,
+                hostname,
+                forumSuspicion: state.forumSuspicion,
+                score: state.score,
+                blockedUrlSet,
+                onEscalate: (msg) => {
+                  if (!state.escalated) {
+                    state.escalated = true;
+                    sendBlockAdultPage(msg.domain, msg.score);
+                  }
+                },
+              });
+              state.blockedImages = verdict.totalBlocked;
+
+              const scoredIds = new Set();
+              for (let i = 0; i < results.length; i++) {
+                const r = results[i];
+                if (
+                  r &&
+                  typeof r.prob === "number" &&
+                  Number.isFinite(r.prob)
+                ) {
+                  scoredIds.add(r.id);
+                }
+              }
+              for (let i = 0; i < batch.length; i++) {
+                if (scoredIds.has(batch[i].id)) {
+                  scoredEls.add(batch[i].el);
+                  if (imgObserver && typeof imgObserver.unobserve === "function") {
+                    try {
+                      imgObserver.unobserve(batch[i].el);
+                    } catch (_err) {
+                      // Ignore unobserve errors.
+                    }
+                  }
+                }
+              }
+            }
+
+            if (!response || !response.ok || !data || data.skipped || data.action === "SKIPPED_COLD") {
+              for (let i = 0; i < batch.length; i++) {
+                const el = batch[i].el;
+                if (el && el.classList && !el.classList.contains(NSFW_BLUR_CLASS)) {
+                  unblurPendingItem(batch[i].id, el);
+                }
+              }
+            }
+          }
+        );
+      } catch (_err) {
+        cleanupBatchRefs();
+        for (let i = 0; i < batch.length; i++) {
+          unblurPendingItem(batch[i].id, batch[i].el);
+        }
+      }
+
+      if (queue.length > 0) {
+        scheduleFlush();
+      }
+    };
+
+    const enqueueMediaItem = (el, url) => {
+      if (!state.enabled || !state.active || !el || !url) return;
+      const id = `m_${++itemSeq}`;
+      if (queuedIds.has(id)) return;
+      applyPendingBlur(id, el);
+      queuedIds.add(id);
+      queue.push({ id, el, url });
+      scheduleFlush();
+    };
+
+    const attachVideoGuard = (videoEl) => {
+      if (!videoEl || observedEls.has(videoEl)) return;
+      if (hasExcludedAncestor(videoEl)) return;
+      const { width, height } = getElementDimensions(videoEl);
+      if (width < MIN_VIDEO_WIDTH || height < MIN_VIDEO_HEIGHT) return;
+      observedEls.add(videoEl);
+
+      const tag =
+        typeof videoEl.tagName === "string" ? videoEl.tagName.toUpperCase() : "";
+      if (tag === "VIDEO") {
+        const poster = String(
+          (typeof videoEl.getAttribute === "function" &&
+            videoEl.getAttribute("poster")) ||
+            videoEl.poster ||
+            ""
+        ).trim();
+        if (/^https?:\/\//i.test(poster)) {
+          enqueueMediaItem(videoEl, poster);
+        }
+      }
+
+      const triggerVideoWatch = (isIframe) => {
+        if (!state.enabled || !state.active) return;
+        if (hasVisibleSensitiveInputs(document, window)) return;
+        const vw = typeof window.innerWidth === "number" ? window.innerWidth : 0;
+        const vh = typeof window.innerHeight === "number" ? window.innerHeight : 0;
+        const rect =
+          vw > 0 && vh > 0 && typeof videoEl.getBoundingClientRect === "function"
+            ? clampRect(videoEl.getBoundingClientRect(), vw, vh)
+            : null;
+        if (!rect) return;
+        if (
+          typeof chrome === "undefined" ||
+          !chrome.runtime ||
+          typeof chrome.runtime.sendMessage !== "function"
+        ) {
+          return;
+        }
+        try {
+          chrome.runtime.sendMessage(
+            {
+              type: "ESCALATE_VISUAL_SCAN",
+              mode: "player_watch",
+              score: state.score,
+              hasPlayingVideo: !isIframe,
+              iframeInteracted: Boolean(isIframe),
+              episodeSuspicion: state.forumSuspicion,
+              isUgcFeed: true,
+              playerRect: rect,
+              viewportWidth: vw,
+              viewportHeight: vh,
+            },
+            (response) => {
+              if (chrome.runtime && chrome.runtime.lastError) return;
+              const data = response && response.data ? response.data : null;
+              if (data && data.action === "HARD_BLOCK") {
+                state.blockedVideos += 1;
+                const curtain =
+                  typeof globalThis !== "undefined"
+                    ? globalThis.ChildSafePlayerCurtain
+                    : null;
+                if (curtain && typeof curtain.showPlayerCurtain === "function") {
+                  curtain.showPlayerCurtain(videoEl, {
+                    reason: "adult_visual",
+                    hostname,
+                  });
+                }
+              }
+            }
+          );
+        } catch (_err) {
+          // Ignore messaging errors.
+        }
+      };
+
+      if (tag === "VIDEO" && typeof videoEl.addEventListener === "function") {
+        videoEl.addEventListener("play", () => triggerVideoWatch(false), {
+          once: false,
+        });
+      } else if (tag === "IFRAME" && typeof videoEl.addEventListener === "function") {
+        videoEl.addEventListener("focus", () => triggerVideoWatch(true), {
+          once: false,
+        });
+      }
+    };
+
+    const startObserving = () => {
+      if (!state.enabled || state.active) return;
+      if (!isAllowedMediaFeedUrl(hostname, window.location.pathname || "/", { doc: document, win: window })) {
+        return;
+      }
+      state.active = true;
+
+      const observeImg = (el) => {
+        if (!el || observedEls.has(el) || scoredEls.has(el)) return;
+        if (!isEligibleMediaImage(el)) return;
+        observedEls.add(el);
+        if (imgObserver) {
+          imgObserver.observe(el);
+        } else {
+          enqueueMediaItem(el, getImageUrl(el));
+        }
+      };
+
+      const scanAllMedia = () => {
+        if (!state.enabled || !state.active) return;
+        const imgs = document.querySelectorAll("img");
+        for (let i = 0; i < imgs.length; i++) observeImg(imgs[i]);
+        const players = document.querySelectorAll("video, iframe");
+        for (let i = 0; i < players.length; i++) {
+          const p = players[i];
+          if (videoObserver && !observedEls.has(p)) {
+            videoObserver.observe(p);
+          } else {
+            attachVideoGuard(p);
+          }
+        }
+      };
+
+      if (typeof IntersectionObserver === "function") {
+        imgObserver = new IntersectionObserver(
+          (entries) => {
+            for (let i = 0; i < entries.length; i++) {
+              const entry = entries[i];
+              const el = entry.target;
+              if (entry.isIntersecting) {
+                if (dwellTimers.has(el)) continue;
+                const t = setTimeout(() => {
+                  dwellTimers.delete(el);
+                  const url = getImageUrl(el);
+                  if (url && isEligibleMediaImage(el)) {
+                    enqueueMediaItem(el, url);
+                  }
+                }, DWELL_MS);
+                dwellTimers.set(el, t);
+              } else {
+                const t = dwellTimers.get(el);
+                if (t !== undefined) {
+                  clearTimeout(t);
+                  dwellTimers.delete(el);
+                }
+              }
+            }
+          },
+          { rootMargin: IO_ROOT_MARGIN }
+        );
+
+        videoObserver = new IntersectionObserver(
+          (entries) => {
+            for (let i = 0; i < entries.length; i++) {
+              if (entries[i].isIntersecting) {
+                attachVideoGuard(entries[i].target);
+              }
+            }
+          },
+          { rootMargin: IO_ROOT_MARGIN }
+        );
+      }
+
+      scanAllMedia();
+
+      if (typeof MutationObserver === "function" && document.body) {
+        domObserver = new MutationObserver(() => {
+          if (mutationDebounceTimer !== null) {
+            clearTimeout(mutationDebounceTimer);
+          }
+          mutationDebounceTimer = setTimeout(() => {
+            mutationDebounceTimer = null;
+            scanAllMedia();
+          }, MUTATION_DEBOUNCE_MS);
+        });
+        domObserver.observe(document.body, { childList: true, subtree: true });
+      }
+    };
+
+    if (core && typeof core.onForumSuspicion === "function") {
+      core.onForumSuspicion((detail) => {
+        const sc =
+          detail && typeof detail.sexualCount === "number"
+            ? detail.sexualCount
+            : 0;
+        if (sc >= 1) {
+          state.isUgcFeed = true;
+          state.forumSuspicion = true;
+          state.score = Math.max(state.score, sc >= 2 ? 2 : 1);
+          if (state.enabled && !state.active) {
+            startObserving();
+          }
+        }
+      });
+    }
+
+    const applySettings = (enabled) => {
+      state.enabled = Boolean(enabled);
+      if (!state.enabled) {
+        stopAll();
+        removeAllMediaBlurs(document);
+        const curtain =
+          typeof globalThis !== "undefined"
+            ? globalThis.ChildSafePlayerCurtain
+            : null;
+        if (curtain && typeof curtain.hidePlayerCurtain === "function") {
+          curtain.hidePlayerCurtain();
+        }
+      } else if (state.isUgcFeed) {
+        startObserving();
+      }
+    };
+
+    if (
+      typeof chrome !== "undefined" &&
+      chrome.storage &&
+      chrome.storage.local &&
+      typeof chrome.storage.local.get === "function"
+    ) {
+      chrome.storage.local.get(
+        { protectionEnabled: true, visualLayer4Enabled: true },
+        (stored) => {
+          const active =
+            stored &&
+            stored.protectionEnabled !== false &&
+            stored.visualLayer4Enabled !== false;
+          applySettings(active);
+        }
+      );
+
+      if (
+        chrome.storage.onChanged &&
+        typeof chrome.storage.onChanged.addListener === "function"
+      ) {
+        chrome.storage.onChanged.addListener((changes, areaName) => {
+          if (areaName !== "local") return;
+          if (!changes.protectionEnabled && !changes.visualLayer4Enabled) return;
+          chrome.storage.local.get(
+            { protectionEnabled: true, visualLayer4Enabled: true },
+            (stored) => {
+              const active =
+                stored &&
+                stored.protectionEnabled !== false &&
+                stored.visualLayer4Enabled !== false;
+              applySettings(active);
+            }
+          );
+        });
+      }
+    } else {
+      applySettings(true);
+    }
+  }
+
+  globalThis.__ChildSafeMediaFeedGuardTest = {
+    isUgcMediaFeedPage,
+    isEligibleMediaImage,
+    applyMediaBatchVerdicts,
+    isAllowedMediaFeedUrl,
+    isCommunityOrSafeHost,
+    removeAllMediaBlurs,
+    NSFW_THRESHOLD_DEFAULT,
+    NSFW_THRESHOLD_SUSPICIOUS,
+    UNBLUR_THRESHOLD,
+    ESCALATE_NSFW_COUNT,
+    PENDING_BLUR_CLASS,
+    NSFW_BLUR_CLASS,
+    BADGE_ATTR,
+    BADGE_TEXT,
+  };
+
+  if (typeof window !== "undefined" && typeof document !== "undefined") {
+    bootstrap();
+  }
+})();

@@ -1092,6 +1092,9 @@
         if (Array.isArray(payload.imageUrls) && payload.imageUrls.length > 0) {
           msg.imageUrls = payload.imageUrls;
         }
+        if (payload.isUgcFeed) {
+          msg.isUgcFeed = true;
+        }
         if (payload.mode === "player_watch") {
           msg.hasPlayingVideo = Boolean(payload.hasPlayingVideo);
           msg.iframeInteracted = Boolean(payload.iframeInteracted);
@@ -1265,10 +1268,37 @@
       let storageListener = null;
       let blurListener = null;
       let visibilityListener = null;
+      let unsubForumSuspicion = null;
 
       // Phase B: Continuous Non-YouTube Player Watch & Episode Guard state
       let episodeGuardChecked = false;
       let episodeSuspicion = false;
+      let forumSuspicionBoost = 0;
+      let isUgcFeedDetected = (() => {
+        try {
+          const pathLower = String(window.location.pathname || "").toLowerCase();
+          const urlMarkers = [
+            "/threads/",
+            "/thread/",
+            "/forum",
+            "/topic/",
+            "/topics/",
+            "/r/",
+            "/comments/",
+            "/diendan",
+          ];
+          if (urlMarkers.some((m) => pathLower.includes(m))) return true;
+          if (typeof document.querySelectorAll === "function") {
+            const blocks = document.querySelectorAll(
+              '.message-body, article, [data-testid="comment"], [class*="post"]'
+            );
+            if (blocks && blocks.length >= 3) return true;
+          }
+        } catch (_err) {
+          // Ignore detection errors.
+        }
+        return false;
+      })();
       let curtainActiveForUrl = null;
       let playerWatchTimer = null;
       let playerWatchInFlight = false;
@@ -1449,10 +1479,11 @@
         sendEscalateVisualScan(
           {
             mode: "player_watch",
-            score: latestScore,
+            score: latestScore + forumSuspicionBoost,
             hasPlayingVideo,
             iframeInteracted,
-            episodeSuspicion,
+            episodeSuspicion: episodeSuspicion || forumSuspicionBoost >= 2,
+            isUgcFeed: isUgcFeedDetected,
             playerRect: player.rect,
             viewportWidth: window.innerWidth,
             viewportHeight: window.innerHeight,
@@ -1655,6 +1686,19 @@
         }
       }
 
+      if (core && typeof core.onForumSuspicion === "function") {
+        unsubForumSuspicion = core.onForumSuspicion((detail) => {
+          isUgcFeedDetected = true;
+          const sexualCount =
+            detail && typeof detail.sexualCount === "number"
+              ? detail.sexualCount
+              : 0;
+          if (sexualCount >= 2) {
+            forumSuspicionBoost = 2;
+          }
+        });
+      }
+
       if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
         blurListener = () => {
           try {
@@ -1747,6 +1791,14 @@
             // Ignore removeListener errors.
           }
           storageListener = null;
+        }
+        if (typeof unsubForumSuspicion === "function") {
+          try {
+            unsubForumSuspicion();
+          } catch (_err) {
+            // Ignore unsubscribe errors.
+          }
+          unsubForumSuspicion = null;
         }
         if (
           blurListener &&
@@ -1874,7 +1926,8 @@
 
         // PERF-4: skip detectGreyZoneSignals() when static_tiles was already sent or host is cached safe.
         if (!staticScanSent && !settings.isVisualSafeCached) {
-          const signals = detectGreyZoneSignals(currentScore);
+          const effectiveScore = currentScore + forumSuspicionBoost;
+          const signals = detectGreyZoneSignals(effectiveScore);
           if (signals.shouldEscalate) {
             staticScanSent = true;
             const imageUrls = collectTopImageUrls({ doc: document });
@@ -1882,7 +1935,8 @@
             sendEscalateVisualScan(
               {
                 mode: "static_tiles",
-                score: currentScore,
+                score: effectiveScore,
+                isUgcFeed: isUgcFeedDetected,
                 playerRect: signals.playerRect,
                 viewportWidth: window.innerWidth,
                 viewportHeight: window.innerHeight,

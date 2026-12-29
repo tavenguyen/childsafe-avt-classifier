@@ -630,7 +630,7 @@ test("background handleGetTabDiagnostic merges dual-target guard & forum respons
   assert.equal(res.data.forum.blurredCount, 2);
   assert.deepEqual(
     calls.map((c) => `${c.target}@${c.frameId}`).sort(),
-    ["forum@0", "guard@0"]
+    ["forum@0", "guard@0", "media@0"]
   );
 });
 

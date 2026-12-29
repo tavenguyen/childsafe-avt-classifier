@@ -65,8 +65,68 @@ const ALLOWED_MESSAGE_TYPES = new Set([
   "ESCALATE_VISUAL_SCAN",
   "MUTE_CURRENT_TAB",
   "INFER_TEXT_BATCH",
+  "ESCALATE_MEDIA_BATCH",
   "GET_TAB_DIAGNOSTIC",
 ]);
+
+const MEDIA_URL_CACHE_MAX_ENTRIES = 1000;
+const MEDIA_URL_CACHE_TTL_MS = 30 * 60 * 1000;
+const MEDIA_BATCH_MAX_ITEMS = 5;
+/** @type {Map<string, { prob: number, expiresAt: number }>} */
+const mediaUrlScoreCache = new Map();
+
+async function hashMediaUrl(rawUrl) {
+  const input = String(rawUrl || "");
+  if (
+    typeof crypto !== "undefined" &&
+    crypto.subtle &&
+    typeof crypto.subtle.digest === "function" &&
+    typeof TextEncoder === "function"
+  ) {
+    try {
+      const data = new TextEncoder().encode(input);
+      const buf = await crypto.subtle.digest("SHA-256", data);
+      const bytes = new Uint8Array(buf);
+      let hex = "";
+      for (let i = 0; i < 8 && i < bytes.length; i++) {
+        hex += bytes[i].toString(16).padStart(2, "0");
+      }
+      return hex;
+    } catch {
+      // Fall through to deterministic FNV-1a fallback.
+    }
+  }
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
+
+function getMediaUrlCacheEntry(hash) {
+  const entry = mediaUrlScoreCache.get(hash);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    mediaUrlScoreCache.delete(hash);
+    return null;
+  }
+  return entry.prob;
+}
+
+function setMediaUrlCacheEntry(hash, prob) {
+  if (!hash || typeof prob !== "number" || !Number.isFinite(prob)) return;
+  if (mediaUrlScoreCache.has(hash)) {
+    mediaUrlScoreCache.delete(hash);
+  } else if (mediaUrlScoreCache.size >= MEDIA_URL_CACHE_MAX_ENTRIES) {
+    const oldest = mediaUrlScoreCache.keys().next().value;
+    if (oldest !== undefined) mediaUrlScoreCache.delete(oldest);
+  }
+  mediaUrlScoreCache.set(hash, {
+    prob,
+    expiresAt: Date.now() + MEDIA_URL_CACHE_TTL_MS,
+  });
+}
 
 const TEXT_BATCH_TIMEOUT_MS = 4_000;
 const TEXT_BATCH_MAX_ITEMS = 16;
@@ -266,6 +326,12 @@ const recentlyBlockedTabs = new Map();
  * @type {Map<number, { abortToken: number, expectedUrl: string, windowId: number, cancelled: boolean, abortController: AbortController }>}
  */
 const activeVisualScans = new Map();
+
+/**
+ * Active Phase E2 media batch scans keyed by tabId (supports concurrent batches without clobbering activeVisualScans).
+ * @type {Map<number, Set<{ abortToken: number, expectedUrl: string, windowId: number | undefined, cancelled: boolean, abortController: AbortController }>>}
+ */
+const activeMediaScans = new Map();
 
 /**
  * Per-tab visual scan rate-limit state (cooldown tracked per mode while capping total per page).
@@ -801,7 +867,7 @@ function encodeVisualMetaHeader(meta) {
     mode,
     score: clampVisualScore(meta && meta.score),
   };
-  if (mode === "video_burst" && meta && meta.wake_if_audible === true) {
+  if (meta && meta.wake_if_audible === true) {
     obj.wake_if_audible = true;
   }
   const payload = JSON.stringify(obj);
@@ -889,20 +955,32 @@ function cancelScanState(tabId, scanState) {
   if (activeVisualScans.get(tabId) === scanState) {
     activeVisualScans.delete(tabId);
   }
+  const mediaSet = activeMediaScans.get(tabId);
+  if (mediaSet && mediaSet.has(scanState)) {
+    mediaSet.delete(scanState);
+    if (mediaSet.size === 0) activeMediaScans.delete(tabId);
+  }
 }
 
 /**
- * Cancels an active visual scan for a specific tab.
+ * Cancels an active visual scan and all active media batch scans for a specific tab.
  * @param {number} tabId
  */
 function cancelVisualScan(tabId) {
   const active = activeVisualScans.get(tabId);
-  if (!active) return;
-  cancelScanState(tabId, active);
+  if (active) {
+    cancelScanState(tabId, active);
+  }
+  const mediaSet = activeMediaScans.get(tabId);
+  if (mediaSet) {
+    for (const s of Array.from(mediaSet)) {
+      cancelScanState(tabId, s);
+    }
+  }
 }
 
 /**
- * Cancels all active visual scans except optionally one tabId.
+ * Cancels all active visual and media scans except optionally one tabId.
  * @param {number} [keepTabId]
  */
 function cancelAllVisualScans(keepTabId) {
@@ -910,6 +988,31 @@ function cancelAllVisualScans(keepTabId) {
     if (typeof keepTabId === "number" && tabId === keepTabId) continue;
     cancelScanState(tabId, active);
   }
+  for (const [tabId, mediaSet] of activeMediaScans.entries()) {
+    if (typeof keepTabId === "number" && tabId === keepTabId) continue;
+    for (const s of Array.from(mediaSet)) {
+      cancelScanState(tabId, s);
+    }
+  }
+}
+
+async function reencodeFramesAtQuality(sourceFrames, quality) {
+  const reencoded = await Promise.all(
+    sourceFrames.map(async (bytes) => {
+      if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) return null;
+      let bmp = null;
+      try {
+        bmp = await createImageBitmap(new Blob([bytes], { type: "image/jpeg" }));
+        if (!bmp || bmp.width <= 0 || bmp.height <= 0) return null;
+        return await cropBitmapToJpegBytes(bmp, 0, 0, bmp.width, bmp.height, quality);
+      } catch {
+        return null;
+      } finally {
+        if (bmp && typeof bmp.close === "function") bmp.close();
+      }
+    })
+  );
+  return reencoded.filter((f) => f instanceof Uint8Array && f.byteLength > 0);
 }
 
 /**
@@ -2076,25 +2179,6 @@ async function handleEscalateVisualScan(message, sender, tabId) {
       }
     }
 
-    const reencodeFramesAtQuality = async (sourceFrames, quality) => {
-      const reencoded = await Promise.all(
-        sourceFrames.map(async (bytes) => {
-          if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) return null;
-          let bmp = null;
-          try {
-            bmp = await createImageBitmap(new Blob([bytes], { type: "image/jpeg" }));
-            if (!bmp || bmp.width <= 0 || bmp.height <= 0) return null;
-            return await cropBitmapToJpegBytes(bmp, 0, 0, bmp.width, bmp.height, quality);
-          } catch {
-            return null;
-          } finally {
-            if (bmp && typeof bmp.close === "function") bmp.close();
-          }
-        })
-      );
-      return reencoded.filter((f) => f instanceof Uint8Array && f.byteLength > 0);
-    };
-
     const encodeWithQuality = async (quality) => {
       if (mode === "static_tiles") {
         return encodeStaticTiles(rawDataUrls[0], quality);
@@ -2398,7 +2482,13 @@ async function handleEscalateVisualScan(message, sender, tabId) {
           await redirectTabToBlocked(effectiveTabId, hostname, "adult_visual");
         }
       }
-    } else if (mode === "static_tiles" && !scanState.cancelled && payload.action === "ALLOW" && score === 0) {
+    } else if (
+      mode === "static_tiles" &&
+      !scanState.cancelled &&
+      payload.action === "ALLOW" &&
+      score === 0 &&
+      !message.isUgcFeed
+    ) {
       let maxTileNsfw = 1.0;
       if (typeof payload.max_tile_nsfw === "number" && Number.isFinite(payload.max_tile_nsfw)) {
         maxTileNsfw = payload.max_tile_nsfw;
@@ -3189,18 +3279,20 @@ if (chrome.storage && chrome.storage.onChanged) {
     }
     if (changes[VISUAL_HOST_CACHE_KEY]) {
       const newVal = changes[VISUAL_HOST_CACHE_KEY].newValue;
-      if (!newVal || typeof newVal !== "object") {
+      if (!newVal || typeof newVal !== "object" || Object.keys(newVal).length === 0) {
         visualHostCacheMemory = Object.create(null);
         visualHostCacheHydrated = true;
+        mediaUrlScoreCache.clear();
       } else {
         visualHostCacheReady = syncVisualHostCacheFromStorage().catch(() => {});
       }
     }
     if (changes[VISUAL_SAFE_HOST_CACHE_KEY]) {
       const newVal = changes[VISUAL_SAFE_HOST_CACHE_KEY].newValue;
-      if (!newVal || typeof newVal !== "object") {
+      if (!newVal || typeof newVal !== "object" || Object.keys(newVal).length === 0) {
         visualSafeHostCacheMemory = Object.create(null);
         visualSafeHostCacheHydrated = true;
+        mediaUrlScoreCache.clear();
       } else {
         visualSafeHostCacheReady = syncVisualSafeHostCacheFromStorage().catch(() => {});
       }
@@ -3433,6 +3525,518 @@ async function handleInferTextBatch(message, sender) {
 }
 
 /**
+ * Handles ESCALATE_MEDIA_BATCH from media_feed_guard.js (Phase E2).
+ * - Strict sender/URL/privacy checks (blocks email, chat, banking, LAN, /login).
+ * - Session SHA-256 URL-hash cache (PE-W2, cap 1000, TTL 30 min).
+ * - Fetches public images with PA-W1 pre/post-fetch LAN guard and credentials:"omit".
+ * - Falls back to ONE captureVisibleTab() bbox crop on hotlink 403 failures (PE-W1).
+ * - Zeroes all JPEG/batch buffers in finally.
+ *
+ * @param {any} message
+ * @param {any} sender
+ */
+async function handleEscalateMediaBatch(message, sender) {
+  if (
+    !sender ||
+    (chrome.runtime &&
+      typeof chrome.runtime.id === "string" &&
+      sender.id !== chrome.runtime.id) ||
+    !sender.tab ||
+    typeof sender.tab.id !== "number" ||
+    sender.tab.id < 0 ||
+    sender.frameId !== 0
+  ) {
+    return {
+      ok: false,
+      status: 403,
+      data: null,
+      error_code: "INVALID_SENDER",
+      detail: "ESCALATE_MEDIA_BATCH must originate from a top-level content frame",
+      aborted: false,
+      timed_out: false,
+    };
+  }
+
+  const settings = await getSettings();
+  if (!settings.protectionEnabled || !settings.visualLayer4Enabled) {
+    return {
+      ok: true,
+      status: 200,
+      data: { skipped: true, reason: "disabled", results: [] },
+      error_code: null,
+      detail: null,
+      aborted: false,
+      timed_out: false,
+    };
+  }
+
+  let initialTab;
+  try {
+    initialTab = await chrome.tabs.get(sender.tab.id);
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      data: null,
+      error_code: "TAB_UNAVAILABLE",
+      detail: "Unable to read tab state",
+      aborted: true,
+      timed_out: false,
+    };
+  }
+
+  const authoritativeUrl =
+    initialTab && typeof initialTab.url === "string" ? initialTab.url : "";
+  if (
+    !authoritativeUrl ||
+    typeof sender.tab.url !== "string" ||
+    authoritativeUrl !== sender.tab.url
+  ) {
+    return {
+      ok: false,
+      status: 403,
+      data: null,
+      error_code: "URL_MISMATCH",
+      detail: "Sender tab URL does not match authoritative tab URL",
+      aborted: true,
+      timed_out: false,
+    };
+  }
+
+  if (!isAllowedForumTextUrlBg(authoritativeUrl)) {
+    return {
+      ok: false,
+      status: 403,
+      data: null,
+      error_code: "SENSITIVE_URL_BLOCKED",
+      detail: "Host or path is not eligible for media batch scanning",
+      aborted: false,
+      timed_out: false,
+    };
+  }
+
+  const rawItems = message && Array.isArray(message.items) ? message.items : null;
+  if (!rawItems || rawItems.length < 1 || rawItems.length > MEDIA_BATCH_MAX_ITEMS) {
+    return {
+      ok: false,
+      status: 422,
+      data: null,
+      error_code: "INVALID_MEDIA_BATCH",
+      detail: "items must contain 1..5 media objects",
+      aborted: false,
+      timed_out: false,
+    };
+  }
+
+  const cachedResults = [];
+  const uncachedItems = [];
+
+  for (let i = 0; i < rawItems.length; i++) {
+    const item = rawItems[i];
+    if (!item || typeof item !== "object" || item.id === undefined || item.id === null) {
+      continue;
+    }
+    const url = typeof item.url === "string" ? item.url.trim() : "";
+    if (!url || !isAllowedPublicImageUrl(url)) {
+      continue;
+    }
+    const hash = await hashMediaUrl(url);
+    const cachedProb = getMediaUrlCacheEntry(hash);
+    if (cachedProb !== null) {
+      cachedResults.push({ id: item.id, prob: cachedProb, cached: true });
+    } else {
+      uncachedItems.push({
+        id: item.id,
+        url,
+        hash,
+        rect: item.rect && typeof item.rect === "object" ? item.rect : null,
+      });
+    }
+  }
+
+  if (uncachedItems.length === 0) {
+    return {
+      ok: true,
+      status: 200,
+      data: { skipped: false, results: cachedResults },
+      error_code: null,
+      detail: null,
+      aborted: false,
+      timed_out: false,
+    };
+  }
+
+  const scanState = {
+    abortToken: ++visualScanTokenSeq,
+    expectedUrl: authoritativeUrl,
+    windowId:
+      initialTab && typeof initialTab.windowId === "number"
+        ? initialTab.windowId
+        : undefined,
+    cancelled: false,
+    abortController: trackController(sender.tab.id),
+  };
+
+  let mediaScanSet = activeMediaScans.get(sender.tab.id);
+  if (!mediaScanSet) {
+    mediaScanSet = new Set();
+    activeMediaScans.set(sender.tab.id, mediaScanSet);
+  }
+  mediaScanSet.add(scanState);
+
+  /** @type {Uint8Array[]} */
+  let frames = [];
+  /** @type {Array<{ id: any, hash: string }>} */
+  const encodedMeta = [];
+  /** @type {Array<{ id: any, url: string, hash: string, rect: any }>} */
+  const missingForFallback = [];
+  /** @type {Uint8Array | null} */
+  let batchBytes = null;
+
+  try {
+    const fetchResults = await Promise.all(
+      uncachedItems.map(async (item) => {
+        const encoded = await fetchAndEncodeImageUrls(
+          [item.url],
+          VISUAL_JPEG_QUALITY,
+          scanState
+        );
+        return encoded.length > 0 ? encoded[0] : null;
+      })
+    );
+
+    if (scanState.cancelled) {
+      return {
+        ok: false,
+        status: 0,
+        data: { results: cachedResults },
+        error_code: "SCAN_CANCELLED",
+        detail: "Media batch scan cancelled",
+        aborted: true,
+        timed_out: false,
+      };
+    }
+
+    for (let i = 0; i < uncachedItems.length; i++) {
+      const bytes = fetchResults[i];
+      if (bytes instanceof Uint8Array && bytes.byteLength > 0) {
+        frames.push(bytes);
+        encodedMeta.push({ id: uncachedItems[i].id, hash: uncachedItems[i].hash });
+      } else {
+        missingForFallback.push(uncachedItems[i]);
+      }
+    }
+
+    // PE-W1: Fallback to ONE captureVisibleTab() bbox crop for hotlink-403 items
+    const vw =
+      typeof message.viewportWidth === "number" ? message.viewportWidth : 0;
+    const vh =
+      typeof message.viewportHeight === "number" ? message.viewportHeight : 0;
+    const cropCandidates = missingForFallback.filter(
+      (it) => it.rect && normalizeClampedPlayerRect(it.rect, vw, vh) !== null
+    );
+    if (
+      cropCandidates.length > 0 &&
+      vw > 0 &&
+      vh > 0 &&
+      chrome.tabs &&
+      typeof chrome.tabs.captureVisibleTab === "function"
+    ) {
+      let hasOriginPerm = true;
+      if (
+        chrome.permissions &&
+        typeof chrome.permissions.contains === "function"
+      ) {
+        try {
+          const parsedPage = new URL(authoritativeUrl);
+          hasOriginPerm = await chrome.permissions.contains({
+            origins: [`${parsedPage.origin}/*`],
+          });
+        } catch {
+          hasOriginPerm = false;
+        }
+      }
+
+      if (hasOriginPerm && !scanState.cancelled) {
+        const fallbackIds = cropCandidates.map((c) => c.id);
+        let unblurred = false;
+        try {
+          if (typeof chrome.tabs.sendMessage === "function") {
+            try {
+              await chrome.tabs.sendMessage(
+                sender.tab.id,
+                { type: "UNBLUR_MEDIA_FOR_FALLBACK", itemIds: fallbackIds },
+                { frameId: 0 }
+              );
+              unblurred = true;
+            } catch {
+              // Content script may not handle fallback unblur in minimal mocks.
+            }
+          }
+          if (unblurred) {
+            const slept = await sleepForScan(FALLBACK_UNBLUR_YIELD_MS, scanState);
+            if (!slept) {
+              return {
+                ok: false,
+                status: 0,
+                data: { results: cachedResults },
+                error_code: "SCAN_CANCELLED",
+                detail: "Media batch scan cancelled before capture",
+                aborted: true,
+                timed_out: false,
+              };
+            }
+          }
+
+          const tabOkBefore = await verifyActiveTabMatches(
+            sender.tab.id,
+            scanState.windowId,
+            authoritativeUrl,
+            scanState
+          );
+          if (tabOkBefore && !scanState.cancelled) {
+            let dataUrl = null;
+            try {
+              dataUrl = await chrome.tabs.captureVisibleTab(scanState.windowId, {
+                format: "jpeg",
+                quality: VISUAL_CAPTURE_QUALITY,
+              });
+            } catch {
+              dataUrl = null;
+            }
+            const tabOkAfter = dataUrl
+              ? await verifyActiveTabMatches(
+                  sender.tab.id,
+                  scanState.windowId,
+                  authoritativeUrl,
+                  scanState
+                )
+              : false;
+            if (dataUrl && tabOkAfter && !scanState.cancelled) {
+              for (let i = 0; i < cropCandidates.length; i++) {
+                const item = cropCandidates[i];
+                try {
+                  const cropped = await encodePlayerRectCrop(
+                    dataUrl,
+                    item.rect,
+                    vw,
+                    vh,
+                    VISUAL_JPEG_QUALITY
+                  );
+                  if (cropped instanceof Uint8Array && cropped.byteLength > 0) {
+                    frames.push(cropped);
+                    encodedMeta.push({ id: item.id, hash: item.hash });
+                  }
+                } catch {
+                  // Skip invalid crop box.
+                }
+              }
+            }
+            dataUrl = null;
+          }
+        } finally {
+          if (unblurred && typeof chrome.tabs.sendMessage === "function") {
+            try {
+              await chrome.tabs.sendMessage(
+                sender.tab.id,
+                { type: "REBLUR_MEDIA_AFTER_FALLBACK", itemIds: fallbackIds },
+                { frameId: 0 }
+              );
+            } catch {
+              // Ignore teardown errors.
+            }
+          }
+        }
+      }
+    }
+
+    if (frames.length === 0) {
+      return {
+        ok: true,
+        status: 200,
+        data: { skipped: false, results: cachedResults },
+        error_code: null,
+        detail: null,
+        aborted: false,
+        timed_out: false,
+      };
+    }
+
+    batchBytes = packVisualBinaryBatch(frames);
+
+    // MAJOR-1: enforce <= 200 KB payload cap with fallback re-encode
+    if (batchBytes.byteLength > VISUAL_MAX_PAYLOAD_BYTES) {
+      batchBytes.fill(0);
+      batchBytes = null;
+      const previousFrames = frames;
+      frames = [];
+      try {
+        frames = await reencodeFramesAtQuality(
+          previousFrames,
+          VISUAL_JPEG_FALLBACK_QUALITY
+        );
+      } finally {
+        clearFrameBuffers(previousFrames);
+      }
+      if (frames.length === 0) {
+        return {
+          ok: true,
+          status: 200,
+          data: { skipped: true, reason: "no_frames", results: cachedResults },
+          error_code: null,
+          detail: null,
+          aborted: false,
+          timed_out: false,
+        };
+      }
+      batchBytes = packVisualBinaryBatch(frames);
+      if (batchBytes.byteLength > VISUAL_MAX_PAYLOAD_BYTES) {
+        batchBytes.fill(0);
+        batchBytes = null;
+        return {
+          ok: false,
+          status: 413,
+          data: { skipped: true, reason: "payload_too_large", results: cachedResults },
+          error_code: "PAYLOAD_TOO_LARGE",
+          detail: "Media batch payload exceeds 200 KB cap",
+          aborted: false,
+          timed_out: false,
+        };
+      }
+    }
+
+    const metaHeader = encodeVisualMetaHeader({
+      mode: "static_tiles",
+      score: clampVisualScore(message.score),
+      wake_if_audible: Boolean(message.forumSuspicion),
+    });
+    const headers = {
+      "Content-Type": "application/octet-stream",
+      "X-ChildSafe-Meta": metaHeader,
+    };
+    if (settings.demoAccessCode) {
+      headers["X-Demo-Code"] = settings.demoAccessCode;
+    }
+
+    const fetchController = new AbortController();
+    let timedOut = false;
+    const onScanAbort = () => fetchController.abort("scan_cancelled");
+    scanState.abortController.signal.addEventListener("abort", onScanAbort, {
+      once: true,
+    });
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      fetchController.abort("media_batch_timeout");
+    }, VISUAL_INFER_TIMEOUT_MS);
+
+    let res = null;
+    let payload = null;
+    try {
+      res = await fetch(`${settings.backendUrl}/api/v1/infer/visual-frame`, {
+        method: "POST",
+        headers,
+        body: batchBytes,
+        credentials: "omit",
+        cache: "no-store",
+        referrerPolicy: "no-referrer",
+        signal: fetchController.signal,
+      });
+      try {
+        payload = await res.json();
+      } catch {
+        payload = null;
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        status: 0,
+        data: { results: cachedResults },
+        error_code: scanState.cancelled
+          ? "SCAN_CANCELLED"
+          : timedOut
+            ? "CLIENT_TIMEOUT"
+            : "NETWORK_ERROR",
+        detail: err instanceof Error ? err.message : "Network error",
+        aborted: scanState.cancelled,
+        timed_out: timedOut,
+      };
+    } finally {
+      clearTimeout(timeoutId);
+      scanState.abortController.signal.removeEventListener("abort", onScanAbort);
+    }
+
+    if (!res || !res.ok || !payload) {
+      return {
+        ok: false,
+        status: res ? res.status : 0,
+        data: { results: cachedResults },
+        error_code: res ? `HTTP_${res.status}` : "NETWORK_ERROR",
+        detail: "Media batch inference failed",
+        aborted: false,
+        timed_out: false,
+      };
+    }
+
+    if (payload.skipped || payload.action === "SKIPPED_COLD") {
+      return {
+        ok: true,
+        status: res.status,
+        data: {
+          skipped: true,
+          action: payload.action || "SKIPPED_COLD",
+          reason: payload.reason || "cold_modal",
+          results: cachedResults,
+        },
+        error_code: null,
+        detail: null,
+        aborted: false,
+        timed_out: false,
+      };
+    }
+
+    const probs = Array.isArray(payload.tile_nsfw_probs)
+      ? payload.tile_nsfw_probs
+      : Array.isArray(payload.tile_scores)
+        ? payload.tile_scores
+        : [];
+    const results = cachedResults.slice();
+    for (let i = 0; i < encodedMeta.length; i++) {
+      const p = probs[i];
+      if (typeof p === "number" && Number.isFinite(p)) {
+        setMediaUrlCacheEntry(encodedMeta[i].hash, p);
+        results.push({ id: encodedMeta[i].id, prob: p, cached: false });
+      }
+    }
+
+    return {
+      ok: true,
+      status: res.status,
+      data: {
+        skipped: false,
+        action: payload.action || "ALLOW",
+        results,
+      },
+      error_code: null,
+      detail: null,
+      aborted: false,
+      timed_out: false,
+    };
+  } finally {
+    clearFrameBuffers(frames);
+    if (batchBytes) {
+      batchBytes.fill(0);
+      batchBytes = null;
+    }
+    untrackController(sender.tab.id, scanState.abortController);
+    const curSet = activeMediaScans.get(sender.tab.id);
+    if (curSet) {
+      curSet.delete(scanState);
+      if (curSet.size === 0) activeMediaScans.delete(sender.tab.id);
+    }
+  }
+}
+
+/**
  * Handles GET_TAB_DIAGNOSTIC from popup UI.
  * Never exposes demoAccessCode or raw page/comment text.
  *
@@ -3482,8 +4086,9 @@ async function handleGetTabDiagnostic(message, sender) {
 
   let guardDiag = null;
   let forumDiag = null;
+  let mediaDiag = null;
   if (tabId !== null && chrome.tabs && typeof chrome.tabs.sendMessage === "function") {
-    const [guardRes, forumRes] = await Promise.allSettled([
+    const [guardRes, forumRes, mediaRes] = await Promise.allSettled([
       chrome.tabs.sendMessage(
         tabId,
         { type: "GET_TAB_DIAGNOSTIC", target: "guard" },
@@ -3492,6 +4097,11 @@ async function handleGetTabDiagnostic(message, sender) {
       chrome.tabs.sendMessage(
         tabId,
         { type: "GET_TAB_DIAGNOSTIC", target: "forum" },
+        { frameId: 0 }
+      ),
+      chrome.tabs.sendMessage(
+        tabId,
+        { type: "GET_TAB_DIAGNOSTIC", target: "media" },
         { frameId: 0 }
       ),
     ]);
@@ -3508,6 +4118,13 @@ async function handleGetTabDiagnostic(message, sender) {
       forumRes.value.forum
     ) {
       forumDiag = forumRes.value.forum;
+    }
+    if (
+      mediaRes.status === "fulfilled" &&
+      mediaRes.value &&
+      mediaRes.value.media
+    ) {
+      mediaDiag = mediaRes.value.media;
     }
   }
 
@@ -3535,6 +4152,7 @@ async function handleGetTabDiagnostic(message, sender) {
       },
       guard: guardDiag,
       forum: forumDiag,
+      media: mediaDiag,
     },
     error_code: null,
     detail: null,
@@ -3809,14 +4427,28 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       case "BLOCK_ADULT_PAGE": {
+        if (sender.frameId !== 0) {
+          return {
+            ok: false,
+            status: 403,
+            data: null,
+            error_code: "INVALID_SENDER",
+            detail: "BLOCK_ADULT_PAGE must originate from top frame",
+            aborted: false,
+            timed_out: false,
+          };
+        }
         const settings = await getSettings();
         const blockCategory =
           message.category === "adult_forum_comments"
             ? "adult_forum_comments"
-            : "adult_heuristic";
+            : message.category === "adult_visual"
+              ? "adult_visual"
+              : "adult_heuristic";
         if (
           !settings.protectionEnabled ||
-          (blockCategory === "adult_forum_comments" && !settings.forumTextGuardEnabled)
+          (blockCategory === "adult_forum_comments" && !settings.forumTextGuardEnabled) ||
+          (blockCategory === "adult_visual" && !settings.visualLayer4Enabled)
         ) {
           return {
             ok: true,
@@ -3914,6 +4546,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return handleInferTextBatch(message, sender);
       }
 
+      case "ESCALATE_MEDIA_BATCH": {
+        return handleEscalateMediaBatch(message, sender);
+      }
+
       case "GET_TAB_DIAGNOSTIC": {
         return handleGetTabDiagnostic(message, sender);
       }
@@ -3987,11 +4623,15 @@ globalThis.__ChildSafeBackgroundTest = {
   encodePlayerRectCrop,
   handleEscalateVisualScan,
   handleInferTextBatch,
+  handleEscalateMediaBatch,
+  hashMediaUrl,
+  mediaUrlScoreCache,
   handleGetTabDiagnostic,
   isAllowedForumTextUrlBg,
   cancelVisualScan,
   cancelAllVisualScans,
   activeVisualScans,
+  activeMediaScans,
   visualScanStats,
   playerWatchStats,
   tabAudibleSince,

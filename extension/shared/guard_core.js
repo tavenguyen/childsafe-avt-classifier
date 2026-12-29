@@ -606,6 +606,28 @@
     return { matched: false, score: 0, tier: "none", pattern: null };
   }
 
+  const forumSuspicionListeners = new Set();
+
+  function emitForumSuspicion(detail) {
+    const payload =
+      detail && typeof detail === "object" ? { ...detail } : {};
+    for (const listener of Array.from(forumSuspicionListeners)) {
+      try {
+        listener(payload);
+      } catch (_err) {
+        // Ignore subscriber errors.
+      }
+    }
+  }
+
+  function onForumSuspicion(handler) {
+    if (typeof handler !== "function") return () => {};
+    forumSuspicionListeners.add(handler);
+    return () => {
+      forumSuspicionListeners.delete(handler);
+    };
+  }
+
   globalThis.ChildSafeGuardCore = {
     SAFE_HOST_ALLOWLIST,
     SAFE_TLD_SUFFIXES,
@@ -627,5 +649,7 @@
     hasWordOrPhrase,
     getHostWithoutTld,
     matchesAdultHostPattern,
+    emitForumSuspicion,
+    onForumSuspicion,
   };
 })();

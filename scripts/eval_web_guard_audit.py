@@ -72,6 +72,12 @@ AUDIT_TARGETS: tuple[AuditTarget, ...] = (
         runner="pytest",
         rel_path="tests/integration/test_visual_l4_e2e_contract.py",
     ),
+    AuditTarget(
+        domain="Per-Media Scroll Guard",
+        runner="node",
+        rel_path="tests/extension/test_media_feed_guard.mjs",
+        optional=False,
+    ),
 )
 
 

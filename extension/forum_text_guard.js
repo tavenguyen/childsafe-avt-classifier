@@ -321,6 +321,10 @@
       "clip sex",
       "ảnh nóng",
       "full không che",
+      "lộ clip",
+      "share ảnh",
+      "gái ngành",
+      "kèo fwb",
       "share link",
       "ib giá",
       "1 củ",
@@ -1595,6 +1599,17 @@
       diagState.candidates = Math.max(diagState.candidates, res.candidateCount || 0);
       diagState.blurredCount += res.blurredCount;
       diagState.sexualCount = totalSexualCount;
+
+      if (
+        totalSexualCount >= 1 &&
+        core &&
+        typeof core.emitForumSuspicion === "function"
+      ) {
+        core.emitForumSuspicion({
+          sexualCount: totalSexualCount,
+          blurredCount: diagState.blurredCount,
+        });
+      }
 
       if (res.aiCandidates && res.aiCandidates.length > 0) {
         const gen = scanGeneration;

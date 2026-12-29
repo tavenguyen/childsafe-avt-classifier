@@ -82,6 +82,12 @@
       "js": ["shared/guard_core.js", "forum_text_guard.js"],
       "run_at": "document_idle",
       "all_frames": false
+    },
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["shared/guard_core.js", "ui/player_curtain.js", "media_feed_guard.js"],
+      "run_at": "document_idle",
+      "all_frames": false
     }
   ],
   "web_accessible_resources": [
