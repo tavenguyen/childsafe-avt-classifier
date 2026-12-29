@@ -22,6 +22,7 @@
 
   const SAFE_CACHE_KEY = "localSafeSeenCache";
   const VISUAL_HOST_CACHE_KEY = "visualHostCache";
+  const VISUAL_SAFE_HOST_CACHE_KEY = "visualSafeHostCache";
 
   /**
    * Validates the configured backend URL per SEC-5.
@@ -202,7 +203,9 @@
         return;
       }
       try {
-        chrome.storage.local.remove([SAFE_CACHE_KEY, VISUAL_HOST_CACHE_KEY], () => {
+        chrome.storage.local.remove(
+          [SAFE_CACHE_KEY, VISUAL_HOST_CACHE_KEY, VISUAL_SAFE_HOST_CACHE_KEY],
+          () => {
           if (chrome.runtime && chrome.runtime.lastError) {
             resolve(false);
             return;

@@ -118,7 +118,9 @@
   const MIN_PLAYER_HEIGHT_PX = 200;
   const MIN_LARGE_IMG_WIDTH_PX = 150;
   const MIN_LARGE_IMG_HEIGHT_PX = 100;
+  const MIN_ICON_NATURAL_WIDTH_PX = 48;
   const LARGE_IMG_ESCALATE_COUNT = 6;
+  const VISUAL_SAFE_HOST_CACHE_KEY = "visualSafeHostCache";
 
   const T2_STRONG_HOST_PATTERNS = [
     "pornhub",
@@ -506,8 +508,21 @@
 
       const imgs = doc.querySelectorAll("img");
       for (let i = 0; i < imgs.length; i++) {
+        if (largeImgCount >= LARGE_IMG_ESCALATE_COUNT) {
+          break;
+        }
         const el = imgs[i];
         if (!el || typeof el.getBoundingClientRect !== "function") continue;
+        // PERF-4: skip tiny loaded icon images before triggering layout reflow
+        // (use 48px so CSS-stretched thumbnails / LQIP placeholders are still measured).
+        if (
+          el.complete === true &&
+          typeof el.naturalWidth === "number" &&
+          el.naturalWidth > 0 &&
+          el.naturalWidth < MIN_ICON_NATURAL_WIDTH_PX
+        ) {
+          continue;
+        }
         const rect = el.getBoundingClientRect();
         if (
           rect.width >= MIN_LARGE_IMG_WIDTH_PX &&
@@ -515,6 +530,9 @@
           isRectIntersectingViewport(rect, vw, vh)
         ) {
           largeImgCount++;
+          if (largeImgCount >= LARGE_IMG_ESCALATE_COUNT) {
+            break;
+          }
         }
       }
     }
@@ -746,8 +764,21 @@
     return t1 + t2 + t3 + t4 + t5 + t6;
   }
 
-  function readGuardSettings(callback) {
-    const defaults = { protectionEnabled: true, visualLayer4Enabled: true };
+  function readGuardSettings(hostname, callback) {
+    if (typeof hostname === "function") {
+      callback = hostname;
+      hostname = "";
+    }
+    const defaults = {
+      protectionEnabled: true,
+      visualLayer4Enabled: true,
+      isVisualSafeCached: false,
+    };
+    const storageDefaults = {
+      protectionEnabled: true,
+      visualLayer4Enabled: true,
+      [VISUAL_SAFE_HOST_CACHE_KEY]: {},
+    };
     try {
       if (
         typeof chrome === "undefined" ||
@@ -758,15 +789,23 @@
         callback(defaults);
         return;
       }
-      chrome.storage.local.get(defaults, (result) => {
+      chrome.storage.local.get(storageDefaults, (result) => {
         try {
           if (chrome.runtime && chrome.runtime.lastError) {
             callback(defaults);
             return;
           }
+          const safeMap = result && result[VISUAL_SAFE_HOST_CACHE_KEY];
+          const expiresAt =
+            hostname && safeMap && typeof safeMap === "object"
+              ? safeMap[hostname]
+              : undefined;
+          const isVisualSafeCached =
+            typeof expiresAt === "number" && expiresAt > Date.now();
           callback({
             protectionEnabled: result ? result.protectionEnabled !== false : true,
             visualLayer4Enabled: result ? result.visualLayer4Enabled !== false : true,
+            isVisualSafeCached,
           });
         } catch (_err) {
           callback(defaults);
@@ -846,7 +885,7 @@
     const hostname = normalizeHostname(window.location.hostname);
     if (!hostname || isSafeHost(hostname)) return;
 
-    readGuardSettings((settings) => {
+    readGuardSettings(hostname, (settings) => {
       if (!settings.protectionEnabled) return;
 
       let blocked = false;
@@ -951,17 +990,20 @@
         const hash = String(window.location.hash || "");
         if (isSensitivePageForCapture(hostname, pathname, { hash })) return;
 
-        const signals = detectGreyZoneSignals(currentScore);
-        if (!staticScanSent && signals.shouldEscalate) {
-          staticScanSent = true;
-          // P2-W3: NEVER blur DOM before sending ESCALATE_VISUAL_SCAN.
-          sendEscalateVisualScan({
-            mode: "static_tiles",
-            score: currentScore,
-            playerRect: signals.playerRect,
-            viewportWidth: window.innerWidth,
-            viewportHeight: window.innerHeight,
-          });
+        // PERF-4: skip detectGreyZoneSignals() when static_tiles was already sent or host is cached safe.
+        if (!staticScanSent && !settings.isVisualSafeCached) {
+          const signals = detectGreyZoneSignals(currentScore);
+          if (signals.shouldEscalate) {
+            staticScanSent = true;
+            // P2-W3: NEVER blur DOM before sending ESCALATE_VISUAL_SCAN.
+            sendEscalateVisualScan({
+              mode: "static_tiles",
+              score: currentScore,
+              playerRect: signals.playerRect,
+              viewportWidth: window.innerWidth,
+              viewportHeight: window.innerHeight,
+            });
+          }
         }
 
         attachVideoPlayBurstListener();

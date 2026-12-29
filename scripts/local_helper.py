@@ -33,6 +33,7 @@ import tempfile
 import threading
 import time
 import wave
+import weakref
 from collections import OrderedDict
 from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
@@ -157,6 +158,12 @@ _ALLOWED_LANG_CODES = frozenset({
 })
 _DEFAULT_AV_DURATION_SEC = 2.0
 _MAX_TR_DURATION_SEC = 10.0
+_FFMPEG_THREADS = "2"
+_FFMPEG_MAX_CONCURRENT = 2
+_FFMPEG_SEMAPHORE_LOCK = threading.Lock()
+_FFMPEG_SEMAPHORES: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, asyncio.Semaphore
+] = weakref.WeakKeyDictionary()
 
 _CAPTION_MAX_BYTES = 2 * 1024 * 1024  # 2 MB
 _CAPTION_FETCH_TIMEOUT_SEC = 4.0
@@ -497,28 +504,40 @@ def _install_windows_no_window_for_ytdlp() -> None:
         _YTDLP_NO_WINDOW_INSTALLED = True
 
 
+def _get_ffmpeg_semaphore() -> asyncio.Semaphore:
+    """Return a lazy per-event-loop semaphore capping concurrent ffmpeg subprocesses."""
+    loop = asyncio.get_running_loop()
+    with _FFMPEG_SEMAPHORE_LOCK:
+        sem = _FFMPEG_SEMAPHORES.get(loop)
+        if sem is None:
+            sem = asyncio.Semaphore(_FFMPEG_MAX_CONCURRENT)
+            _FFMPEG_SEMAPHORES[loop] = sem
+        return sem
+
+
 async def _run_ffmpeg_to_stdout(
     cmd: list[str],
     *,
     timeout_sec: float,
 ) -> tuple[int | None, bytes]:
     """Run ffmpeg argv safely (no shell) and return (returncode, stdout_bytes)."""
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-        start_new_session=(os.name != "nt"),
-        **_windows_no_window_kwargs(),
-    )
-    try:
-        stdout_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
-    except (TimeoutError, asyncio.CancelledError):
-        _kill_process_group(proc)
-        with contextlib.suppress(TimeoutError, OSError, ProcessLookupError):
-            await asyncio.wait_for(proc.wait(), timeout=2.0)
-        raise
-    return proc.returncode, stdout_bytes or b""
+    async with _get_ffmpeg_semaphore():
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=(os.name != "nt"),
+            **_windows_no_window_kwargs(),
+        )
+        try:
+            stdout_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+        except (TimeoutError, asyncio.CancelledError):
+            _kill_process_group(proc)
+            with contextlib.suppress(TimeoutError, OSError, ProcessLookupError):
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            raise
+        return proc.returncode, stdout_bytes or b""
 
 
 async def _extract_local_thumb_pair(
@@ -758,6 +777,8 @@ def build_av_chunk_ffmpeg_cmd(
         cmd.extend(_remote_ffmpeg_security_args(video_url, audio_url))
         if ua:
             cmd.extend(["-user_agent", ua])
+    if not (is_local and stream_copy):
+        cmd.extend(["-threads", _FFMPEG_THREADS])
     cmd.extend(["-ss", f"{safe_start:.3f}", "-i", video_url])
     if audio_url and audio_url != video_url:
         if not is_local and ua:
@@ -803,7 +824,7 @@ def build_av_chunk_ffmpeg_cmd(
                 "-crf",
                 "32",
                 "-threads",
-                "2",
+                _FFMPEG_THREADS,
                 "-pix_fmt",
                 "yuv420p",
                 "-c:a",
@@ -835,7 +856,7 @@ def build_av_chunk_ffmpeg_cmd(
             "-crf",
             "32",
             "-threads",
-            "2",
+            _FFMPEG_THREADS,
             "-pix_fmt",
             "yuv420p",
             "-c:a",
@@ -878,7 +899,7 @@ def build_rolling_segment_ffmpeg_cmd(
     ]
     if ua:
         cmd.extend(["-user_agent", ua])
-    cmd.extend(["-ss", f"{safe_start:.3f}", "-i", video_url])
+    cmd.extend(["-threads", _FFMPEG_THREADS, "-ss", f"{safe_start:.3f}", "-i", video_url])
     if audio_url and audio_url != video_url:
         if ua:
             cmd.extend(["-user_agent", ua])
@@ -909,7 +930,7 @@ def build_rolling_segment_ffmpeg_cmd(
             "-crf",
             "32",
             "-threads",
-            "2",
+            _FFMPEG_THREADS,
             "-pix_fmt",
             "yuv420p",
             "-c:a",
@@ -981,6 +1002,8 @@ def build_tr_chunk_ffmpeg_cmd(
             "16000",
             "-c:a",
             "pcm_s16le",
+            "-threads",
+            _FFMPEG_THREADS,
             "-f",
             "wav",
             str(out_path),
@@ -1630,6 +1653,8 @@ async def compress_wav_to_m4a_bytes(
             str(in_path),
             "-c:a",
             "aac",
+            "-threads",
+            _FFMPEG_THREADS,
             "-ar",
             "16000",
             "-ac",
@@ -2382,27 +2407,28 @@ async def _run_ffmpeg_to_bytes(
     proc_registry: set[asyncio.subprocess.Process] | None = None,
 ) -> bytes:
     """Execute ffmpeg argv safely (no shell), enforce timeout and max byte cap."""
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.PIPE,
-        start_new_session=(os.name != "nt"),
-        **_windows_no_window_kwargs(),
-    )
-    if proc_registry is not None:
-        proc_registry.add(proc)
-    try:
-        try:
-            _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
-        except (TimeoutError, asyncio.CancelledError):
-            _kill_process_group(proc)
-            with contextlib.suppress(TimeoutError, OSError, ProcessLookupError):
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
-            raise
-    finally:
+    async with _get_ffmpeg_semaphore():
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=(os.name != "nt"),
+            **_windows_no_window_kwargs(),
+        )
         if proc_registry is not None:
-            proc_registry.discard(proc)
+            proc_registry.add(proc)
+        try:
+            try:
+                _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+            except (TimeoutError, asyncio.CancelledError):
+                _kill_process_group(proc)
+                with contextlib.suppress(TimeoutError, OSError, ProcessLookupError):
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                raise
+        finally:
+            if proc_registry is not None:
+                proc_registry.discard(proc)
 
     if proc.returncode != 0:
         err_preview = (stderr_bytes or b"").decode("utf-8", errors="replace").splitlines()
@@ -2443,27 +2469,28 @@ async def _run_ffmpeg_to_file(
     raise_on_error: bool = False,
 ) -> bool:
     """Execute ffmpeg argv safely (no shell) into out_path; return True if size is valid."""
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.PIPE,
-        start_new_session=(os.name != "nt"),
-        **_windows_no_window_kwargs(),
-    )
-    if proc_registry is not None:
-        proc_registry.add(proc)
-    try:
-        try:
-            _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
-        except (TimeoutError, asyncio.CancelledError):
-            _kill_process_group(proc)
-            with contextlib.suppress(TimeoutError, OSError, ProcessLookupError):
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
-            raise
-    finally:
+    async with _get_ffmpeg_semaphore():
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=(os.name != "nt"),
+            **_windows_no_window_kwargs(),
+        )
         if proc_registry is not None:
-            proc_registry.discard(proc)
+            proc_registry.add(proc)
+        try:
+            try:
+                _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+            except (TimeoutError, asyncio.CancelledError):
+                _kill_process_group(proc)
+                with contextlib.suppress(TimeoutError, OSError, ProcessLookupError):
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                raise
+        finally:
+            if proc_registry is not None:
+                proc_registry.discard(proc)
 
     if proc.returncode != 0:
         err_preview = (stderr_bytes or b"").decode("utf-8", errors="replace").splitlines()

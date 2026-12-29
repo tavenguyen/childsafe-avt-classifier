@@ -8,7 +8,8 @@
 
 const DEFAULT_BACKEND_URL =
   "https://tavenguyen--childsafe-avt-backend-childsafebackend-web.us-east.modal.run";
-const URL_CACHE_TTL_MS = 10 * 60 * 1000; // 10 min
+const URL_CACHE_TTL_MS = 60 * 60 * 1000; // 60 min
+const URL_CACHE_MAX_ENTRIES = 500;
 const URL_CACHE_PREFIX = "url_check:";
 const STATIC_RULESET_ID = "childsafe_static_blocklist";
 const OFFLINE_LONGTAIL_PATH = "rules/blocklist_longtail.txt";
@@ -61,14 +62,18 @@ const ALLOWED_MESSAGE_TYPES = new Set([
 const VISUAL_HOST_CACHE_KEY = "visualHostCache";
 const VISUAL_HOST_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const VISUAL_HOST_CACHE_MAX_ENTRIES = 500;
+const VISUAL_SAFE_HOST_CACHE_KEY = "visualSafeHostCache";
+const VISUAL_SAFE_HOST_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const VISUAL_SAFE_HOST_CACHE_MAX_ENTRIES = 500;
+const VISUAL_SAFE_MAX_TILE_NSFW = 0.35;
 const VISUAL_SCAN_COOLDOWN_MS = 10_000;
 const MAX_VISUAL_SCANS_PER_PAGE = 2;
 const VISUAL_BURST_FRAMES = 4;
 const VISUAL_BURST_INTERVAL_MS = 550;
 const VISUAL_MAX_PAYLOAD_BYTES = 200 * 1024;
 const VISUAL_TILE_SIZE = 224;
-const VISUAL_JPEG_QUALITY = 0.72;
-const VISUAL_JPEG_FALLBACK_QUALITY = 0.55;
+const VISUAL_JPEG_QUALITY = 0.65;
+const VISUAL_JPEG_FALLBACK_QUALITY = 0.50;
 const VISUAL_CAPTURE_QUALITY = 72;
 const VISUAL_HIGH_CONF_TILE_THRESHOLD = 0.88;
 const VISUAL_INFER_TIMEOUT_MS = 8_000;
@@ -211,6 +216,19 @@ let visualHostCacheMemory = Object.create(null);
 let visualHostCacheHydrated = false;
 /** @type {Promise<void> | null} */
 let visualHostCacheReady = null;
+/**
+ * In-memory mirror of visualSafeHostCache for < 1 ms static_tiles skip lookup.
+ * @type {Record<string, number>}
+ */
+let visualSafeHostCacheMemory = Object.create(null);
+let visualSafeHostCacheHydrated = false;
+/** @type {Promise<void> | null} */
+let visualSafeHostCacheReady = null;
+/**
+ * In-memory URL check cache (bounded to URL_CACHE_MAX_ENTRIES) checked before chrome.storage.session.
+ * @type {Map<string, { blocked: boolean, category: string | null, expiresAt: number }>}
+ */
+const urlCheckMemoryCache = new Map();
 let settingsHydrated = false;
 /** @type {Promise<void> | null} */
 let settingsReady = null;
@@ -507,6 +525,21 @@ function isSafeHostBg(rawHostname) {
   return false;
 }
 
+function isFastSafeHost(rawHostname) {
+  return isSafeHostBg(rawHostname);
+}
+
+function isLocalHelperBackendUrl(backendUrl) {
+  if (typeof backendUrl !== "string" || !backendUrl) return false;
+  try {
+    const parsed = new URL(backendUrl);
+    const host = parsed.hostname.toLowerCase();
+    return parsed.protocol === "http:" && (host === "127.0.0.1" || host === "localhost");
+  } catch {
+    return false;
+  }
+}
+
 function hasSensitivePathSegmentBg(pathname, hash) {
   const checkPart = (raw) => {
     if (typeof raw !== "string" || !raw) return false;
@@ -761,6 +794,11 @@ async function persistVisualBlockedHost(hostname) {
   } else if (!visualHostCacheHydrated) {
     await syncVisualHostCacheFromStorage();
   }
+  if (visualSafeHostCacheReady) {
+    await visualSafeHostCacheReady;
+  } else if (!visualSafeHostCacheHydrated) {
+    await syncVisualSafeHostCacheFromStorage();
+  }
   const now = Date.now();
   const expiresAt = now + VISUAL_HOST_CACHE_TTL_MS;
 
@@ -783,8 +821,99 @@ async function persistVisualBlockedHost(hostname) {
   }
 
   visualHostCacheMemory = next;
+  const storagePatch = { [VISUAL_HOST_CACHE_KEY]: { ...next } };
+  if (visualSafeHostCacheReady) {
+    await visualSafeHostCacheReady;
+  } else if (!visualSafeHostCacheHydrated) {
+    await syncVisualSafeHostCacheFromStorage();
+  }
+  if (Object.prototype.hasOwnProperty.call(visualSafeHostCacheMemory, key)) {
+    delete visualSafeHostCacheMemory[key];
+    storagePatch[VISUAL_SAFE_HOST_CACHE_KEY] = { ...visualSafeHostCacheMemory };
+  }
   try {
-    await chrome.storage.local.set({ [VISUAL_HOST_CACHE_KEY]: { ...next } });
+    await chrome.storage.local.set(storagePatch);
+  } catch {
+    // Ignore storage quota errors.
+  }
+}
+
+/**
+ * Loads visualSafeHostCache from chrome.storage.local into memory and prunes expired entries.
+ */
+async function syncVisualSafeHostCacheFromStorage() {
+  try {
+    const stored = await chrome.storage.local.get({ [VISUAL_SAFE_HOST_CACHE_KEY]: {} });
+    const raw = stored && stored[VISUAL_SAFE_HOST_CACHE_KEY];
+    const next = Object.create(null);
+    const now = Date.now();
+    if (raw && typeof raw === "object") {
+      for (const [domain, expiresAt] of Object.entries(raw)) {
+        if (typeof expiresAt === "number" && expiresAt > now) {
+          next[domain.toLowerCase()] = expiresAt;
+        }
+      }
+    }
+    visualSafeHostCacheMemory = next;
+  } catch {
+    visualSafeHostCacheMemory = Object.create(null);
+  } finally {
+    visualSafeHostCacheHydrated = true;
+  }
+}
+
+/**
+ * Checks in-memory visualSafeHostCache (< 1 ms) for a verified-safe hostname.
+ * @param {string} hostname
+ * @returns {boolean}
+ */
+function isHostInVisualSafeCache(hostname) {
+  if (!hostname) return false;
+  const key = hostname.toLowerCase();
+  const expiresAt = visualSafeHostCacheMemory[key];
+  if (typeof expiresAt !== "number") return false;
+  if (expiresAt <= Date.now()) {
+    delete visualSafeHostCacheMemory[key];
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Persists a verified-safe domain into visualSafeHostCache (TTL 24h, max 500 entries).
+ * @param {string} hostname
+ */
+async function persistVisualSafeHost(hostname) {
+  const key = typeof hostname === "string" ? hostname.trim().toLowerCase() : "";
+  if (!key) return;
+  if (visualSafeHostCacheReady) {
+    await visualSafeHostCacheReady;
+  } else if (!visualSafeHostCacheHydrated) {
+    await syncVisualSafeHostCacheFromStorage();
+  }
+  const now = Date.now();
+  const expiresAt = now + VISUAL_SAFE_HOST_CACHE_TTL_MS;
+
+  const next = Object.create(null);
+  for (const [domain, exp] of Object.entries(visualSafeHostCacheMemory)) {
+    if (typeof exp === "number" && exp > now) {
+      next[domain] = exp;
+    }
+  }
+  next[key] = expiresAt;
+
+  const entries = Object.entries(next);
+  if (entries.length > VISUAL_SAFE_HOST_CACHE_MAX_ENTRIES) {
+    entries.sort((a, b) => a[1] - b[1]);
+    const trimCount = entries.length - VISUAL_SAFE_HOST_CACHE_MAX_ENTRIES;
+    for (let i = 0; i < trimCount; i++) {
+      delete next[entries[i][0]];
+    }
+  }
+
+  visualSafeHostCacheMemory = next;
+  try {
+    await chrome.storage.local.set({ [VISUAL_SAFE_HOST_CACHE_KEY]: { ...next } });
   } catch {
     // Ignore storage quota errors.
   }
@@ -873,14 +1002,13 @@ async function dataUrlToImageBitmap(dataUrl) {
  */
 async function encodeStaticTiles(dataUrl, quality) {
   const bitmap = await dataUrlToImageBitmap(dataUrl);
-  const frames = [];
   try {
     const w = bitmap.width;
     const h = bitmap.height;
     const hw = Math.max(1, Math.floor(w / 2));
     const hh = Math.max(1, Math.floor(h / 2));
 
-    // 1 full frame + 4 quadrants (2x2)
+    // 1 full frame + 4 quadrants (2x2), encoded in parallel
     const regions = [
       [0, 0, w, h],
       [0, 0, hw, hh],
@@ -888,11 +1016,11 @@ async function encodeStaticTiles(dataUrl, quality) {
       [0, hh, hw, h - hh],
       [hw, hh, w - hw, h - hh],
     ];
-    for (let i = 0; i < regions.length; i++) {
-      const [sx, sy, sw, sh] = regions[i];
-      frames.push(await cropBitmapToJpegBytes(bitmap, sx, sy, sw, sh, quality));
-    }
-    return frames;
+    return await Promise.all(
+      regions.map(([sx, sy, sw, sh]) =>
+        cropBitmapToJpegBytes(bitmap, sx, sy, sw, sh, quality)
+      )
+    );
   } finally {
     if (typeof bitmap.close === "function") {
       bitmap.close();
@@ -1036,6 +1164,11 @@ async function handleEscalateVisualScan(message, sender, tabId) {
   } else if (!visualHostCacheHydrated) {
     await syncVisualHostCacheFromStorage();
   }
+  if (visualSafeHostCacheReady) {
+    await visualSafeHostCacheReady;
+  } else if (!visualSafeHostCacheHydrated) {
+    await syncVisualSafeHostCacheFromStorage();
+  }
 
   let initialTab;
   try {
@@ -1119,6 +1252,19 @@ async function handleEscalateVisualScan(message, sender, tabId) {
     };
   }
 
+  const mode = message.mode === "video_burst" ? "video_burst" : "static_tiles";
+  if (mode === "static_tiles" && isHostInVisualSafeCache(hostname)) {
+    return {
+      ok: true,
+      status: 200,
+      data: { action: "SKIPPED", reason: "safe_cache_hit" },
+      error_code: null,
+      detail: null,
+      aborted: false,
+      timed_out: false,
+    };
+  }
+
   // MAJOR-5: verify host permission via chrome.permissions.contains when API exists.
   if (
     typeof chrome !== "undefined" &&
@@ -1153,7 +1299,6 @@ async function handleEscalateVisualScan(message, sender, tabId) {
     }
   }
 
-  const mode = message.mode === "video_burst" ? "video_burst" : "static_tiles";
   const score = clampVisualScore(message.score);
 
   // Enforce per-page cap and per-mode cooldown (allows video_burst upgrade after static_tiles).
@@ -1513,6 +1658,25 @@ async function handleEscalateVisualScan(message, sender, tabId) {
           await redirectTabToBlocked(effectiveTabId, hostname, "adult_visual");
         }
       }
+    } else if (mode === "static_tiles" && !scanState.cancelled && payload.action === "ALLOW" && score === 0) {
+      let maxTileNsfw = 1.0;
+      if (typeof payload.max_tile_nsfw === "number" && Number.isFinite(payload.max_tile_nsfw)) {
+        maxTileNsfw = payload.max_tile_nsfw;
+      } else if (Array.isArray(payload.tile_nsfw_probs) && payload.tile_nsfw_probs.length > 0) {
+        let localMax = -Infinity;
+        for (let i = 0; i < payload.tile_nsfw_probs.length; i++) {
+          const v = payload.tile_nsfw_probs[i];
+          if (typeof v === "number" && Number.isFinite(v) && v > localMax) {
+            localMax = v;
+          }
+        }
+        if (localMax !== -Infinity) {
+          maxTileNsfw = localMax;
+        }
+      }
+      if (maxTileNsfw >= 0 && maxTileNsfw < VISUAL_SAFE_MAX_TILE_NSFW) {
+        await persistVisualSafeHost(hostname);
+      }
     }
 
     return {
@@ -1550,6 +1714,18 @@ async function syncDnrRuleset(enabled) {
     return;
   }
   try {
+    if (typeof chrome.declarativeNetRequest.getEnabledRulesets === "function") {
+      try {
+        const currentEnabled = await chrome.declarativeNetRequest.getEnabledRulesets();
+        const isCurrentlyEnabled =
+          Array.isArray(currentEnabled) && currentEnabled.includes(STATIC_RULESET_ID);
+        if (Boolean(enabled) === isCurrentlyEnabled) {
+          return;
+        }
+      } catch {
+        // Fall through to updateEnabledRulesets if getEnabledRulesets probe fails.
+      }
+    }
     await chrome.declarativeNetRequest.updateEnabledRulesets({
       enableRulesetIds: enabled ? [STATIC_RULESET_ID] : [],
       disableRulesetIds: enabled ? [] : [STATIC_RULESET_ID],
@@ -1882,9 +2058,34 @@ async function backendFetch({
   }
 }
 
+function getUrlCheckMemoryEntry(hostname) {
+  const entry = urlCheckMemoryCache.get(hostname);
+  if (!entry) return null;
+  if (typeof entry.expiresAt !== "number" || entry.expiresAt <= Date.now()) {
+    urlCheckMemoryCache.delete(hostname);
+    return null;
+  }
+  return entry;
+}
+
+function setUrlCheckMemoryEntry(hostname, value) {
+  if (!hostname || !value) return;
+  if (urlCheckMemoryCache.has(hostname)) {
+    urlCheckMemoryCache.delete(hostname);
+  }
+  urlCheckMemoryCache.set(hostname, value);
+  while (urlCheckMemoryCache.size > URL_CACHE_MAX_ENTRIES) {
+    const oldestKey = urlCheckMemoryCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    urlCheckMemoryCache.delete(oldestKey);
+  }
+}
+
 /**
- * Checks a hostname via chrome.storage.session cache (TTL 10 min) or POST /api/v1/url/check.
- * Sends ONLY the hostname (never path or query).
+ * Checks a hostname via in-memory Map / chrome.storage.session cache (TTL 60 min)
+ * or POST /api/v1/url/check. Sends ONLY the hostname (never path or query).
+ * When using Local Helper (127.0.0.1 / localhost), skips V8 parsing of blocklist_longtail.txt
+ * and only falls back to it if the local HTTP check fails with a network error.
  *
  * @param {string} hostname
  * @param {number} tabId
@@ -1893,36 +2094,46 @@ async function checkHostnameAndRedirect(hostname, tabId) {
   const settings = await getSettings();
   if (!settings.protectionEnabled) return;
 
-  // Offline Layer 2: check in-memory long-tail blocklist before any network call.
-  const offlineSet = await loadOfflineLongtailSet();
-  if (matchesOfflineLongtail(hostname, offlineSet)) {
+  const isLocalHelper = isLocalHelperBackendUrl(settings.backendUrl);
+  const cacheKey = `${URL_CACHE_PREFIX}${hostname}`;
+
+  const tryOfflineLongtailBlock = async () => {
+    const offlineSet = await loadOfflineLongtailSet();
+    if (!matchesOfflineLongtail(hostname, offlineSet)) return false;
     markTabBlocked(tabId);
-    const offlineCacheKey = `${URL_CACHE_PREFIX}${hostname}`;
+    const offlineEntry = {
+      blocked: true,
+      category: "adult_offline",
+      expiresAt: Date.now() + URL_CACHE_TTL_MS,
+    };
+    setUrlCheckMemoryEntry(hostname, offlineEntry);
     try {
-      await chrome.storage.session.set({
-        [offlineCacheKey]: {
-          blocked: true,
-          category: "adult_offline",
-          expiresAt: Date.now() + URL_CACHE_TTL_MS,
-        },
-      });
+      await chrome.storage.session.set({ [cacheKey]: offlineEntry });
     } catch {
       // Ignore session storage quota errors.
     }
     await redirectTabToBlocked(tabId, hostname, "adult_offline");
-    return;
+    return true;
+  };
+
+  // Remote backend mode: check offline long-tail blocklist before any network call.
+  if (!isLocalHelper) {
+    const hitOffline = await tryOfflineLongtailBlock();
+    if (hitOffline) return;
   }
 
-  const cacheKey = `${URL_CACHE_PREFIX}${hostname}`;
-  let cached = null;
-  try {
-    const entry = await chrome.storage.session.get(cacheKey);
-    const val = entry[cacheKey];
-    if (val && typeof val.expiresAt === "number" && val.expiresAt > Date.now()) {
-      cached = val;
+  let cached = getUrlCheckMemoryEntry(hostname);
+  if (!cached) {
+    try {
+      const entry = await chrome.storage.session.get(cacheKey);
+      const val = entry[cacheKey];
+      if (val && typeof val.expiresAt === "number" && val.expiresAt > Date.now()) {
+        cached = val;
+        setUrlCheckMemoryEntry(hostname, val);
+      }
+    } catch {
+      cached = null;
     }
-  } catch {
-    cached = null;
   }
 
   let blocked = false;
@@ -1941,20 +2152,28 @@ async function checkHostnameAndRedirect(hostname, tabId) {
       maxRetries: 0,
     });
 
-    if (!result.ok || !result.data) return;
+    if (!result.ok || !result.data) {
+      if (
+        isLocalHelper &&
+        (result.error_code === "NETWORK_ERROR" || result.error_code === "CLIENT_TIMEOUT")
+      ) {
+        await tryOfflineLongtailBlock();
+      }
+      return;
+    }
 
     blocked = Boolean(result.data.blocked);
     category =
       typeof result.data.category === "string" ? result.data.category : null;
 
+    const cacheEntry = {
+      blocked,
+      category,
+      expiresAt: Date.now() + URL_CACHE_TTL_MS,
+    };
+    setUrlCheckMemoryEntry(hostname, cacheEntry);
     try {
-      await chrome.storage.session.set({
-        [cacheKey]: {
-          blocked,
-          category,
-          expiresAt: Date.now() + URL_CACHE_TTL_MS,
-        },
-      });
+      await chrome.storage.session.set({ [cacheKey]: cacheEntry });
     } catch {
       // Ignore session storage quota errors.
     }
@@ -2075,6 +2294,9 @@ chrome.webNavigation.onCommitted.addListener((details) => {
     })().catch(() => {});
   }
 
+  // PERF-3: skip offline long-tail parse and /api/v1/url/check for core safe hosts.
+  if (isFastSafeHost(hostname)) return;
+
   // Layer 2: skip IP literals, .local, .internal, invalid RFC-1035 hostnames.
   if (isSkippableHostname(hostname)) return;
 
@@ -2142,18 +2364,18 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   recentlyBlockedTabs.delete(tabId);
 });
 
-// Keep static DNR ruleset & in-memory toggle flags aligned across SW init and changes.
+// Keep in-memory toggle flags & caches aligned across SW init; sync DNR only on lifecycle/changes.
 settingsReady = getSettings()
   .then((settings) => {
     protectionEnabledMemory = settings.protectionEnabled;
     visualLayer4EnabledMemory = settings.visualLayer4Enabled;
     settingsHydrated = true;
-    return syncDnrRuleset(settings.protectionEnabled);
   })
   .catch(() => {
     settingsHydrated = true;
   });
 visualHostCacheReady = syncVisualHostCacheFromStorage().catch(() => {});
+visualSafeHostCacheReady = syncVisualSafeHostCacheFromStorage().catch(() => {});
 
 if (chrome.runtime.onStartup) {
   chrome.runtime.onStartup.addListener(() => {
@@ -2188,6 +2410,15 @@ if (chrome.storage && chrome.storage.onChanged) {
         visualHostCacheHydrated = true;
       } else {
         visualHostCacheReady = syncVisualHostCacheFromStorage().catch(() => {});
+      }
+    }
+    if (changes[VISUAL_SAFE_HOST_CACHE_KEY]) {
+      const newVal = changes[VISUAL_SAFE_HOST_CACHE_KEY].newValue;
+      if (!newVal || typeof newVal !== "object") {
+        visualSafeHostCacheMemory = Object.create(null);
+        visualSafeHostCacheHydrated = true;
+      } else {
+        visualSafeHostCacheReady = syncVisualSafeHostCacheFromStorage().catch(() => {});
       }
     }
   });
@@ -2543,6 +2774,11 @@ globalThis.__ChildSafeBackgroundTest = {
   VISUAL_HOST_CACHE_KEY,
   VISUAL_HOST_CACHE_TTL_MS,
   VISUAL_HOST_CACHE_MAX_ENTRIES,
+  VISUAL_SAFE_HOST_CACHE_KEY,
+  VISUAL_SAFE_HOST_CACHE_TTL_MS,
+  VISUAL_SAFE_HOST_CACHE_MAX_ENTRIES,
+  VISUAL_JPEG_QUALITY,
+  VISUAL_JPEG_FALLBACK_QUALITY,
   VISUAL_SCAN_COOLDOWN_MS,
   MAX_VISUAL_SCANS_PER_PAGE,
   VISUAL_BURST_FRAMES,
@@ -2556,6 +2792,14 @@ globalThis.__ChildSafeBackgroundTest = {
   persistVisualBlockedHost,
   syncVisualHostCacheFromStorage,
   isHostInVisualCache,
+  persistVisualSafeHost,
+  syncVisualSafeHostCacheFromStorage,
+  isHostInVisualSafeCache,
+  syncDnrRuleset,
+  isFastSafeHost,
+  isLocalHelperBackendUrl,
+  checkHostnameAndRedirect,
+  loadOfflineLongtailSet,
   isPrivateOrLocalHostBg,
   isSafeHostBg,
   hasSensitivePathSegmentBg,

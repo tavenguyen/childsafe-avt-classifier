@@ -36,6 +36,7 @@ function createChromeMock(initialStorage = {}) {
     protectionEnabled: true,
     visualLayer4Enabled: true,
     visualHostCache: {},
+    visualSafeHostCache: {},
     ...initialStorage,
   };
 
@@ -59,6 +60,9 @@ function createChromeMock(initialStorage = {}) {
     storageData,
     listeners,
     onCaptureHook: null,
+    enabledRulesets: ["childsafe_static_blocklist"],
+    updateEnabledRulesetsCalls: 0,
+    longtailFetchCalls: 0,
     mockJpegSize: 8,
     bitmapWidth: 1280,
     bitmapHeight: 720,
@@ -128,7 +132,18 @@ function createChromeMock(initialStorage = {}) {
       },
     },
     declarativeNetRequest: {
-      async updateEnabledRulesets() {},
+      async getEnabledRulesets() {
+        return [...state.enabledRulesets];
+      },
+      async updateEnabledRulesets(opts) {
+        state.updateEnabledRulesetsCalls += 1;
+        const enable = Array.isArray(opts && opts.enableRulesetIds) ? opts.enableRulesetIds : [];
+        const disable = Array.isArray(opts && opts.disableRulesetIds) ? opts.disableRulesetIds : [];
+        const next = new Set(state.enabledRulesets);
+        for (const id of disable) next.delete(id);
+        for (const id of enable) next.add(id);
+        state.enabledRulesets = [...next];
+      },
     },
     webNavigation: {
       onCommitted: makeEvent(listeners.onCommitted),
@@ -171,6 +186,14 @@ function loadBackgroundWithMock(initialStorage = {}) {
         ok: true,
         status: 200,
         blob: async () => ({ size: 16 }),
+      };
+    }
+    if (typeof url === "string" && url.includes("blocklist_longtail.txt")) {
+      state.longtailFetchCalls += 1;
+      return {
+        ok: true,
+        status: 200,
+        text: async () => "blocked-longtail.example\n",
       };
     }
     state.fetchCalls.push({ url, init });
@@ -881,4 +904,283 @@ test("manifest.json grants <all_urls> for captureVisibleTab while keeping adult_
   assert.ok(adultScript);
   assert.deepEqual(adultScript.matches, ["http://*/*", "https://*/*"]);
   assert.equal(adultScript.all_frames, false);
+});
+
+test("PERF-2: syncDnrRuleset is idempotent and skips updateEnabledRulesets when state matches", async () => {
+  const { bg, state } = loadBackgroundWithMock();
+  // SW wake-up must NOT call updateEnabledRulesets
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(state.updateEnabledRulesetsCalls, 0);
+
+  // Desired state matches already-enabled ruleset -> 0 calls
+  await bg.syncDnrRuleset(true);
+  assert.equal(state.updateEnabledRulesetsCalls, 0);
+
+  // Transition to disabled -> 1 call
+  await bg.syncDnrRuleset(false);
+  assert.equal(state.updateEnabledRulesetsCalls, 1);
+  assert.deepEqual(state.enabledRulesets, []);
+
+  // Desired state matches already-disabled ruleset -> still 1 call
+  await bg.syncDnrRuleset(false);
+  assert.equal(state.updateEnabledRulesetsCalls, 1);
+
+  // Transition back to enabled -> 2 calls
+  await bg.syncDnrRuleset(true);
+  assert.equal(state.updateEnabledRulesetsCalls, 2);
+  assert.deepEqual(state.enabledRulesets, ["childsafe_static_blocklist"]);
+});
+
+test("PERF-3: webNavigation.onCommitted skips longtail parse and /api/v1/url/check for core safe hosts", async () => {
+  const { state } = loadBackgroundWithMock({ backendUrl: "http://127.0.0.1:8000" });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  for (const host of ["google.com", "github.com", "vnexpress.net"]) {
+    state.listeners.onCommitted.forEach((fn) =>
+      fn({ frameId: 0, tabId: 500, url: `https://${host}/path` })
+    );
+  }
+  await new Promise((resolve) => setTimeout(resolve, 30));
+
+  assert.equal(state.longtailFetchCalls, 0, "Safe hosts must not trigger blocklist_longtail.txt load");
+  assert.equal(
+    state.fetchCalls.filter((c) => String(c.url).includes("/api/v1/url/check")).length,
+    0,
+    "Safe hosts must not trigger POST /api/v1/url/check"
+  );
+});
+
+test("PERF-3: checkHostnameAndRedirect skips blocklist_longtail.txt when using Local Helper", async () => {
+  const { bg, state } = loadBackgroundWithMock({ backendUrl: "http://127.0.0.1:8000" });
+  state.fetchResponseImpl = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ blocked: false, category: null }),
+  });
+
+  await bg.checkHostnameAndRedirect("unknown-random-site.example", 601);
+  assert.equal(state.longtailFetchCalls, 0, "Local Helper mode must not parse blocklist_longtail.txt");
+  assert.equal(
+    state.fetchCalls.filter((c) => String(c.url).includes("/api/v1/url/check")).length,
+    1
+  );
+
+  // Repeat check hits in-memory Map cache -> still 1 fetch
+  await bg.checkHostnameAndRedirect("unknown-random-site.example", 602);
+  assert.equal(
+    state.fetchCalls.filter((c) => String(c.url).includes("/api/v1/url/check")).length,
+    1
+  );
+});
+
+test("PERF-4: detectGreyZoneSignals exits early after 6 large images on a 200-img DOM", () => {
+  const guard = loadAdultGuard();
+  let rectCalls = 0;
+  const imgs = Array.from({ length: 200 }, () => ({
+    complete: true,
+    naturalWidth: 400,
+    getBoundingClientRect: () => {
+      rectCalls += 1;
+      return { left: 0, top: 0, right: 320, bottom: 240, width: 320, height: 240 };
+    },
+  }));
+  const mockDoc = {
+    querySelectorAll: (sel) => (sel === "img" ? imgs : []),
+  };
+  const mockWin = { innerWidth: 1280, innerHeight: 720 };
+
+  const res = guard.detectGreyZoneSignals(0, { doc: mockDoc, win: mockWin });
+  assert.equal(res.shouldEscalate, true);
+  assert.equal(res.largeImgCount, 6);
+  assert.ok(rectCalls <= 6, `Expected <= 6 getBoundingClientRect calls, got ${rectCalls}`);
+});
+
+test("PERF-1: visualSafeHostCache skips capture/fetch on static_tiles and popup clears it", async () => {
+  const { bg, state } = loadBackgroundWithMock();
+  assert.equal(bg.VISUAL_JPEG_QUALITY, 0.65);
+
+  // Persist only when ALLOW + score === 0 + maxTileNsfw < 0.35
+  const tabId = 701;
+  const host = "clean-blog.example";
+  const url = `https://${host}/page-1`;
+  state.tabs.set(tabId, { id: tabId, active: true, windowId: 1, url });
+  state.fetchResponseImpl = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ action: "ALLOW", max_tile_nsfw: 0.12 }),
+  });
+
+  const firstRes = await bg.handleEscalateVisualScan(
+    {
+      type: "ESCALATE_VISUAL_SCAN",
+      mode: "static_tiles",
+      score: 0,
+      playerRect: null,
+      viewportWidth: 1280,
+      viewportHeight: 720,
+    },
+    { tab: { id: tabId, url }, frameId: 0 },
+    tabId
+  );
+  assert.equal(firstRes.ok, true);
+  assert.equal(bg.isHostInVisualSafeCache(host), true);
+
+  // Unknown max_tile_nsfw / tile_nsfw_probs must NOT cache safe
+  const tabUnknown = 702;
+  const unknownHost = "unknown-score.example";
+  const unknownUrl = `https://${unknownHost}/page`;
+  state.tabs.set(tabUnknown, { id: tabUnknown, active: true, windowId: 1, url: unknownUrl });
+  state.fetchResponseImpl = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ action: "ALLOW" }),
+  });
+  await bg.handleEscalateVisualScan(
+    {
+      type: "ESCALATE_VISUAL_SCAN",
+      mode: "static_tiles",
+      score: 0,
+      playerRect: null,
+      viewportWidth: 1280,
+      viewportHeight: 720,
+    },
+    { tab: { id: tabUnknown, url: unknownUrl }, frameId: 0 },
+    tabUnknown
+  );
+  assert.equal(bg.isHostInVisualSafeCache(unknownHost), false);
+
+  // Reset counters and verify second page on cached safe host does 0 captures & 0 fetches
+  state.captureCalls = 0;
+  state.fetchCalls.length = 0;
+  const tab2 = 703;
+  const url2 = `https://${host}/page-2`;
+  state.tabs.set(tab2, { id: tab2, active: true, windowId: 1, url: url2 });
+  const cachedRes = await bg.handleEscalateVisualScan(
+    {
+      type: "ESCALATE_VISUAL_SCAN",
+      mode: "static_tiles",
+      score: 0,
+      playerRect: null,
+      viewportWidth: 1280,
+      viewportHeight: 720,
+    },
+    { tab: { id: tab2, url: url2 }, frameId: 0 },
+    tab2
+  );
+  assert.equal(cachedRes.ok, true);
+  assert.equal(cachedRes.data.action, "SKIPPED");
+  assert.equal(cachedRes.data.reason, "safe_cache_hit");
+  assert.equal(state.captureCalls, 0);
+  assert.equal(state.fetchCalls.length, 0);
+
+  // storage.onChanged clearing visualSafeHostCache invalidates memory cache
+  state.listeners.onStorageChanged.forEach((fn) =>
+    fn({ [bg.VISUAL_SAFE_HOST_CACHE_KEY]: { newValue: undefined } }, "local")
+  );
+  assert.equal(bg.isHostInVisualSafeCache(host), false);
+
+  // Popup clearSafeCache removes visualSafeHostCache
+  const popupCode = fs.readFileSync(path.join(REPO_ROOT, "extension", "popup.js"), "utf8");
+  assert.ok(popupCode.includes("VISUAL_SAFE_HOST_CACHE_KEY"));
+  assert.ok(popupCode.includes('"visualSafeHostCache"'));
+  let removedKeys = null;
+  const popupCtx = {
+    console,
+    URL,
+    setTimeout,
+    clearTimeout,
+    globalThis: null,
+    chrome: {
+      runtime: { lastError: null },
+      storage: {
+        local: {
+          get: (_k, cb) => cb({}),
+          set: (_v, cb) => cb && cb(),
+          remove: (keys, cb) => {
+            removedKeys = keys;
+            if (cb) cb();
+          },
+        },
+      },
+    },
+    document: {
+      readyState: "complete",
+      addEventListener: () => {},
+      getElementById: (id) =>
+        id === "btn-clear-safe-cache"
+          ? {
+              addEventListener: (_evt, handler) => {
+                popupCtx.__clearHandler = handler;
+              },
+            }
+          : id === "cache-feedback"
+            ? { textContent: "" }
+            : null,
+    },
+  };
+  popupCtx.globalThis = popupCtx;
+  vm.createContext(popupCtx);
+  vm.runInContext(popupCode, popupCtx);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  await popupCtx.__clearHandler();
+  assert.ok(Array.isArray(removedKeys) && removedKeys.includes("visualSafeHostCache"));
+});
+
+test("Audit fixes: cross-cache eviction, video_burst on safe host, DNR probe failure fallthrough, and host guards", async () => {
+  const { bg, state, chrome } = loadBackgroundWithMock();
+
+  // (a) persistVisualBlockedHost evicts the domain from visualSafeHostCache
+  const host = "flip-to-bad.example";
+  await bg.persistVisualSafeHost(host);
+  assert.equal(bg.isHostInVisualSafeCache(host), true);
+  assert.ok(state.storageData.visualSafeHostCache[host] > Date.now());
+
+  await bg.persistVisualBlockedHost(host);
+  assert.equal(bg.isHostInVisualCache(host), true);
+  assert.equal(bg.isHostInVisualSafeCache(host), false);
+  assert.equal(state.storageData.visualSafeHostCache[host], undefined);
+
+  // (b) video_burst still runs on a host cached in visualSafeHostCache
+  const safeVideoHost = "cached-safe-video.example";
+  await bg.persistVisualSafeHost(safeVideoHost);
+  assert.equal(bg.isHostInVisualSafeCache(safeVideoHost), true);
+  const tabId = 801;
+  const videoUrl = `https://${safeVideoHost}/watch`;
+  state.tabs.set(tabId, { id: tabId, active: true, windowId: 1, url: videoUrl });
+  state.fetchResponseImpl = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ action: "ALLOW", max_tile_nsfw: 0.05 }),
+  });
+  state.captureCalls = 0;
+  state.fetchCalls.length = 0;
+  const burstRes = await bg.handleEscalateVisualScan(
+    {
+      type: "ESCALATE_VISUAL_SCAN",
+      mode: "video_burst",
+      score: 0,
+      playerRect: { x: 0, y: 0, width: 640, height: 360 },
+      viewportWidth: 1280,
+      viewportHeight: 720,
+    },
+    { tab: { id: tabId, url: videoUrl }, frameId: 0 },
+    tabId
+  );
+  assert.equal(burstRes.ok, true);
+  assert.ok(state.captureCalls >= 1, "video_burst must still capture on safe-cached host");
+  assert.equal(state.fetchCalls.length, 1, "video_burst must still infer on safe-cached host");
+
+  // (c) syncDnrRuleset falls through to updateEnabledRulesets when getEnabledRulesets() rejects
+  const origGetEnabled = chrome.declarativeNetRequest.getEnabledRulesets;
+  chrome.declarativeNetRequest.getEnabledRulesets = async () => {
+    throw new Error("DNR API unavailable");
+  };
+  const callsBefore = state.updateEnabledRulesetsCalls;
+  await bg.syncDnrRuleset(true);
+  assert.equal(state.updateEnabledRulesetsCalls, callsBefore + 1);
+  chrome.declarativeNetRequest.getEnabledRulesets = origGetEnabled;
+
+  // (d) Host spoofing guards
+  assert.equal(bg.isLocalHelperBackendUrl("http://127.0.0.1.evil.com:8000"), false);
+  assert.equal(bg.isFastSafeHost("notgoogle.com"), false);
 });
