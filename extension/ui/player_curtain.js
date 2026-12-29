@@ -30,19 +30,21 @@
     }
   }
 
-  function pauseAndMuteTopFrameVideos(targetEl) {
+  function pauseAndMuteTopFrameVideos(targetEl, pauseAll = false) {
     try {
-      if (
+      const isVideoTarget = Boolean(
         targetEl &&
-        typeof targetEl.tagName === "string" &&
-        targetEl.tagName.toLowerCase() === "video"
-      ) {
+          typeof targetEl.tagName === "string" &&
+          targetEl.tagName.toLowerCase() === "video"
+      );
+      if (isVideoTarget) {
         try {
           if (typeof targetEl.pause === "function") targetEl.pause();
           targetEl.muted = true;
         } catch (_err) {
           // Ignore single video pause errors.
         }
+        if (!pauseAll) return;
       }
       if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
         const videos = document.querySelectorAll("video");
@@ -151,7 +153,7 @@
         : DEFAULT_NOTICE_TEXT;
 
     exitFullscreenSafely();
-    pauseAndMuteTopFrameVideos(targetEl);
+    pauseAndMuteTopFrameVideos(targetEl, Boolean(opts.pauseAll));
 
     if (activeHost) {
       hidePlayerCurtain();

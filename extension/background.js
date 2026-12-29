@@ -3628,6 +3628,8 @@ async function handleEscalateMediaBatch(message, sender) {
     };
   }
 
+  const DATA_URL_JPEG_PREFIX = "data:image/jpeg;base64,";
+  const MAX_ITEM_DATA_URL_LENGTH = 350000;
   const cachedResults = [];
   const uncachedItems = [];
 
@@ -3637,20 +3639,42 @@ async function handleEscalateMediaBatch(message, sender) {
       continue;
     }
     const url = typeof item.url === "string" ? item.url.trim() : "";
-    if (!url || !isAllowedPublicImageUrl(url)) {
-      continue;
-    }
-    const hash = await hashMediaUrl(url);
-    const cachedProb = getMediaUrlCacheEntry(hash);
-    if (cachedProb !== null) {
-      cachedResults.push({ id: item.id, prob: cachedProb, cached: true });
-    } else {
+    const hasValidUrl = Boolean(url && isAllowedPublicImageUrl(url));
+    const rawDataUrl = typeof item.dataUrl === "string" ? item.dataUrl.trim() : "";
+    const hasValidDataUrl = Boolean(
+      rawDataUrl &&
+        rawDataUrl.startsWith(DATA_URL_JPEG_PREFIX) &&
+        rawDataUrl.length > DATA_URL_JPEG_PREFIX.length &&
+        rawDataUrl.length <= MAX_ITEM_DATA_URL_LENGTH
+    );
+    const rect = item.rect && typeof item.rect === "object" ? item.rect : null;
+
+    if (hasValidUrl) {
+      const hash = await hashMediaUrl(url);
+      const cachedProb = getMediaUrlCacheEntry(hash);
+      if (cachedProb !== null) {
+        cachedResults.push({ id: item.id, prob: cachedProb, cached: true });
+      } else {
+        uncachedItems.push({
+          id: item.id,
+          url,
+          dataUrl: hasValidDataUrl ? rawDataUrl : null,
+          hash,
+          rect,
+        });
+      }
+    } else if (hasValidDataUrl || rect) {
+      // Posterless <video> dataUrl or cross-origin <iframe> rect fallback.
+      // Never cache under null/empty URL keys.
       uncachedItems.push({
         id: item.id,
-        url,
-        hash,
-        rect: item.rect && typeof item.rect === "object" ? item.rect : null,
+        url: null,
+        dataUrl: hasValidDataUrl ? rawDataUrl : null,
+        hash: null,
+        rect,
       });
+    } else {
+      continue;
     }
   }
 
@@ -3686,9 +3710,9 @@ async function handleEscalateMediaBatch(message, sender) {
 
   /** @type {Uint8Array[]} */
   let frames = [];
-  /** @type {Array<{ id: any, hash: string }>} */
+  /** @type {Array<{ id: any, hash: string | null }>} */
   const encodedMeta = [];
-  /** @type {Array<{ id: any, url: string, hash: string, rect: any }>} */
+  /** @type {Array<{ id: any, url: string | null, dataUrl: string | null, hash: string | null, rect: any }>} */
   const missingForFallback = [];
   /** @type {Uint8Array | null} */
   let batchBytes = null;
@@ -3696,16 +3720,42 @@ async function handleEscalateMediaBatch(message, sender) {
   try {
     const fetchResults = await Promise.all(
       uncachedItems.map(async (item) => {
-        const encoded = await fetchAndEncodeImageUrls(
-          [item.url],
-          VISUAL_JPEG_QUALITY,
-          scanState
-        );
-        return encoded.length > 0 ? encoded[0] : null;
+        if (item.dataUrl) {
+          let bitmap = null;
+          try {
+            bitmap = await dataUrlToImageBitmap(item.dataUrl);
+            if (bitmap && bitmap.width > 0 && bitmap.height > 0) {
+              return await cropBitmapToJpegBytes(
+                bitmap,
+                0,
+                0,
+                bitmap.width,
+                bitmap.height,
+                VISUAL_JPEG_QUALITY
+              );
+            }
+          } catch {
+            // Fall through to URL or bbox fallback below.
+          } finally {
+            if (bitmap && typeof bitmap.close === "function") {
+              bitmap.close();
+            }
+          }
+        }
+        if (item.url) {
+          const encoded = await fetchAndEncodeImageUrls(
+            [item.url],
+            VISUAL_JPEG_QUALITY,
+            scanState
+          );
+          return encoded.length > 0 ? encoded[0] : null;
+        }
+        return null;
       })
     );
 
     if (scanState.cancelled) {
+      clearFrameBuffers(fetchResults);
       return {
         ok: false,
         status: 0,
@@ -4003,7 +4053,9 @@ async function handleEscalateMediaBatch(message, sender) {
     for (let i = 0; i < encodedMeta.length; i++) {
       const p = probs[i];
       if (typeof p === "number" && Number.isFinite(p)) {
-        setMediaUrlCacheEntry(encodedMeta[i].hash, p);
+        if (encodedMeta[i].hash) {
+          setMediaUrlCacheEntry(encodedMeta[i].hash, p);
+        }
         results.push({ id: encodedMeta[i].id, prob: p, cached: false });
       }
     }

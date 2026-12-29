@@ -25,9 +25,15 @@
   const BADGE_CLASS = "childsafe-media-badge";
   const BADGE_ATTR = "data-childsafe-media-badge";
   const BADGE_TEXT = "ChildSafe đã che ảnh nhạy cảm (18+)";
+  const VIDEO_BADGE_TEXT = "ChildSafe đã che video nhạy cảm (18+)";
 
   const IO_ROOT_MARGIN = "300px";
   const PENDING_FAILSAFE_MS = 2200;
+  const VIDEO_PENDING_FAILSAFE_MS = 2500;
+  const VIDEO_LOADEDDATA_FALLBACK_MS = 800;
+  const VIDEO_WATCH_INTERVAL_MS = 8000;
+  const VIDEO_CAPTURE_SIZE = 224;
+  const VIDEO_CAPTURE_QUALITY = 0.65;
   const DWELL_MS = 180;
   const MUTATION_DEBOUNCE_MS = 200;
   const BATCH_MAX_SIZE = 5;
@@ -388,7 +394,7 @@
       style.id = STYLE_ID;
       style.textContent = [
         `.${PENDING_BLUR_CLASS} { filter: blur(28px) !important; transition: filter 150ms ease !important; }`,
-        `.${NSFW_BLUR_CLASS} { filter: blur(28px) !important; transition: filter 150ms ease !important; }`,
+        `.${NSFW_BLUR_CLASS} { filter: blur(28px) !important; pointer-events: none !important; transition: filter 150ms ease !important; }`,
         `.${BADGE_CLASS} { display: inline-block; width: max-content; max-width: 100%; white-space: nowrap; margin: 4px 0; padding: 3px 9px; border-radius: 6px; background: rgba(15, 23, 42, 0.92); color: #fde68a; font-size: 11px; font-weight: 600; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; line-height: 1.4; z-index: 2147483000; }`,
       ].join("\n");
       parent.appendChild(style);
@@ -397,7 +403,7 @@
     }
   }
 
-  function attachNsfwBadge(el, doc) {
+  function attachNsfwBadge(el, doc, customText) {
     if (!el || !doc || typeof doc.createElement !== "function") return;
     const parent = el.parentNode;
     if (!parent || typeof parent.insertBefore !== "function") return;
@@ -414,8 +420,100 @@
     if (typeof badge.setAttribute === "function") {
       badge.setAttribute(BADGE_ATTR, "1");
     }
-    badge.textContent = BADGE_TEXT;
+    badge.textContent =
+      typeof customText === "string" && customText ? customText : BADGE_TEXT;
     parent.insertBefore(badge, el);
+  }
+
+  function tryCaptureVideoFrameDataUrl(videoEl) {
+    if (!videoEl || typeof videoEl !== "object") return null;
+    const readyState =
+      typeof videoEl.readyState === "number" ? videoEl.readyState : 0;
+    const videoWidth =
+      typeof videoEl.videoWidth === "number" ? videoEl.videoWidth : 0;
+    const videoHeight =
+      typeof videoEl.videoHeight === "number" ? videoEl.videoHeight : 0;
+    if (readyState < 2 || videoWidth <= 0 || videoHeight <= 0) return null;
+    if (
+      typeof document === "undefined" ||
+      typeof document.createElement !== "function"
+    ) {
+      return null;
+    }
+    try {
+      const canvas = document.createElement("canvas");
+      if (
+        !canvas ||
+        typeof canvas.getContext !== "function" ||
+        typeof canvas.toDataURL !== "function"
+      ) {
+        return null;
+      }
+      canvas.width = VIDEO_CAPTURE_SIZE;
+      canvas.height = VIDEO_CAPTURE_SIZE;
+      const ctx = canvas.getContext("2d");
+      if (!ctx || typeof ctx.drawImage !== "function") return null;
+      ctx.drawImage(videoEl, 0, 0, VIDEO_CAPTURE_SIZE, VIDEO_CAPTURE_SIZE);
+      const dataUrl = canvas.toDataURL("image/jpeg", VIDEO_CAPTURE_QUALITY);
+      if (
+        typeof dataUrl !== "string" ||
+        !dataUrl.startsWith("data:image/jpeg;base64,")
+      ) {
+        return null;
+      }
+      return dataUrl;
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  function applyNsfwVideoBlur(videoEl, options) {
+    if (!videoEl || typeof videoEl !== "object") {
+      return { newlyBlocked: false, tag: "", reason: "", hostname: "" };
+    }
+    const opts = options && typeof options === "object" ? options : {};
+    const doc =
+      opts.doc !== undefined
+        ? opts.doc
+        : typeof document !== "undefined"
+          ? document
+          : null;
+    const reason = typeof opts.reason === "string" ? opts.reason : "adult_visual";
+    const hostname = normalizeHostname(opts.hostname || "");
+    const blockedVideoEls =
+      opts.blockedVideoEls instanceof Set ? opts.blockedVideoEls : null;
+
+    ensureStyleInjected(doc);
+    if (videoEl.classList) {
+      videoEl.classList.remove(PENDING_BLUR_CLASS);
+      if (!videoEl.classList.contains(NSFW_BLUR_CLASS)) {
+        videoEl.classList.add(NSFW_BLUR_CLASS);
+      }
+    }
+    attachNsfwBadge(videoEl, doc, VIDEO_BADGE_TEXT);
+
+    const tag =
+      typeof videoEl.tagName === "string" ? videoEl.tagName.toUpperCase() : "";
+    if (tag === "VIDEO") {
+      try {
+        if (typeof videoEl.pause === "function") videoEl.pause();
+        videoEl.muted = true;
+      } catch (_err) {
+        // Ignore single video pause errors.
+      }
+    }
+
+    let newlyBlocked = false;
+    if (blockedVideoEls) {
+      if (!blockedVideoEls.has(videoEl)) {
+        blockedVideoEls.add(videoEl);
+        newlyBlocked = true;
+      }
+    } else {
+      newlyBlocked = true;
+    }
+
+    return { newlyBlocked, tag, reason, hostname };
   }
 
   function removeAllMediaBlurs(doc) {
@@ -487,11 +585,22 @@
         Number.isFinite(prob) &&
         prob >= threshold
       ) {
-        ensureStyleInjected(doc);
-        if (el.classList && !el.classList.contains(NSFW_BLUR_CLASS)) {
-          el.classList.add(NSFW_BLUR_CLASS);
+        const tag =
+          typeof el.tagName === "string" ? el.tagName.toUpperCase() : "";
+        if (tag === "VIDEO" || tag === "IFRAME") {
+          applyNsfwVideoBlur(el, {
+            doc,
+            reason: "adult_visual",
+            hostname,
+            blockedVideoEls: opts.blockedVideoEls,
+          });
+        } else {
+          ensureStyleInjected(doc);
+          if (el.classList && !el.classList.contains(NSFW_BLUR_CLASS)) {
+            el.classList.add(NSFW_BLUR_CLASS);
+          }
+          attachNsfwBadge(el, doc);
         }
-        attachNsfwBadge(el, doc);
         const key = String(item.url || item.id);
         if (!blockedUrlSet.has(key)) {
           blockedUrlSet.add(key);
@@ -639,6 +748,12 @@
     if (!allowed) return;
 
     const blockedUrlSet = new Set();
+    const blockedVideoEls = new Set();
+    const watchedIframes = new Set();
+    const iframeTriggerMap = new WeakMap();
+    const videoWatchIntervals = new Map();
+    const videoFallbackTimers = new Map();
+    const videoListenerCleanups = new Set();
     let observedEls = new WeakSet();
     let scoredEls = new WeakSet();
     const activeItemEls = new Map();
@@ -653,6 +768,7 @@
     let imgObserver = null;
     let videoObserver = null;
     let domObserver = null;
+    let windowBlurListener = null;
 
     const registerRuntimeMessageListener = () => {
       if (
@@ -705,10 +821,40 @@
       map.clear();
     };
 
+    const stopVideoWatchInterval = (videoEl) => {
+      const iv = videoWatchIntervals.get(videoEl);
+      if (iv !== undefined) {
+        clearInterval(iv);
+        videoWatchIntervals.delete(videoEl);
+      }
+    };
+
     const stopAll = () => {
       state.active = false;
       clearTimerMap(pendingTimers);
       clearTimerMap(dwellTimers);
+      clearTimerMap(videoFallbackTimers);
+      for (const iv of videoWatchIntervals.values()) {
+        clearInterval(iv);
+      }
+      videoWatchIntervals.clear();
+      for (const cleanup of videoListenerCleanups) {
+        try {
+          cleanup();
+        } catch (_err) {
+          // Ignore listener cleanup errors.
+        }
+      }
+      videoListenerCleanups.clear();
+      if (windowBlurListener && typeof window.removeEventListener === "function") {
+        try {
+          window.removeEventListener("blur", windowBlurListener);
+        } catch (_err) {
+          // Ignore removeEventListener errors.
+        }
+      }
+      windowBlurListener = null;
+      watchedIframes.clear();
       if (batchFlushTimer !== null) {
         clearTimeout(batchFlushTimer);
         batchFlushTimer = null;
@@ -721,9 +867,11 @@
       queuedIds.clear();
       activeItemEls.clear();
       blockedUrlSet.clear();
+      blockedVideoEls.clear();
       observedEls = new WeakSet();
       scoredEls = new WeakSet();
       state.blockedImages = 0;
+      state.blockedVideos = 0;
       if (imgObserver) {
         imgObserver.disconnect();
         imgObserver = null;
@@ -749,17 +897,21 @@
       }
     };
 
-    const applyPendingBlur = (id, el) => {
+    const applyPendingBlur = (id, el, failsafeMs) => {
       if (!el || !el.classList) return;
       if (el.classList.contains(NSFW_BLUR_CLASS)) return;
       ensureStyleInjected(document);
       el.classList.add(PENDING_BLUR_CLASS);
       const prevTimer = pendingTimers.get(id);
       if (prevTimer !== undefined) clearTimeout(prevTimer);
+      const waitMs =
+        typeof failsafeMs === "number" && failsafeMs > 0
+          ? failsafeMs
+          : PENDING_FAILSAFE_MS;
       const t = setTimeout(() => {
         pendingTimers.delete(id);
         if (el.classList) el.classList.remove(PENDING_BLUR_CLASS);
-      }, PENDING_FAILSAFE_MS);
+      }, waitMs);
       pendingTimers.set(id, t);
     };
 
@@ -803,6 +955,7 @@
       const payloadItems = batch.map((item) => ({
         id: item.id,
         url: item.url,
+        dataUrl: item.dataUrl || null,
         rect:
           vw > 0 && vh > 0 && typeof item.el.getBoundingClientRect === "function"
             ? clampRect(item.el.getBoundingClientRect(), vw, vh)
@@ -877,6 +1030,7 @@
                 forumSuspicion: state.forumSuspicion,
                 score: state.score,
                 blockedUrlSet,
+                blockedVideoEls,
                 onEscalate: (msg) => {
                   if (!state.escalated) {
                     state.escalated = true;
@@ -885,6 +1039,7 @@
                 },
               });
               state.blockedImages = verdict.totalBlocked;
+              state.blockedVideos = blockedVideoEls.size;
 
               const scoredIds = new Set();
               for (let i = 0; i < results.length; i++) {
@@ -933,13 +1088,17 @@
       }
     };
 
-    const enqueueMediaItem = (el, url) => {
-      if (!state.enabled || !state.active || !el || !url) return;
+    const enqueueMediaItem = (el, url, options) => {
+      if (!state.enabled || !state.active || !el) return;
+      const opts = options && typeof options === "object" ? options : {};
+      const cleanUrl = typeof url === "string" && url ? url : null;
+      const cleanDataUrl =
+        typeof opts.dataUrl === "string" && opts.dataUrl ? opts.dataUrl : null;
       const id = `m_${++itemSeq}`;
       if (queuedIds.has(id)) return;
-      applyPendingBlur(id, el);
+      applyPendingBlur(id, el, opts.failsafeMs);
       queuedIds.add(id);
-      queue.push({ id, el, url });
+      queue.push({ id, el, url: cleanUrl, dataUrl: cleanDataUrl });
       scheduleFlush();
     };
 
@@ -960,13 +1119,92 @@
             ""
         ).trim();
         if (/^https?:\/\//i.test(poster)) {
-          enqueueMediaItem(videoEl, poster);
+          enqueueMediaItem(videoEl, poster, {
+            failsafeMs: VIDEO_PENDING_FAILSAFE_MS,
+          });
+        } else {
+          // Immediately blur posterless <video> while capturing its first frame.
+          const pendingId = `v_${++itemSeq}`;
+          applyPendingBlur(pendingId, videoEl, VIDEO_PENDING_FAILSAFE_MS);
+
+          const readyState =
+            typeof videoEl.readyState === "number" ? videoEl.readyState : 0;
+          const videoWidth =
+            typeof videoEl.videoWidth === "number" ? videoEl.videoWidth : 0;
+          if (readyState >= 2 && videoWidth > 0) {
+            unblurPendingItem(pendingId, videoEl);
+            const dataUrl = tryCaptureVideoFrameDataUrl(videoEl);
+            enqueueMediaItem(videoEl, null, {
+              dataUrl,
+              failsafeMs: VIDEO_PENDING_FAILSAFE_MS,
+            });
+          } else {
+            let captured = false;
+            const removeLoadedDataListener = () => {
+              if (typeof videoEl.removeEventListener === "function") {
+                try {
+                  videoEl.removeEventListener("loadeddata", capturePosterless);
+                } catch (_err) {
+                  // Ignore removeEventListener errors.
+                }
+              }
+            };
+            const capturePosterless = () => {
+              if (captured) return;
+              captured = true;
+              removeLoadedDataListener();
+              videoListenerCleanups.delete(removeLoadedDataListener);
+              const ft = videoFallbackTimers.get(videoEl);
+              if (ft !== undefined) {
+                clearTimeout(ft);
+                videoFallbackTimers.delete(videoEl);
+              }
+              unblurPendingItem(pendingId, videoEl);
+              if (!state.enabled || !state.active) return;
+              if (hasVisibleSensitiveInputs(document, window)) return;
+              const dataUrl = tryCaptureVideoFrameDataUrl(videoEl);
+              enqueueMediaItem(videoEl, null, {
+                dataUrl,
+                failsafeMs: VIDEO_PENDING_FAILSAFE_MS,
+              });
+            };
+            if (typeof videoEl.addEventListener === "function") {
+              videoEl.addEventListener("loadeddata", capturePosterless, {
+                once: true,
+              });
+              videoListenerCleanups.add(removeLoadedDataListener);
+            }
+            const ft = setTimeout(
+              capturePosterless,
+              VIDEO_LOADEDDATA_FALLBACK_MS
+            );
+            videoFallbackTimers.set(videoEl, ft);
+          }
         }
+      } else if (tag === "IFRAME") {
+        watchedIframes.add(videoEl);
+        enqueueMediaItem(videoEl, null, {
+          dataUrl: null,
+          failsafeMs: VIDEO_PENDING_FAILSAFE_MS,
+        });
       }
 
       const triggerVideoWatch = (isIframe) => {
         if (!state.enabled || !state.active) return;
         if (hasVisibleSensitiveInputs(document, window)) return;
+        if (videoEl.classList && videoEl.classList.contains(NSFW_BLUR_CLASS)) {
+          stopVideoWatchInterval(videoEl);
+          if (tag === "VIDEO") {
+            try {
+              if (typeof videoEl.pause === "function") videoEl.pause();
+              videoEl.muted = true;
+            } catch (_err) {
+              // Ignore pause errors.
+            }
+          }
+          return;
+        }
+        const watchHref = String(window.location.href || "");
         const vw = typeof window.innerWidth === "number" ? window.innerWidth : 0;
         const vh = typeof window.innerHeight === "number" ? window.innerHeight : 0;
         const rect =
@@ -997,18 +1235,39 @@
             },
             (response) => {
               if (chrome.runtime && chrome.runtime.lastError) return;
+              if (
+                !state.enabled ||
+                !state.active ||
+                String(window.location.href || "") !== watchHref ||
+                hasVisibleSensitiveInputs(document, window)
+              ) {
+                return;
+              }
               const data = response && response.data ? response.data : null;
               if (data && data.action === "HARD_BLOCK") {
-                state.blockedVideos += 1;
-                const curtain =
-                  typeof globalThis !== "undefined"
-                    ? globalThis.ChildSafePlayerCurtain
-                    : null;
-                if (curtain && typeof curtain.showPlayerCurtain === "function") {
-                  curtain.showPlayerCurtain(videoEl, {
-                    reason: "adult_visual",
-                    hostname,
-                  });
+                stopVideoWatchInterval(videoEl);
+                applyNsfwVideoBlur(videoEl, {
+                  doc: document,
+                  reason: "adult_visual",
+                  hostname,
+                  blockedVideoEls,
+                });
+                state.blockedVideos = blockedVideoEls.size;
+                const key = String(
+                  videoEl.currentSrc || videoEl.src || `vid_${blockedVideoEls.size}`
+                );
+                if (!blockedUrlSet.has(key)) {
+                  blockedUrlSet.add(key);
+                }
+                state.blockedImages = blockedUrlSet.size;
+                if (
+                  hostname &&
+                  !isCommunityOrSafeHost(hostname) &&
+                  blockedUrlSet.size >= ESCALATE_NSFW_COUNT &&
+                  !state.escalated
+                ) {
+                  state.escalated = true;
+                  sendBlockAdultPage(hostname, blockedUrlSet.size);
                 }
               }
             }
@@ -1018,14 +1277,68 @@
         }
       };
 
+      const startVideoWatchInterval = () => {
+        if (videoWatchIntervals.has(videoEl)) return;
+        const iv = setInterval(() => {
+          if (
+            !state.enabled ||
+            !state.active ||
+            (document && document.hidden) ||
+            videoEl.isConnected === false ||
+            videoEl.paused ||
+            videoEl.ended ||
+            (videoEl.classList && videoEl.classList.contains(NSFW_BLUR_CLASS))
+          ) {
+            stopVideoWatchInterval(videoEl);
+            return;
+          }
+          triggerVideoWatch(false);
+        }, VIDEO_WATCH_INTERVAL_MS);
+        videoWatchIntervals.set(videoEl, iv);
+      };
+
       if (tag === "VIDEO" && typeof videoEl.addEventListener === "function") {
-        videoEl.addEventListener("play", () => triggerVideoWatch(false), {
-          once: false,
+        const onPlay = () => {
+          // Autoplay/loop enforcement guard for already-blurred NSFW videos.
+          if (videoEl.classList && videoEl.classList.contains(NSFW_BLUR_CLASS)) {
+            try {
+              if (typeof videoEl.pause === "function") videoEl.pause();
+              videoEl.muted = true;
+            } catch (_err) {
+              // Ignore pause errors.
+            }
+            stopVideoWatchInterval(videoEl);
+            return;
+          }
+          triggerVideoWatch(false);
+          startVideoWatchInterval();
+        };
+        const onPause = () => stopVideoWatchInterval(videoEl);
+        const onEnded = () => stopVideoWatchInterval(videoEl);
+        videoEl.addEventListener("play", onPlay, { once: false });
+        videoEl.addEventListener("pause", onPause, { once: false });
+        videoEl.addEventListener("ended", onEnded, { once: false });
+        videoListenerCleanups.add(() => {
+          if (typeof videoEl.removeEventListener === "function") {
+            try {
+              videoEl.removeEventListener("play", onPlay);
+              videoEl.removeEventListener("pause", onPause);
+              videoEl.removeEventListener("ended", onEnded);
+            } catch (_err) {
+              // Ignore removeEventListener errors.
+            }
+          }
         });
-      } else if (tag === "IFRAME" && typeof videoEl.addEventListener === "function") {
-        videoEl.addEventListener("focus", () => triggerVideoWatch(true), {
-          once: false,
-        });
+        // Start periodic watch immediately if <video> is already autoplaying.
+        if (
+          !videoEl.paused &&
+          !videoEl.ended &&
+          !(videoEl.classList && videoEl.classList.contains(NSFW_BLUR_CLASS))
+        ) {
+          startVideoWatchInterval();
+        }
+      } else if (tag === "IFRAME") {
+        iframeTriggerMap.set(videoEl, triggerVideoWatch);
       }
     };
 
@@ -1103,6 +1416,24 @@
       }
 
       scanAllMedia();
+
+      // Single window.blur listener detects cross-origin <iframe> player clicks.
+      if (
+        !windowBlurListener &&
+        typeof window.addEventListener === "function"
+      ) {
+        windowBlurListener = () => {
+          if (!state.enabled || !state.active) return;
+          const active = document.activeElement;
+          if (active && watchedIframes.has(active)) {
+            const trigger = iframeTriggerMap.get(active);
+            if (typeof trigger === "function") {
+              trigger(true);
+            }
+          }
+        };
+        window.addEventListener("blur", windowBlurListener);
+      }
 
       if (typeof MutationObserver === "function" && document.body) {
         domObserver = new MutationObserver(() => {
@@ -1197,6 +1528,8 @@
     isUgcMediaFeedPage,
     isEligibleMediaImage,
     applyMediaBatchVerdicts,
+    tryCaptureVideoFrameDataUrl,
+    applyNsfwVideoBlur,
     isAllowedMediaFeedUrl,
     isCommunityOrSafeHost,
     removeAllMediaBlurs,
@@ -1208,6 +1541,8 @@
     NSFW_BLUR_CLASS,
     BADGE_ATTR,
     BADGE_TEXT,
+    VIDEO_BADGE_TEXT,
+    VIDEO_WATCH_INTERVAL_MS,
   };
 
   if (typeof window !== "undefined" && typeof document !== "undefined") {
