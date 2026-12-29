@@ -330,7 +330,6 @@
         }
         const tabId = state.tabId;
         const sessionId = state.sessionId;
-        await stopCapture({ muteFirst: true, closeWindow: false });
         await sendRuntimeMessage({
           type: "TAB_CAPTURE_HARD_BLOCK",
           tabId,
@@ -338,6 +337,7 @@
           triggeredLabel: data.triggered_label || null,
           probs: data.probs || null,
         }).catch(() => {});
+        await stopCapture({ muteFirst: true, closeWindow: false });
         closeOffscreenWindow();
       }
     } catch (_err) {

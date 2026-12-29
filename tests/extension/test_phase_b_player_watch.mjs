@@ -708,3 +708,184 @@ test("NIT-8 regressions: malformed JSON-LD, showPlayerCurtain(null), MUTE_CURREN
   assert.equal(bg.visualBlockedUrlsByHost.get(host).size, 1);
   assert.equal(state.redirects.length, 0);
 });
+
+test("[FIX #2, #3a, #3b] player_curtain re-entry keeps iframe at about:blank, neutralizes srcdoc & nested wrapper iframe, and restores on hide", () => {
+  const srcHistory = [];
+  const makeIframe = (origSrc, origSrcdoc) => {
+    const attrs = {};
+    if (origSrc !== undefined) attrs.src = origSrc;
+    if (origSrcdoc !== undefined) attrs.srcdoc = origSrcdoc;
+    return {
+      tagName: "IFRAME",
+      isConnected: true,
+      style: {},
+      get src() {
+        return attrs.src || "";
+      },
+      set src(v) {
+        srcHistory.push(String(v));
+        attrs.src = String(v);
+      },
+      getAttribute(k) {
+        return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null;
+      },
+      setAttribute(k, v) {
+        srcHistory.push(String(v));
+        attrs[k] = String(v);
+      },
+      hasAttribute(k) {
+        return Object.prototype.hasOwnProperty.call(attrs, k);
+      },
+      removeAttribute(k) {
+        delete attrs[k];
+      },
+      getBoundingClientRect() {
+        return { top: 0, left: 0, width: 640, height: 360 };
+      },
+    };
+  };
+
+  const origUrl = "https://player.example.com/embed/movie-1";
+  const origSrcdoc = "<video autoplay src='secret.mp4'></video>";
+  const iframe = makeIframe(origUrl, origSrcdoc);
+
+  const wrapper = makeMockEl("div");
+  wrapper.isConnected = true;
+  wrapper.getBoundingClientRect = () => ({ top: 0, left: 0, width: 640, height: 360 });
+  wrapper.querySelectorAll = (sel) => (sel === "iframe" ? [iframe] : []);
+
+  const docRoot = makeMockEl("html");
+  const mockDoc = {
+    documentElement: docRoot,
+    fullscreenElement: null,
+    pictureInPictureElement: null,
+    querySelectorAll(sel) {
+      return sel === "iframe" ? [iframe] : [];
+    },
+    createElement(tag) {
+      const el = makeMockEl(tag);
+      el.attachShadow = () => makeMockEl("shadow-root");
+      return el;
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  const { curtain } = loadContentBundle({
+    globals: {
+      document: mockDoc,
+      window: {
+        location: { origin: "https://site.example", href: "https://site.example/watch" },
+        addEventListener() {},
+        removeEventListener() {},
+      },
+    },
+  });
+
+  // First call with wrapper div neutralizes nested iframe src and removes srcdoc
+  curtain.showPlayerCurtain(wrapper, { reason: "adult_visual" });
+  assert.equal(iframe.getAttribute("src"), "about:blank");
+  assert.equal(iframe.hasAttribute("srcdoc"), false);
+  assert.equal(iframe.style.pointerEvents, "none");
+
+  // Re-entry must NOT restore origUrl before silencing!
+  srcHistory.length = 0;
+  curtain.showPlayerCurtain(wrapper, { reason: "adult_visual" });
+  assert.equal(iframe.getAttribute("src"), "about:blank");
+  assert.equal(srcHistory.includes(origUrl), false);
+
+  // hidePlayerCurtain() restores both src and srcdoc
+  curtain.hidePlayerCurtain();
+  assert.equal(iframe.getAttribute("src"), origUrl);
+  assert.equal(iframe.getAttribute("srcdoc"), origSrcdoc);
+  assert.equal(iframe.style.pointerEvents, "");
+});
+
+test("[FIX #3c, #8] player_curtain stays full-viewport when targetEl.isConnected===false, exits PiP, and pauses <audio> on pauseAll", () => {
+  let exitPipCalls = 0;
+  let audioPauseCalls = 0;
+  let videoPauseCalls = 0;
+  let createdOverlay = null;
+
+  const videoEl = {
+    tagName: "VIDEO",
+    isConnected: false,
+    muted: false,
+    disablePictureInPicture: false,
+    pause() {
+      videoPauseCalls += 1;
+    },
+    getBoundingClientRect() {
+      return { top: 0, left: 0, width: 0, height: 0 };
+    },
+  };
+
+  const audioEl = {
+    tagName: "AUDIO",
+    isConnected: true,
+    muted: false,
+    pause() {
+      audioPauseCalls += 1;
+    },
+  };
+
+  const docRoot = makeMockEl("html");
+  const mockDoc = {
+    documentElement: docRoot,
+    fullscreenElement: null,
+    pictureInPictureElement: videoEl,
+    exitPictureInPicture() {
+      exitPipCalls += 1;
+      mockDoc.pictureInPictureElement = null;
+      return Promise.resolve();
+    },
+    querySelectorAll(sel) {
+      if (sel === "video") return [videoEl];
+      if (sel === "audio") return [audioEl];
+      return [];
+    },
+    createElement(tag) {
+      const el = makeMockEl(tag);
+      el.attachShadow = () => makeMockEl("shadow-root");
+      const origSetAttr = el.setAttribute.bind(el);
+      el.setAttribute = (k, v) => {
+        origSetAttr(k, v);
+        if (k === "role" && v === "alertdialog") {
+          createdOverlay = el;
+        }
+      };
+      return el;
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  const { curtain } = loadContentBundle({
+    globals: {
+      document: mockDoc,
+      window: {
+        location: { origin: "https://site.example", href: "https://site.example/watch" },
+        addEventListener() {},
+        removeEventListener() {},
+      },
+    },
+  });
+
+  const shown = curtain.showPlayerCurtain(videoEl, {
+    reason: "adult_visual",
+    pauseAll: true,
+  });
+  assert.equal(shown, true);
+  assert.equal(exitPipCalls, 1);
+  assert.equal(videoEl.disablePictureInPicture, true);
+  assert.equal(videoPauseCalls >= 1, true);
+  assert.equal(audioPauseCalls, 1);
+  assert.equal(audioEl.muted, true);
+
+  assert.ok(createdOverlay);
+  assert.equal(createdOverlay.style.display, "flex");
+  assert.equal(createdOverlay.style.width, "100vw");
+  assert.equal(createdOverlay.style.height, "100vh");
+  assert.equal(createdOverlay.style.top, "0");
+  assert.equal(createdOverlay.style.left, "0");
+});

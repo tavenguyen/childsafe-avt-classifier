@@ -482,7 +482,7 @@
       const style = targetDoc.createElement("style");
       style.id = PREPAINT_BLUR_STYLE_ID;
       style.textContent =
-        "img, picture, video, canvas { filter: blur(32px) !important; transition: filter 150ms ease !important; }";
+        "img, picture { filter: blur(32px) !important; transition: filter 150ms ease !important; }";
       parent.appendChild(style);
       return true;
     } catch (_err) {
@@ -1131,7 +1131,27 @@
     removePrepaintBlur(document);
   }
 
+  function stripHash(rawUrl) {
+    try {
+      const u = new URL(String(rawUrl || ""));
+      return u.origin + u.pathname + u.search;
+    } catch (_err) {
+      return String(rawUrl || "").split("#")[0];
+    }
+  }
+
   function notifyBlock(hostname, score, category) {
+    try {
+      if (
+        typeof globalThis !== "undefined" &&
+        globalThis.ChildSafePlayerCurtain &&
+        typeof globalThis.ChildSafePlayerCurtain.silenceAllPageMedia === "function"
+      ) {
+        globalThis.ChildSafePlayerCurtain.silenceAllPageMedia();
+      }
+    } catch (_err) {
+      // Ignore media silencing errors.
+    }
     try {
       if (
         document.documentElement &&
@@ -1307,7 +1327,7 @@
       let boostTicksRemaining = 0;
       let cleanConsecutiveTicks = 0;
       let hysteresisHitCount = 0;
-      let lastKnownHref = String(window.location.href || "");
+      let lastKnownHref = stripHash(window.location.href);
 
       const initialPrivacy = diagnosePrivacyGate(hostname, initialPathname, {
         hash: initialHash,
@@ -1356,7 +1376,7 @@
       }
 
       function activatePlayerCurtain(targetEl, reason) {
-        const currentHref = String(window.location.href || "");
+        const currentHref = stripHash(window.location.href);
         let resolvedTarget =
           targetEl || (findProminentPlayerElement({ doc: document, win: window }) || {}).el;
         if (!resolvedTarget && typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
@@ -1383,6 +1403,7 @@
           const shown = api.showPlayerCurtain(resolvedTarget, {
             reason: reason || "adult_visual",
             hostname,
+            pauseAll: true,
           });
           if (shown) {
             curtainActiveForUrl = currentHref;
@@ -1397,7 +1418,7 @@
       }
 
       function syncUrlChangeIfNeeded() {
-        const currentHref = String(window.location.href || "");
+        const currentHref = stripHash(window.location.href);
         if (currentHref === lastKnownHref) return false;
         lastKnownHref = currentHref;
         episodeGuardChecked = false;
@@ -1429,7 +1450,7 @@
       function scheduleNextPlayerWatch(delayMs) {
         stopPlayerWatchTimer();
         if (blocked || !settings.protectionEnabled || !settings.visualLayer4Enabled) return;
-        if (curtainActiveForUrl === String(window.location.href || "")) return;
+        if (curtainActiveForUrl === stripHash(window.location.href)) return;
         if (
           typeof document !== "undefined" &&
           document.visibilityState === "hidden"
@@ -1456,7 +1477,7 @@
       function runPlayerWatchTick() {
         syncUrlChangeIfNeeded();
         if (blocked || !settings.protectionEnabled || !settings.visualLayer4Enabled) return;
-        if (curtainActiveForUrl === String(window.location.href || "")) return;
+        if (curtainActiveForUrl === stripHash(window.location.href)) return;
         if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
         if (playerWatchInFlight) {
           scheduleNextPlayerWatch();
@@ -1475,7 +1496,7 @@
           return;
         }
 
-        const tickHref = String(window.location.href || "");
+        const tickHref = stripHash(window.location.href);
         const hasPlayingVideo = hasTopFramePlayingVideo();
         playerWatchInFlight = true;
         sendEscalateVisualScan(
@@ -1492,13 +1513,16 @@
           },
           (response) => {
             playerWatchInFlight = false;
-            if (
-              blocked ||
-              !settings.protectionEnabled ||
-              !settings.visualLayer4Enabled ||
-              String(window.location.href || "") !== tickHref ||
-              curtainActiveForUrl === tickHref
-            ) {
+            if (blocked || !settings.protectionEnabled || !settings.visualLayer4Enabled) {
+              return;
+            }
+            const latestHref = stripHash(window.location.href);
+            if (latestHref !== tickHref) {
+              syncUrlChangeIfNeeded();
+              evaluateEpisodeGuardAndStartWatch();
+              return;
+            }
+            if (curtainActiveForUrl === tickHref) {
               return;
             }
 
@@ -1520,7 +1544,7 @@
               if (!data || !data.redirected) {
                 activatePlayerCurtain(player.el, "adult_visual");
               } else {
-                curtainActiveForUrl = String(window.location.href || "");
+                curtainActiveForUrl = stripHash(window.location.href);
                 stopPlayerWatchTimer();
               }
               return;
@@ -1573,7 +1597,7 @@
       function evaluateEpisodeGuardAndStartWatch() {
         syncUrlChangeIfNeeded();
         if (blocked || !settings.protectionEnabled) return;
-        if (curtainActiveForUrl === String(window.location.href || "")) return;
+        if (curtainActiveForUrl === stripHash(window.location.href)) return;
 
         const pathname = String(window.location.pathname || "");
         const hash = String(window.location.hash || "");
@@ -1639,14 +1663,11 @@
               sendResponse({ ok: true });
             }
           } else if (msg && msg.type === "APPLY_PLAYER_CURTAIN") {
-            const player = findProminentPlayerElement({ doc: document, win: window });
-            activatePlayerCurtain(
-              player ? player.el : null,
-              msg.reason || "adult_visual"
-            );
-            if (typeof sendResponse === "function") {
-              sendResponse({ ok: true });
-            }
+            curtainActiveForUrl = stripHash(window.location.href);
+            lastDiagState.curtainActive = true;
+            stopPlayerWatchTimer();
+            removePrepaintBlur(document);
+            return false;
           } else if (msg && msg.type === "GET_TAB_DIAGNOSTIC") {
             if (msg.target !== "guard") return false;
             refreshPrivacyDiag();
@@ -1718,7 +1739,7 @@
                 if (
                   settings.protectionEnabled &&
                   settings.visualLayer4Enabled &&
-                  curtainActiveForUrl !== String(window.location.href || "") &&
+                  curtainActiveForUrl !== stripHash(window.location.href) &&
                   playerWatchTimer === null &&
                   !playerWatchInFlight
                 ) {
@@ -1751,7 +1772,7 @@
             !blocked &&
             settings.protectionEnabled &&
             settings.visualLayer4Enabled &&
-            curtainActiveForUrl !== String(window.location.href || "")
+            curtainActiveForUrl !== stripHash(window.location.href)
           ) {
             evaluateEpisodeGuardAndStartWatch();
           }
@@ -1932,6 +1953,7 @@
           const signals = detectGreyZoneSignals(effectiveScore);
           if (signals.shouldEscalate) {
             staticScanSent = true;
+            const scanHref = stripHash(window.location.href);
             const imageUrls = collectTopImageUrls({ doc: document });
             // P2-W3: Keep documentElement.style untouched; pre-paint blur uses <style> only.
             sendEscalateVisualScan(
@@ -1945,6 +1967,15 @@
                 imageUrls,
               },
               (response) => {
+                if (
+                  blocked ||
+                  !settings.protectionEnabled ||
+                  !settings.visualLayer4Enabled ||
+                  stripHash(window.location.href) !== scanHref
+                ) {
+                  removePrepaintBlur(document);
+                  return;
+                }
                 const data = response && response.data ? response.data : null;
                 const action =
                   data && typeof data.action === "string" ? data.action : "";
@@ -1961,9 +1992,16 @@
                   reason,
                 };
                 if (action === "HARD_BLOCK") {
-                  blocked = true;
-                  blockedCategory = "adult_visual";
-                  cleanup();
+                  if (data && data.redirected === false) {
+                    const player = findProminentPlayerElement({ doc: document, win: window });
+                    if (!activatePlayerCurtain(player ? player.el : null, "adult_visual")) {
+                      notifyBlock(hostname, effectiveScore, "adult_visual");
+                    }
+                  } else {
+                    blocked = true;
+                    blockedCategory = "adult_visual";
+                    cleanup();
+                  }
                 } else {
                   removePrepaintBlur(document);
                 }
@@ -1995,7 +2033,7 @@
           return;
         }
         evaluateEpisodeGuardAndStartWatch();
-        if (curtainActiveForUrl === String(window.location.href || "")) {
+        if (curtainActiveForUrl === stripHash(window.location.href)) {
           return;
         }
         maybeEscalateVisualScan(score);
@@ -2059,6 +2097,17 @@
               return;
             }
             if (blocked) {
+              try {
+                if (
+                  typeof globalThis !== "undefined" &&
+                  globalThis.ChildSafePlayerCurtain &&
+                  typeof globalThis.ChildSafePlayerCurtain.silenceAllPageMedia === "function"
+                ) {
+                  globalThis.ChildSafePlayerCurtain.silenceAllPageMedia();
+                }
+              } catch (_err) {
+                // Ignore media silencing errors.
+              }
               injectPrepaintBlur(document);
               notifyBlock(hostname, latestScore, blockedCategory);
             } else {

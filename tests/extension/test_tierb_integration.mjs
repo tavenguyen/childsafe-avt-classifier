@@ -392,3 +392,39 @@ test("GET_TAB_CAPTURE_STATUS rejects content-script sender (sender.tab)", async 
   assert.equal(resp.status, 403);
   assert.equal(resp.error_code, "INVALID_SENDER");
 });
+
+test("tabs.onUpdated does not unmute curtained tab on #hash change, but unmutes on path/origin change (FIX #7)", async () => {
+  const harness = createBackgroundHarness({
+    tabs: {
+      20: { id: 20, url: "https://vimeo.com/2000#t=0" },
+    },
+    activeTabId: 20,
+  });
+
+  const uiSender = { id: "childsafe-ext-id" };
+  const started = await harness.bg.handleStartTabCapture({ tabId: 20 }, uiSender);
+  assert.equal(started.ok, true);
+
+  const blocked = await harness.bg.handleTabCaptureHardBlock(
+    {
+      tabId: 20,
+      sessionId: started.data.sessionId,
+      triggeredLabel: "nsfw_explicit",
+    },
+    uiSender
+  );
+  assert.equal(blocked.ok, true);
+  assert.equal(harness.bg.mutedUrlByTab.get(20), "https://vimeo.com/2000");
+
+  // Hash-only navigation must keep tab muted.
+  harness.onUpdated.emit(20, { url: "https://vimeo.com/2000#t=10" });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(harness.tabUpdates.filter((u) => u.props.muted === false).length, 0);
+  assert.equal(harness.bg.mutedUrlByTab.get(20), "https://vimeo.com/2000");
+
+  // Path change must unmute tab.
+  harness.onUpdated.emit(20, { url: "https://vimeo.com/2001" });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(harness.tabUpdates.filter((u) => u.props.muted === false).length, 1);
+  assert.equal(harness.bg.mutedUrlByTab.has(20), false);
+});

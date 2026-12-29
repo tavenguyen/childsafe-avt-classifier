@@ -677,3 +677,16 @@ test("adult_dom_guard pageshow bfcache leaves clean sites unblurred and re-block
     assert.equal(env.docStyle.visibility, "");
   }
 });
+
+test("adult_dom_guard PREPAINT_BLUR_CSS only blurs img and picture, not video or iframe", () => {
+  const env = loadAdultGuardForBfcache({ visualAction: "ALLOW", initialProtection: true });
+  const src = fs.readFileSync(ADULT_GUARD_PATH, "utf8");
+  const match = src.match(/style\.textContent\s*=\s*"([^"]+)"/);
+  assert.ok(match, "Expected prepaint blur style.textContent assignment");
+  const selectorPart = match[1].split("{")[0];
+  assert.match(selectorPart, /\bimg\b/);
+  assert.match(selectorPart, /\bpicture\b/);
+  assert.doesNotMatch(selectorPart, /\bvideo\b/);
+  assert.doesNotMatch(selectorPart, /\biframe\b/);
+  assert.equal(env.styles.has("childsafe-prepaint-blur"), false);
+});

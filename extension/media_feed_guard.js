@@ -395,7 +395,7 @@
       style.textContent = [
         `.${PENDING_BLUR_CLASS} { filter: blur(28px) !important; transition: filter 150ms ease !important; }`,
         `.${NSFW_BLUR_CLASS} { filter: blur(28px) !important; pointer-events: none !important; transition: filter 150ms ease !important; }`,
-        `.${BADGE_CLASS} { display: inline-block; width: max-content; max-width: 100%; white-space: nowrap; margin: 4px 0; padding: 3px 9px; border-radius: 6px; background: rgba(15, 23, 42, 0.92); color: #fde68a; font-size: 11px; font-weight: 600; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; line-height: 1.4; z-index: 2147483000; }`,
+        `.${BADGE_CLASS} { position: relative; display: block; width: fit-content; max-width: calc(100% - 16px); white-space: normal; text-align: center; margin: 6px auto; padding: 5px 12px; border-radius: 999px; background: rgba(15, 23, 42, 0.94); color: #fde68a; border: 1px solid rgba(253, 230, 138, 0.35); font-size: 12px; font-weight: 600; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; line-height: 1.4; z-index: 2147483000; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35); }`,
       ].join("\n");
       parent.appendChild(style);
     } catch (_err) {
@@ -467,6 +467,117 @@
     }
   }
 
+  const savedIframeSrcs = new WeakMap();
+  const savedIframeSrcdocs = new WeakMap();
+  const DART_SCHEME_RE = /^\s*(?:javascript|vbscript):/i;
+
+  function isSafeRestoreSrc(rawUrl) {
+    if (typeof rawUrl !== "string") return false;
+    const trimmed = rawUrl.trim();
+    if (!trimmed || trimmed === "about:blank") return false;
+    if (DART_SCHEME_RE.test(trimmed)) return false;
+    return true;
+  }
+
+  function saveIframeAttrs(iframeEl) {
+    try {
+      const attrSrc =
+        typeof iframeEl.getAttribute === "function"
+          ? iframeEl.getAttribute("src")
+          : null;
+      const currentSrc = iframeEl.src || attrSrc || "";
+      if (isSafeRestoreSrc(currentSrc) && !savedIframeSrcs.has(iframeEl)) {
+        savedIframeSrcs.set(iframeEl, currentSrc);
+      }
+      const hasSrcdocAttr =
+        typeof iframeEl.hasAttribute === "function"
+          ? iframeEl.hasAttribute("srcdoc")
+          : typeof iframeEl.getAttribute === "function" &&
+            iframeEl.getAttribute("srcdoc") !== null;
+      if (hasSrcdocAttr && !savedIframeSrcdocs.has(iframeEl)) {
+        const currentSrcdoc =
+          typeof iframeEl.getAttribute === "function"
+            ? iframeEl.getAttribute("srcdoc")
+            : iframeEl.srcdoc;
+        if (typeof currentSrcdoc === "string") {
+          savedIframeSrcdocs.set(iframeEl, currentSrcdoc);
+        }
+      }
+    } catch (_err) {
+      // Ignore attribute read errors.
+    }
+  }
+
+  function neutralizeIframeLocal(iframeEl) {
+    if (!iframeEl || typeof iframeEl.tagName !== "string") return;
+    if (iframeEl.tagName.toUpperCase() !== "IFRAME") return;
+    saveIframeAttrs(iframeEl);
+    try {
+      if (typeof iframeEl.removeAttribute === "function") {
+        iframeEl.removeAttribute("srcdoc");
+      }
+      if (typeof iframeEl.setAttribute === "function") {
+        iframeEl.setAttribute("src", "about:blank");
+      } else {
+        iframeEl.src = "about:blank";
+      }
+      if (iframeEl.style) {
+        iframeEl.style.pointerEvents = "none";
+      }
+    } catch (_err) {
+      // Ignore iframe neutralization errors.
+    }
+  }
+
+  function restoreIframeLocal(iframeEl) {
+    if (!iframeEl || typeof iframeEl.tagName !== "string") return;
+    if (iframeEl.tagName.toUpperCase() !== "IFRAME") return;
+    try {
+      if (savedIframeSrcdocs.has(iframeEl)) {
+        const origSrcdoc = savedIframeSrcdocs.get(iframeEl);
+        if (typeof iframeEl.setAttribute === "function") {
+          iframeEl.setAttribute("srcdoc", origSrcdoc);
+        } else {
+          iframeEl.srcdoc = origSrcdoc;
+        }
+        savedIframeSrcdocs.delete(iframeEl);
+      }
+      const origSrc = savedIframeSrcs.get(iframeEl);
+      if (isSafeRestoreSrc(origSrc)) {
+        if (typeof iframeEl.setAttribute === "function") {
+          iframeEl.setAttribute("src", origSrc);
+        } else {
+          iframeEl.src = origSrc;
+        }
+        savedIframeSrcs.delete(iframeEl);
+      }
+      if (iframeEl.style && iframeEl.style.pointerEvents === "none") {
+        iframeEl.style.pointerEvents = "";
+      }
+    } catch (_err) {
+      // Ignore iframe restore errors.
+    }
+  }
+
+  function silenceBlurredVideoEl(videoEl, doc) {
+    try {
+      videoEl.disablePictureInPicture = true;
+      const d = doc !== undefined ? doc : typeof document !== "undefined" ? document : null;
+      if (
+        d &&
+        d.pictureInPictureElement === videoEl &&
+        typeof d.exitPictureInPicture === "function"
+      ) {
+        const res = d.exitPictureInPicture();
+        if (res && typeof res.catch === "function") res.catch(() => {});
+      }
+      if (typeof videoEl.pause === "function") videoEl.pause();
+      videoEl.muted = true;
+    } catch (_err) {
+      // Ignore single video pause errors.
+    }
+  }
+
   function applyNsfwVideoBlur(videoEl, options) {
     if (!videoEl || typeof videoEl !== "object") {
       return { newlyBlocked: false, tag: "", reason: "", hostname: "" };
@@ -495,12 +606,9 @@
     const tag =
       typeof videoEl.tagName === "string" ? videoEl.tagName.toUpperCase() : "";
     if (tag === "VIDEO") {
-      try {
-        if (typeof videoEl.pause === "function") videoEl.pause();
-        videoEl.muted = true;
-      } catch (_err) {
-        // Ignore single video pause errors.
-      }
+      silenceBlurredVideoEl(videoEl, doc);
+    } else if (tag === "IFRAME") {
+      neutralizeIframeLocal(videoEl);
     }
 
     let newlyBlocked = false;
@@ -526,8 +634,13 @@
     }
     const blocked = doc.querySelectorAll(`.${NSFW_BLUR_CLASS}`);
     for (let i = 0; i < blocked.length; i++) {
-      if (blocked[i] && blocked[i].classList) {
-        blocked[i].classList.remove(NSFW_BLUR_CLASS);
+      const el = blocked[i];
+      if (!el) continue;
+      if (el.classList) {
+        el.classList.remove(NSFW_BLUR_CLASS);
+      }
+      if (typeof el.tagName === "string" && el.tagName.toUpperCase() === "IFRAME") {
+        restoreIframeLocal(el);
       }
     }
     const badges = doc.querySelectorAll(`[${BADGE_ATTR}="1"]`);
@@ -661,6 +774,15 @@
   }
 
   function sendBlockAdultPage(hostname, count) {
+    try {
+      const curtain =
+        typeof globalThis !== "undefined" ? globalThis.ChildSafePlayerCurtain : null;
+      if (curtain && typeof curtain.silenceAllPageMedia === "function") {
+        curtain.silenceAllPageMedia();
+      }
+    } catch (_err) {
+      // Ignore silence errors.
+    }
     if (
       typeof chrome === "undefined" ||
       !chrome.runtime ||
@@ -1298,30 +1420,39 @@
       };
 
       if (tag === "VIDEO" && typeof videoEl.addEventListener === "function") {
+        const enforceIfBlurred = () => {
+          if (videoEl.classList && videoEl.classList.contains(NSFW_BLUR_CLASS)) {
+            silenceBlurredVideoEl(videoEl, document);
+            stopVideoWatchInterval(videoEl);
+            return true;
+          }
+          return false;
+        };
         const onPlay = () => {
           // Autoplay/loop enforcement guard for already-blurred NSFW videos.
-          if (videoEl.classList && videoEl.classList.contains(NSFW_BLUR_CLASS)) {
-            try {
-              if (typeof videoEl.pause === "function") videoEl.pause();
-              videoEl.muted = true;
-            } catch (_err) {
-              // Ignore pause errors.
-            }
-            stopVideoWatchInterval(videoEl);
-            return;
-          }
+          if (enforceIfBlurred()) return;
           triggerVideoWatch(false);
           startVideoWatchInterval();
+        };
+        const onPlaying = () => {
+          enforceIfBlurred();
+        };
+        const onVolumeChange = () => {
+          enforceIfBlurred();
         };
         const onPause = () => stopVideoWatchInterval(videoEl);
         const onEnded = () => stopVideoWatchInterval(videoEl);
         videoEl.addEventListener("play", onPlay, { once: false });
+        videoEl.addEventListener("playing", onPlaying, { once: false });
+        videoEl.addEventListener("volumechange", onVolumeChange, { once: false });
         videoEl.addEventListener("pause", onPause, { once: false });
         videoEl.addEventListener("ended", onEnded, { once: false });
         videoListenerCleanups.add(() => {
           if (typeof videoEl.removeEventListener === "function") {
             try {
               videoEl.removeEventListener("play", onPlay);
+              videoEl.removeEventListener("playing", onPlaying);
+              videoEl.removeEventListener("volumechange", onVolumeChange);
               videoEl.removeEventListener("pause", onPause);
               videoEl.removeEventListener("ended", onEnded);
             } catch (_err) {
@@ -1344,6 +1475,12 @@
 
     const startObserving = () => {
       if (!state.enabled || state.active) return;
+      if (
+        !isUgcMediaFeedPage(document, window.location.href) &&
+        state.forumSuspicion !== true
+      ) {
+        return;
+      }
       if (!isAllowedMediaFeedUrl(hostname, window.location.pathname || "/", { doc: document, win: window })) {
         return;
       }

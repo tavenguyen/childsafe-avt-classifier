@@ -1,6 +1,8 @@
 (() => {
   "use strict";
 
+  if (globalThis.ChildSafePlayerCurtain) return;
+
   const HOST_ID = "childsafe-player-curtain-host";
   const CURTAIN_Z_INDEX = "2147483640";
   const DEFAULT_NOTICE_TEXT =
@@ -10,8 +12,80 @@
   let activeHost = null;
   let activeOverlay = null;
   let activeTargetEl = null;
+  let activePauseAll = false;
   let activeResizeObserver = null;
+  let activeMutationObserver = null;
   let activeListenersAttached = false;
+  let activeMediaListenersAttached = false;
+  let neutralizingInObserver = false;
+
+  const DART_SCHEME_RE = /^\s*(?:javascript|vbscript):/i;
+
+  function isSafeRestoreSrc(rawUrl) {
+    if (typeof rawUrl !== "string") return false;
+    const trimmed = rawUrl.trim();
+    if (!trimmed || trimmed === "about:blank") return false;
+    if (DART_SCHEME_RE.test(trimmed)) return false;
+    return true;
+  }
+
+  function exitPictureInPictureSafely() {
+    try {
+      if (
+        typeof document !== "undefined" &&
+        document.pictureInPictureElement &&
+        typeof document.exitPictureInPicture === "function"
+      ) {
+        const res = document.exitPictureInPicture();
+        if (res && typeof res.catch === "function") {
+          res.catch(() => {});
+        }
+      }
+    } catch (_err) {
+      // Ignore PiP exit errors.
+    }
+  }
+
+  function queryAllMediaDeep(root, selector, maxDepth = 4) {
+    const results = [];
+    const seen = new Set();
+    const visit = (node, depth) => {
+      if (!node || depth > maxDepth) return;
+      if (typeof node.querySelectorAll === "function") {
+        try {
+          const matches = node.querySelectorAll(selector);
+          if (matches) {
+            for (let i = 0; i < matches.length; i++) {
+              const m = matches[i];
+              if (m && !seen.has(m)) {
+                seen.add(m);
+                results.push(m);
+              }
+            }
+          }
+        } catch (_err) {
+          // Ignore selector errors in minimal mocks.
+        }
+        if (depth < maxDepth) {
+          try {
+            const all = node.querySelectorAll("*");
+            if (all) {
+              for (let i = 0; i < all.length; i++) {
+                const child = all[i];
+                if (child && child.shadowRoot) {
+                  visit(child.shadowRoot, depth + 1);
+                }
+              }
+            }
+          } catch (_err) {
+            // Ignore shadow traversal errors.
+          }
+        }
+      }
+    };
+    visit(root, 0);
+    return results;
+  }
 
   function exitFullscreenSafely() {
     try {
@@ -31,18 +105,51 @@
   }
 
   const savedIframeSrcs = new WeakMap();
+  const savedIframeSrcdocs = new WeakMap();
   const neutralizedIframes = new Set();
+
+  function observeNeutralizedIframe(iframeEl) {
+    if (!activeMutationObserver || !iframeEl) return;
+    try {
+      activeMutationObserver.observe(iframeEl, {
+        attributes: true,
+        attributeFilter: ["src", "srcdoc"],
+      });
+    } catch (_err) {
+      // Ignore observe errors on mock nodes.
+    }
+  }
 
   function neutralizeIframe(iframeEl) {
     if (!iframeEl || typeof iframeEl.tagName !== "string") return;
     if (iframeEl.tagName.toLowerCase() !== "iframe") return;
     try {
-      const currentSrc =
+      const attrSrc =
         typeof iframeEl.getAttribute === "function"
           ? iframeEl.getAttribute("src")
-          : iframeEl.src;
-      if (currentSrc && currentSrc !== "about:blank" && !savedIframeSrcs.has(iframeEl)) {
+          : null;
+      const currentSrc = iframeEl.src || attrSrc || "";
+      if (isSafeRestoreSrc(currentSrc) && !savedIframeSrcs.has(iframeEl)) {
         savedIframeSrcs.set(iframeEl, currentSrc);
+      }
+
+      const hasSrcdocAttr =
+        typeof iframeEl.hasAttribute === "function"
+          ? iframeEl.hasAttribute("srcdoc")
+          : typeof iframeEl.getAttribute === "function" &&
+            iframeEl.getAttribute("srcdoc") !== null;
+      if (hasSrcdocAttr && !savedIframeSrcdocs.has(iframeEl)) {
+        const currentSrcdoc =
+          typeof iframeEl.getAttribute === "function"
+            ? iframeEl.getAttribute("srcdoc")
+            : iframeEl.srcdoc;
+        if (typeof currentSrcdoc === "string") {
+          savedIframeSrcdocs.set(iframeEl, currentSrcdoc);
+        }
+      }
+
+      if (typeof iframeEl.removeAttribute === "function") {
+        iframeEl.removeAttribute("srcdoc");
       }
       if (typeof iframeEl.setAttribute === "function") {
         iframeEl.setAttribute("src", "about:blank");
@@ -53,6 +160,7 @@
         iframeEl.style.pointerEvents = "none";
       }
       neutralizedIframes.add(iframeEl);
+      observeNeutralizedIframe(iframeEl);
     } catch (_err) {
       // Ignore iframe neutralization errors.
     }
@@ -61,8 +169,22 @@
   function restoreNeutralizedIframes() {
     for (const iframeEl of neutralizedIframes) {
       try {
+        if (iframeEl && iframeEl.isConnected === false) {
+          savedIframeSrcs.delete(iframeEl);
+          savedIframeSrcdocs.delete(iframeEl);
+          continue;
+        }
+        if (savedIframeSrcdocs.has(iframeEl)) {
+          const origSrcdoc = savedIframeSrcdocs.get(iframeEl);
+          if (typeof iframeEl.setAttribute === "function") {
+            iframeEl.setAttribute("srcdoc", origSrcdoc);
+          } else {
+            iframeEl.srcdoc = origSrcdoc;
+          }
+          savedIframeSrcdocs.delete(iframeEl);
+        }
         const origSrc = savedIframeSrcs.get(iframeEl);
-        if (origSrc) {
+        if (isSafeRestoreSrc(origSrc)) {
           if (typeof iframeEl.setAttribute === "function") {
             iframeEl.setAttribute("src", origSrc);
           } else {
@@ -80,49 +202,79 @@
     neutralizedIframes.clear();
   }
 
+  function pauseAndMuteMediaEl(el) {
+    if (!el || typeof el.tagName !== "string") return;
+    const tag = el.tagName.toLowerCase();
+    if (tag === "iframe") {
+      neutralizeIframe(el);
+      return;
+    }
+    if (tag === "video" || tag === "audio") {
+      try {
+        if (tag === "video") {
+          el.disablePictureInPicture = true;
+        }
+        if (typeof el.pause === "function") el.pause();
+        el.muted = true;
+      } catch (_err) {
+        // Ignore single media pause errors.
+      }
+    }
+  }
+
+  function silenceAllPageMedia() {
+    exitPictureInPictureSafely();
+    if (typeof document === "undefined") return;
+    try {
+      const videos = queryAllMediaDeep(document, "video");
+      for (let i = 0; i < videos.length; i++) {
+        pauseAndMuteMediaEl(videos[i]);
+      }
+      const audios = queryAllMediaDeep(document, "audio");
+      for (let i = 0; i < audios.length; i++) {
+        pauseAndMuteMediaEl(audios[i]);
+      }
+      const iframes = queryAllMediaDeep(document, "iframe");
+      for (let i = 0; i < iframes.length; i++) {
+        neutralizeIframe(iframes[i]);
+      }
+    } catch (_err) {
+      // Ignore query errors.
+    }
+  }
+
   function pauseAndMuteTopFrameVideos(targetEl, pauseAll = false) {
     try {
-      const isIframeTarget = Boolean(
-        targetEl &&
-          typeof targetEl.tagName === "string" &&
-          targetEl.tagName.toLowerCase() === "iframe"
-      );
-      if (isIframeTarget) {
+      exitPictureInPictureSafely();
+      const targetTag =
+        targetEl && typeof targetEl.tagName === "string"
+          ? targetEl.tagName.toLowerCase()
+          : "";
+      if (targetTag === "iframe") {
         neutralizeIframe(targetEl);
         if (!pauseAll) return;
-      }
-      const isVideoTarget = Boolean(
-        targetEl &&
-          typeof targetEl.tagName === "string" &&
-          targetEl.tagName.toLowerCase() === "video"
-      );
-      if (isVideoTarget) {
-        try {
-          if (typeof targetEl.pause === "function") targetEl.pause();
-          targetEl.muted = true;
-        } catch (_err) {
-          // Ignore single video pause errors.
+      } else if (targetTag === "video" || targetTag === "audio") {
+        pauseAndMuteMediaEl(targetEl);
+        if (!pauseAll) return;
+      } else if (targetEl) {
+        // Target is a wrapper container: silence all nested media inside it.
+        const nestedVideos = queryAllMediaDeep(targetEl, "video");
+        for (let i = 0; i < nestedVideos.length; i++) {
+          pauseAndMuteMediaEl(nestedVideos[i]);
+        }
+        const nestedAudios = queryAllMediaDeep(targetEl, "audio");
+        for (let i = 0; i < nestedAudios.length; i++) {
+          pauseAndMuteMediaEl(nestedAudios[i]);
+        }
+        const nestedIframes = queryAllMediaDeep(targetEl, "iframe");
+        for (let i = 0; i < nestedIframes.length; i++) {
+          neutralizeIframe(nestedIframes[i]);
         }
         if (!pauseAll) return;
       }
-      if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
-        const videos = document.querySelectorAll("video");
-        for (let i = 0; i < videos.length; i++) {
-          const v = videos[i];
-          if (!v) continue;
-          try {
-            if (typeof v.pause === "function") v.pause();
-            v.muted = true;
-          } catch (_err) {
-            // Ignore video pause errors.
-          }
-        }
-        if (pauseAll) {
-          const iframes = document.querySelectorAll("iframe");
-          for (let i = 0; i < iframes.length; i++) {
-            neutralizeIframe(iframes[i]);
-          }
-        }
+
+      if (pauseAll) {
+        silenceAllPageMedia();
       }
     } catch (_err) {
       // Ignore query errors.
@@ -132,6 +284,19 @@
   function updateOverlayPosition() {
     if (!activeOverlay || !activeTargetEl) return;
     try {
+      if (
+        activeTargetEl.isConnected === false ||
+        (typeof document !== "undefined" &&
+          (activeTargetEl === document.documentElement ||
+            activeTargetEl === document.body))
+      ) {
+        activeOverlay.style.display = "flex";
+        activeOverlay.style.top = "0";
+        activeOverlay.style.left = "0";
+        activeOverlay.style.width = "100vw";
+        activeOverlay.style.height = "100vh";
+        return;
+      }
       if (typeof activeTargetEl.getBoundingClientRect !== "function") return;
       const rect = activeTargetEl.getBoundingClientRect();
       if (!rect || rect.width <= 0 || rect.height <= 0) {
@@ -153,6 +318,82 @@
     updateOverlayPosition();
   }
 
+  function shouldEnforceForTarget(el) {
+    if (!isCurtainActive()) return false;
+    if (activePauseAll || !activeTargetEl) return true;
+    if (el === activeTargetEl) return true;
+    if (
+      activeTargetEl &&
+      typeof activeTargetEl.contains === "function" &&
+      el
+    ) {
+      try {
+        if (activeTargetEl.contains(el)) return true;
+      } catch (_err) {
+        // Ignore contains errors.
+      }
+    }
+    return false;
+  }
+
+  function handleActiveMediaEvent(event) {
+    if (!isCurtainActive()) return;
+    const type = event && typeof event.type === "string" ? event.type : "";
+    const target = event ? event.target : null;
+    if (type === "enterpictureinpicture") {
+      if (!target || shouldEnforceForTarget(target)) {
+        exitPictureInPictureSafely();
+      }
+      return;
+    }
+    if (target && shouldEnforceForTarget(target)) {
+      pauseAndMuteMediaEl(target);
+      exitPictureInPictureSafely();
+    }
+  }
+
+  function handleCurtainMutations(mutations) {
+    if (!isCurtainActive() || neutralizingInObserver) return;
+    neutralizingInObserver = true;
+    try {
+      for (let i = 0; i < mutations.length; i++) {
+        const m = mutations[i];
+        if (!m) continue;
+        if (m.type === "attributes" && m.target && neutralizedIframes.has(m.target)) {
+          const curSrc =
+            typeof m.target.getAttribute === "function"
+              ? m.target.getAttribute("src")
+              : m.target.src;
+          const hasSrcdoc =
+            typeof m.target.hasAttribute === "function"
+              ? m.target.hasAttribute("srcdoc")
+              : typeof m.target.getAttribute === "function" &&
+                m.target.getAttribute("srcdoc") !== null;
+          if (curSrc !== "about:blank" || hasSrcdoc) {
+            neutralizeIframe(m.target);
+          }
+        } else if (m.type === "childList" && m.addedNodes) {
+          for (let j = 0; j < m.addedNodes.length; j++) {
+            const node = m.addedNodes[j];
+            if (!node || typeof node.tagName !== "string") continue;
+            if (!activePauseAll && !shouldEnforceForTarget(node)) continue;
+            pauseAndMuteMediaEl(node);
+            if (typeof node.querySelectorAll === "function") {
+              const vs = queryAllMediaDeep(node, "video");
+              for (let k = 0; k < vs.length; k++) pauseAndMuteMediaEl(vs[k]);
+              const as = queryAllMediaDeep(node, "audio");
+              for (let k = 0; k < as.length; k++) pauseAndMuteMediaEl(as[k]);
+              const is = queryAllMediaDeep(node, "iframe");
+              for (let k = 0; k < is.length; k++) neutralizeIframe(is[k]);
+            }
+          }
+        }
+      }
+    } finally {
+      neutralizingInObserver = false;
+    }
+  }
+
   function detachTracking() {
     if (activeResizeObserver) {
       try {
@@ -161,6 +402,29 @@
         // Ignore disconnect errors.
       }
       activeResizeObserver = null;
+    }
+
+    if (activeMutationObserver) {
+      try {
+        activeMutationObserver.disconnect();
+      } catch (_err) {
+        // Ignore disconnect errors.
+      }
+      activeMutationObserver = null;
+    }
+
+    if (activeMediaListenersAttached) {
+      if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+        try {
+          document.removeEventListener("play", handleActiveMediaEvent, true);
+          document.removeEventListener("playing", handleActiveMediaEvent, true);
+          document.removeEventListener("volumechange", handleActiveMediaEvent, true);
+          document.removeEventListener("enterpictureinpicture", handleActiveMediaEvent, true);
+        } catch (_err) {
+          // Ignore removeEventListener errors.
+        }
+      }
+      activeMediaListenersAttached = false;
     }
 
     if (activeListenersAttached) {
@@ -183,9 +447,12 @@
     }
   }
 
-  function hidePlayerCurtain() {
+  function hidePlayerCurtain(opts = {}) {
     detachTracking();
-    restoreNeutralizedIframes();
+    const shouldRestore = !opts || opts.restoreIframes !== false;
+    if (shouldRestore) {
+      restoreNeutralizedIframes();
+    }
     if (activeHost) {
       try {
         if (typeof activeHost.remove === "function") {
@@ -200,6 +467,7 @@
     activeHost = null;
     activeOverlay = null;
     activeTargetEl = null;
+    activePauseAll = false;
   }
 
   function isCurtainActive() {
@@ -213,17 +481,18 @@
     if (!targetEl) return false;
 
     const opts = options && typeof options === "object" ? options : {};
+    const pauseAll = Boolean(opts.pauseAll);
     const noticeText =
       typeof opts.message === "string" && opts.message.trim()
         ? opts.message.trim()
         : DEFAULT_NOTICE_TEXT;
 
-    exitFullscreenSafely();
-    pauseAndMuteTopFrameVideos(targetEl, Boolean(opts.pauseAll));
-
     if (activeHost) {
-      hidePlayerCurtain();
+      hidePlayerCurtain({ restoreIframes: false });
     }
+
+    exitFullscreenSafely();
+    pauseAndMuteTopFrameVideos(targetEl, pauseAll);
 
     const host = document.createElement("div");
     host.id = HOST_ID;
@@ -319,6 +588,7 @@
     activeHost = host;
     activeOverlay = overlay;
     activeTargetEl = targetEl;
+    activePauseAll = pauseAll;
     updateOverlayPosition();
 
     if (typeof ResizeObserver === "function") {
@@ -329,6 +599,36 @@
         activeResizeObserver.observe(targetEl);
       } catch (_err) {
         activeResizeObserver = null;
+      }
+    }
+
+    if (typeof MutationObserver === "function") {
+      try {
+        activeMutationObserver = new MutationObserver(handleCurtainMutations);
+        const obsRoot = document.documentElement || document.body;
+        if (obsRoot) {
+          activeMutationObserver.observe(obsRoot, {
+            childList: true,
+            subtree: true,
+          });
+        }
+        for (const iframeEl of neutralizedIframes) {
+          observeNeutralizedIframe(iframeEl);
+        }
+      } catch (_err) {
+        activeMutationObserver = null;
+      }
+    }
+
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      try {
+        document.addEventListener("play", handleActiveMediaEvent, true);
+        document.addEventListener("playing", handleActiveMediaEvent, true);
+        document.addEventListener("volumechange", handleActiveMediaEvent, true);
+        document.addEventListener("enterpictureinpicture", handleActiveMediaEvent, true);
+        activeMediaListenersAttached = true;
+      } catch (_err) {
+        // Ignore addEventListener errors.
       }
     }
 
@@ -354,9 +654,64 @@
     return true;
   }
 
+  function findLargestMediaTarget() {
+    if (typeof document === "undefined") return null;
+    const candidates = [
+      ...queryAllMediaDeep(document, "video"),
+      ...queryAllMediaDeep(document, "iframe"),
+    ];
+    let best = null;
+    let bestArea = 0;
+    for (let i = 0; i < candidates.length; i++) {
+      const el = candidates[i];
+      if (!el || typeof el.getBoundingClientRect !== "function") continue;
+      try {
+        const rect = el.getBoundingClientRect();
+        const area = rect ? Math.max(0, rect.width) * Math.max(0, rect.height) : 0;
+        if (area > bestArea) {
+          bestArea = area;
+          best = el;
+        }
+      } catch (_err) {
+        // Ignore rect errors.
+      }
+    }
+    return best || document.documentElement || document.body || null;
+  }
+
+  if (
+    typeof chrome !== "undefined" &&
+    chrome.runtime &&
+    chrome.runtime.onMessage &&
+    typeof chrome.runtime.onMessage.addListener === "function"
+  ) {
+    try {
+      chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+        if (!sender || sender.id !== chrome.runtime.id || sender.tab) return;
+        if (!msg || msg.type !== "APPLY_PLAYER_CURTAIN") return;
+        const target = findLargestMediaTarget();
+        const applied = target
+          ? showPlayerCurtain(target, {
+              message: msg.message,
+              reason: msg.reason,
+              hostname: msg.hostname,
+              pauseAll: msg.pauseAll !== false,
+            })
+          : false;
+        if (typeof sendResponse === "function") {
+          sendResponse({ ok: true, applied });
+        }
+      });
+    } catch (_err) {
+      // Ignore message listener errors.
+    }
+  }
+
   globalThis.ChildSafePlayerCurtain = {
     showPlayerCurtain,
     hidePlayerCurtain,
     isCurtainActive,
+    neutralizeIframe,
+    silenceAllPageMedia,
   };
 })();

@@ -418,11 +418,19 @@ test("heartbeat returning empty object {} without ok:true counts as missed (MAJO
   assert.equal(windowClosed, true);
 });
 
-test("HARD_BLOCK mutes gainNode, awaits TAB_CAPTURE_HARD_BLOCK before window.close (MAJOR-1)", async () => {
-  const stream = createFakeStream();
+test("HARD_BLOCK mutes gainNode, awaits TAB_CAPTURE_HARD_BLOCK before stopping tracks and window.close (MAJOR-1, FIX #6)", async () => {
+  const events = [];
+  const stream = {
+    tracks: [
+      { kind: "audio", stopped: false, stop() { this.stopped = true; events.push("track.stop:audio"); } },
+      { kind: "video", stopped: false, stop() { this.stopped = true; events.push("track.stop:video"); } },
+    ],
+    getTracks() {
+      return this.tracks;
+    },
+  };
   const { FakeAudioContext, instances: audioInstances } = createFakeAudioContextClass();
   const { FakeMediaRecorder, instances: recorderInstances } = createFakeMediaRecorderClass();
-  const events = [];
   let resolveSend;
   const sendPromise = new Promise((resolve) => {
     resolveSend = resolve;
@@ -473,8 +481,8 @@ test("HARD_BLOCK mutes gainNode, awaits TAB_CAPTURE_HARD_BLOCK before window.clo
   }
 
   assert.equal(audioInstances[0].gainNode.gain.value, 0);
-  assert.equal(api.getState().active, false);
   assert.equal(events.includes("send:TAB_CAPTURE_HARD_BLOCK"), true);
+  assert.equal(events.includes("track.stop:audio"), false);
   assert.equal(events.includes("window.close"), false);
 
   resolveSend({ ok: true });
@@ -482,9 +490,11 @@ test("HARD_BLOCK mutes gainNode, awaits TAB_CAPTURE_HARD_BLOCK before window.clo
     await new Promise((resolve) => setImmediate(resolve));
   }
 
+  assert.equal(api.getState().active, false);
   const sendIdx = events.indexOf("send:resolved");
+  const stopIdx = events.indexOf("track.stop:audio");
   const closeIdx = events.indexOf("window.close");
-  assert.ok(sendIdx >= 0 && closeIdx > sendIdx);
+  assert.ok(sendIdx >= 0 && stopIdx > sendIdx && closeIdx > stopIdx);
 });
 
 test("two consecutive black frames trigger TAB_CAPTURE_DRM_DETECTED and stop capture (RC-1, MAJOR-1)", async () => {

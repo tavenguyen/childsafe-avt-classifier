@@ -1390,3 +1390,183 @@ test("[NEON-MAJOR] stopAll cleans up loadeddata/play/pause/ended and window.blur
   assert.equal(videoEl.listenerCount("ended"), 1);
   assert.equal(windowListeners.get("blur").size, 1);
 });
+
+test("[FIX #1] media_feed_guard applyNsfwVideoBlur(iframe) neutralizes src/srcdoc to about:blank and restores on removeAllMediaBlurs", () => {
+  const mg = loadMediaGuard();
+  const doc = makeMockDoc();
+  const attrs = {
+    src: "https://embed.example.com/nsfw-player",
+    srcdoc: "<video autoplay src='bad.mp4'></video>",
+  };
+  const parent = {
+    inserted: [],
+    insertBefore(node, ref) {
+      this.inserted.push(node);
+      ref.previousElementSibling = node;
+    },
+  };
+  const iframeEl = {
+    tagName: "IFRAME",
+    classList: makeClassList([]),
+    style: {},
+    parentNode: parent,
+    previousElementSibling: null,
+    get src() {
+      return attrs.src || "";
+    },
+    set src(val) {
+      attrs.src = String(val);
+    },
+    getAttribute(k) {
+      return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null;
+    },
+    setAttribute(k, v) {
+      attrs[k] = String(v);
+    },
+    hasAttribute(k) {
+      return Object.prototype.hasOwnProperty.call(attrs, k);
+    },
+    removeAttribute(k) {
+      delete attrs[k];
+    },
+  };
+
+  doc.querySelectorAll = (sel) => {
+    if (sel === `.${mg.NSFW_BLUR_CLASS}`) return [iframeEl];
+    return [];
+  };
+
+  mg.applyNsfwVideoBlur(iframeEl, { doc, reason: "adult_visual", hostname: "xamvn.help" });
+  assert.equal(iframeEl.classList.contains(mg.NSFW_BLUR_CLASS), true);
+  assert.equal(attrs.src, "about:blank");
+  assert.equal(iframeEl.hasAttribute("srcdoc"), false);
+  assert.equal(iframeEl.style.pointerEvents, "none");
+
+  mg.removeAllMediaBlurs(doc);
+  assert.equal(iframeEl.classList.contains(mg.NSFW_BLUR_CLASS), false);
+  assert.equal(attrs.src, "https://embed.example.com/nsfw-player");
+  assert.equal(attrs.srcdoc, "<video autoplay src='bad.mp4'></video>");
+  assert.equal(iframeEl.style.pointerEvents, "");
+});
+
+test("[FIX #8] media_feed_guard enforces pause/mute on playing and volumechange for blurred video", () => {
+  const coreCode = fs.readFileSync(GUARD_CORE_PATH, "utf8");
+  const mediaCode = fs.readFileSync(MEDIA_GUARD_PATH, "utf8");
+  const doc = makeMockDoc();
+
+  const listeners = new Map();
+  let pauseCalls = 0;
+  const videoEl = makeMockElement({
+    tagName: "VIDEO",
+    src: "https://cdn.example.com/sneaky.mp4",
+    width: 420,
+    height: 260,
+    parentNode: {
+      inserted: [],
+      insertBefore(node, ref) {
+        this.inserted.push(node);
+        ref.previousElementSibling = node;
+      },
+    },
+  });
+  videoEl.muted = false;
+  videoEl.paused = false;
+  videoEl.disablePictureInPicture = false;
+  videoEl.pause = () => {
+    pauseCalls += 1;
+    videoEl.paused = true;
+  };
+  videoEl.addEventListener = (type, fn) => {
+    if (!listeners.has(type)) listeners.set(type, []);
+    listeners.get(type).push(fn);
+  };
+  videoEl.removeEventListener = (type, fn) => {
+    const list = listeners.get(type);
+    if (!list) return;
+    const idx = list.indexOf(fn);
+    if (idx !== -1) list.splice(idx, 1);
+  };
+  videoEl.dispatch = (type) => {
+    for (const fn of listeners.get(type) || []) fn();
+  };
+
+  doc.activeElement = null;
+  doc.body = {};
+  doc.hidden = false;
+  doc.querySelector = (sel) => (sel.includes("message-body") ? {} : null);
+  doc.querySelectorAll = (sel) => (sel === "video, iframe" ? [videoEl] : []);
+
+  const win = {
+    location: {
+      href: "https://xamvn.help/threads/leak.12/",
+      hostname: "xamvn.help",
+      pathname: "/threads/leak.12/",
+      protocol: "https:",
+      hash: "",
+    },
+    innerWidth: 1280,
+    innerHeight: 800,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  win.top = win;
+  win.self = win;
+
+  const chrome = {
+    runtime: {
+      id: "ext-test-id",
+      lastError: null,
+      onMessage: { addListener: () => {} },
+      sendMessage: (_msg, cb) => {
+        if (typeof cb === "function") cb({ ok: true, data: { action: "ALLOW" } });
+      },
+    },
+    storage: {
+      local: {
+        get: (_defaults, cb) => cb({ protectionEnabled: true, visualLayer4Enabled: true }),
+      },
+      onChanged: { addListener: () => {} },
+    },
+  };
+
+  const context = {
+    console,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 2,
+    clearInterval: () => {},
+    URL,
+    WeakSet,
+    WeakMap,
+    Set,
+    Map,
+    window: win,
+    document: doc,
+    chrome,
+    globalThis: null,
+  };
+  context.globalThis = context;
+  vm.createContext(context);
+  vm.runInContext(coreCode, context, { filename: GUARD_CORE_PATH });
+  vm.runInContext(mediaCode, context, { filename: MEDIA_GUARD_PATH });
+
+  const mg = context.__ChildSafeMediaFeedGuardTest;
+  mg.applyNsfwVideoBlur(videoEl, { doc, reason: "adult_visual", hostname: "xamvn.help" });
+  assert.equal(videoEl.disablePictureInPicture, true);
+  assert.equal(pauseCalls, 1);
+  assert.equal(videoEl.muted, true);
+
+  // Simulate site JS resuming playback via playing event
+  videoEl.paused = false;
+  videoEl.muted = false;
+  videoEl.dispatch("playing");
+  assert.equal(pauseCalls, 2);
+  assert.equal(videoEl.muted, true);
+
+  // Simulate site JS unmuting via volumechange event
+  videoEl.paused = false;
+  videoEl.muted = false;
+  videoEl.dispatch("volumechange");
+  assert.equal(pauseCalls, 3);
+  assert.equal(videoEl.muted, true);
+});

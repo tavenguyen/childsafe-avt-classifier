@@ -440,7 +440,7 @@ function isTabRecentlyBlocked(tabId) {
  * @param {string} hostname
  * @param {string} category
  */
-async function redirectTabToBlocked(tabId, hostname, category) {
+async function redirectTabToBlocked(tabId, hostname, category, currentUrl = "") {
   if (typeof tabId !== "number" || tabId < 0) return;
   const redirectUrl =
     chrome.runtime.getURL("blocked.html") +
@@ -449,7 +449,12 @@ async function redirectTabToBlocked(tabId, hostname, category) {
     "&category=" +
     encodeURIComponent(category || "unsafe");
   try {
-    await chrome.tabs.update(tabId, { url: redirectUrl });
+    mutedByChildSafeTabs.add(tabId);
+    if (typeof currentUrl === "string" && currentUrl) {
+      mutedUrlByTab.set(tabId, normalizeUrlForHostBlockKey(currentUrl));
+    }
+    await chrome.tabs.update(tabId, { muted: true, url: redirectUrl });
+    persistMutedUrlsToSession().catch(() => {});
   } catch {
     // Tab may already be closed.
   }
@@ -828,9 +833,8 @@ async function muteTabByChildSafe(tabId, url) {
   if (typeof tabId !== "number" || tabId < 0) return;
   mutedByChildSafeTabs.add(tabId);
   if (typeof url === "string" && url) {
-    mutedUrlByTab.set(tabId, url);
+    mutedUrlByTab.set(tabId, normalizeUrlForHostBlockKey(url));
   }
-  await persistMutedUrlsToSession();
   if (chrome.tabs && typeof chrome.tabs.update === "function") {
     try {
       await chrome.tabs.update(tabId, { muted: true });
@@ -838,6 +842,7 @@ async function muteTabByChildSafe(tabId, url) {
       // Tab may already be closed.
     }
   }
+  await persistMutedUrlsToSession();
 }
 
 async function unmuteTabIfChildSafeMuted(tabId) {
@@ -2482,6 +2487,7 @@ async function handleEscalateVisualScan(message, sender, tabId) {
         await persistVisualBlockedHost(hostname);
       }
 
+      let didRedirect = false;
       // BLOCKER-4: re-verify tab is still on expectedUrl & not cancelled before redirecting.
       if (!scanState.cancelled) {
         let stillSameTab = false;
@@ -2494,8 +2500,18 @@ async function handleEscalateVisualScan(message, sender, tabId) {
         if (!scanState.cancelled && stillSameTab) {
           markTabBlocked(effectiveTabId);
           await redirectTabToBlocked(effectiveTabId, hostname, "adult_visual");
+          didRedirect = true;
         }
       }
+      return {
+        ok: true,
+        status: res.status,
+        data: { ...payload, redirected: didRedirect },
+        error_code: null,
+        detail: null,
+        aborted: false,
+        timed_out: false,
+      };
     } else if (
       mode === "static_tiles" &&
       !scanState.cancelled &&
@@ -3741,7 +3757,9 @@ if (chrome.tabs && chrome.tabs.onUpdated) {
       tabAudibleSince.delete(tabId);
       const handleUrlChangeUnmute = () => {
         const mutedUrl = mutedUrlByTab.get(tabId);
-        if (mutedByChildSafeTabs.has(tabId) && (!mutedUrl || changeInfo.url !== mutedUrl)) {
+        const nextKey = normalizeUrlForHostBlockKey(changeInfo.url);
+        const mutedKey = mutedUrl ? normalizeUrlForHostBlockKey(mutedUrl) : "";
+        if (mutedByChildSafeTabs.has(tabId) && (!mutedKey || nextKey !== mutedKey)) {
           unmuteTabIfChildSafeMuted(tabId).catch(() => {});
         }
       };

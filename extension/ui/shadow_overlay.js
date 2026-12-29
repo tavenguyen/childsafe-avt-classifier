@@ -77,6 +77,10 @@
   }
 
   function findActiveVideo(container) {
+    if (location.pathname.startsWith("/shorts/")) {
+      const activeShortVideo = document.querySelector("ytd-reel-video-renderer[is-active] video");
+      if (activeShortVideo) return activeShortVideo;
+    }
     if (container && container.querySelector) {
       const scoped = container.querySelector("video");
       if (scoped) return scoped;
@@ -393,6 +397,7 @@
       this._hostAttrObserver = null;
       this._healing = false;
       this._guardsAttached = false;
+      this._docGuardsAttached = false;
       this._savedUserMuted = null;
       this._savedDisablePip = null;
       this._pausedByOverlay = false;
@@ -547,6 +552,7 @@
         resumeVideo !== undefined ? Boolean(resumeVideo) : prevMode === "safe_curtain";
       this._mode = "idle";
       this._render();
+      this._unbindDocMediaGuards();
       if (prevMode === "safe_curtain" || prevMode === "notice") {
         this._restoreVideoLock(shouldResume);
       }
@@ -833,8 +839,40 @@
       }
     }
 
+    _enforceAllPageMedia() {
+      try {
+        if (document.pictureInPictureElement && typeof document.exitPictureInPicture === "function") {
+          document.exitPictureInPicture().catch(() => {});
+        }
+      } catch (_) {
+        // ignore PiP exit errors
+      }
+      const mediaEls = document.querySelectorAll("video, audio");
+      for (let i = 0; i < mediaEls.length; i++) {
+        const el = mediaEls[i];
+        if (!el) continue;
+        if (el.tagName && el.tagName.toUpperCase() === "VIDEO") {
+          el.disablePictureInPicture = true;
+        }
+        if (!el.paused && typeof el.pause === "function") {
+          try {
+            el.pause();
+          } catch (_) {
+            // ignore media pause race
+          }
+        }
+        if (!el.muted) {
+          el.muted = true;
+        }
+      }
+    }
+
     _enforceVideoLock() {
       if (!this.isBlocking()) return;
+      this._bindDocMediaGuards();
+      if (this._mode === "hard_block") {
+        this._enforceAllPageMedia();
+      }
       const video = findActiveVideo(this._container);
       if (!video) return;
       if (this._video !== video) {
@@ -903,6 +941,26 @@
       }
     }
 
+    _bindDocMediaGuards() {
+      if (!this._docGuardsAttached && typeof document.addEventListener === "function") {
+        document.addEventListener("play", this._onPlayGuard, true);
+        document.addEventListener("playing", this._onPlayGuard, true);
+        document.addEventListener("volumechange", this._onVolumeGuard, true);
+        document.addEventListener("enterpictureinpicture", this._onPipGuard, true);
+        this._docGuardsAttached = true;
+      }
+    }
+
+    _unbindDocMediaGuards() {
+      if (this._docGuardsAttached && typeof document.removeEventListener === "function") {
+        document.removeEventListener("play", this._onPlayGuard, true);
+        document.removeEventListener("playing", this._onPlayGuard, true);
+        document.removeEventListener("volumechange", this._onVolumeGuard, true);
+        document.removeEventListener("enterpictureinpicture", this._onPipGuard, true);
+        this._docGuardsAttached = false;
+      }
+    }
+
     _bindVideoGuards() {
       const video = findActiveVideo(this._container);
       if (video && this._video !== video) {
@@ -912,6 +970,9 @@
         this._video.addEventListener("playing", this._onPlayGuard, true);
         this._video.addEventListener("volumechange", this._onVolumeGuard, true);
         this._video.addEventListener("enterpictureinpicture", this._onPipGuard, true);
+      }
+      if (this.isBlocking()) {
+        this._bindDocMediaGuards();
       }
       if (!this._guardsAttached) {
         window.addEventListener("keydown", this._onKeyGuard, true);
@@ -931,6 +992,7 @@
 
     _unbindVideoGuards() {
       this._unbindVideoOnly();
+      this._unbindDocMediaGuards();
       if (this._guardsAttached) {
         window.removeEventListener("keydown", this._onKeyGuard, true);
         this._guardsAttached = false;
@@ -945,11 +1007,30 @@
       if (this._mode === "safe_curtain") {
         this._pausedByOverlay = true;
       }
+      if (event && event.target && this._mode === "hard_block") {
+        const tag = event.target.tagName ? event.target.tagName.toUpperCase() : "";
+        if (tag === "VIDEO" || tag === "AUDIO") {
+          try {
+            if (tag === "VIDEO") event.target.disablePictureInPicture = true;
+            if (typeof event.target.pause === "function") event.target.pause();
+            event.target.muted = true;
+          } catch (_) {
+            // ignore pause race
+          }
+        }
+      }
       this._enforceVideoLock();
     }
 
-    _handleVolumeGuard() {
+    _handleVolumeGuard(event) {
       if (!this.isBlocking()) return;
+      if (this._mode === "hard_block" && event && event.target) {
+        const tag = event.target.tagName ? event.target.tagName.toUpperCase() : "";
+        if ((tag === "VIDEO" || tag === "AUDIO") && !event.target.muted) {
+          event.target.muted = true;
+        }
+        return;
+      }
       const video = findActiveVideo(this._container);
       if (video && !video.muted) {
         video.muted = true;
