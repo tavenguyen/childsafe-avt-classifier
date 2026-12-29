@@ -346,6 +346,7 @@ test("isSensitivePageForCapture enforces 4-layer Never-Capture privacy gate and 
     true
   );
   for (const expectedToken of [
+    'type="password"',
     'autocomplete^="cc-"',
     'autocomplete="one-time-code"',
     'autocomplete="current-password"',
@@ -793,4 +794,76 @@ test("visualHostCache poisoning guard, cold-start hydration, eviction, onCommitt
   );
   assert.equal(burstRes.ok, true);
   assert.notEqual(burstRes.data && burstRes.data.reason, "cooldown");
+});
+
+test("webNavigation.onCommitted skips cached redirect when protectionEnabled or visualLayer4Enabled is false", async () => {
+  const futureExpiry = Date.now() + 60_000;
+
+  // Case 1: protectionEnabled = false at cold start (tests settingsReady hydration before redirect)
+  {
+    const { state } = loadBackgroundWithMock({
+      protectionEnabled: false,
+      visualLayer4Enabled: true,
+      visualHostCache: { "cached-adult.example": futureExpiry },
+    });
+    state.listeners.onCommitted.forEach((fn) =>
+      fn({ frameId: 0, tabId: 101, url: "https://cached-adult.example/page" })
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(state.redirects.length, 0);
+  }
+
+  // Case 2: visualLayer4Enabled = false at cold start
+  {
+    const { state } = loadBackgroundWithMock({
+      protectionEnabled: true,
+      visualLayer4Enabled: false,
+      visualHostCache: { "cached-adult.example": futureExpiry },
+    });
+    state.listeners.onCommitted.forEach((fn) =>
+      fn({ frameId: 0, tabId: 102, url: "https://cached-adult.example/page" })
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(state.redirects.length, 0);
+  }
+
+  // Case 3: both enabled -> redirects
+  {
+    const { state } = loadBackgroundWithMock({
+      protectionEnabled: true,
+      visualLayer4Enabled: true,
+      visualHostCache: { "cached-adult.example": futureExpiry },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    state.listeners.onCommitted.forEach((fn) =>
+      fn({ frameId: 0, tabId: 103, url: "https://cached-adult.example/page" })
+    );
+    assert.equal(state.redirects.length, 1);
+    assert.ok(state.redirects[0].url.includes("cached-adult.example"));
+  }
+});
+
+test("ESCALATE_VISUAL_SCAN rejects missing (undefined) sender.frameId", async () => {
+  const { bg, state } = loadBackgroundWithMock();
+  const tabId = 404;
+  const url = "https://unknown-frame.example/watch";
+  state.tabs.set(tabId, { id: tabId, active: true, windowId: 1, url });
+
+  const res = await bg.handleEscalateVisualScan(
+    {
+      type: "ESCALATE_VISUAL_SCAN",
+      mode: "static_tiles",
+      score: 1,
+      playerRect: null,
+      viewportWidth: 1280,
+      viewportHeight: 720,
+    },
+    { tab: { id: tabId, url } },
+    tabId
+  );
+
+  assert.equal(res.ok, false);
+  assert.equal(res.status, 403);
+  assert.equal(res.error_code, "INVALID_SENDER");
+  assert.equal(state.captureCalls, 0);
 });

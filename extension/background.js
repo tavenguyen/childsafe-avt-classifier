@@ -211,6 +211,9 @@ let visualHostCacheMemory = Object.create(null);
 let visualHostCacheHydrated = false;
 /** @type {Promise<void> | null} */
 let visualHostCacheReady = null;
+let settingsHydrated = false;
+/** @type {Promise<void> | null} */
+let settingsReady = null;
 let protectionEnabledMemory = true;
 let visualLayer4EnabledMemory = true;
 let visualScanTokenSeq = 0;
@@ -1008,13 +1011,13 @@ async function handleEscalateVisualScan(message, sender, tabId) {
     };
   }
 
-  // BLOCKER-3: require sender.tab.id + top frame (frameId === 0); never trust message.tabId.
+  // BLOCKER-3: require sender.tab.id + top frame (strictly frameId === 0); never trust message.tabId.
   if (
     !sender ||
     !sender.tab ||
     typeof sender.tab.id !== "number" ||
     sender.tab.id < 0 ||
-    (sender.frameId !== undefined && sender.frameId !== 0)
+    sender.frameId !== 0
   ) {
     return {
       ok: false,
@@ -2052,26 +2055,24 @@ chrome.webNavigation.onCommitted.addListener((details) => {
   }
 
   // Fast < 1 ms Layer 4 visual host cache check before any network call.
-  if (visualHostCacheHydrated) {
+  if (settingsHydrated && visualHostCacheHydrated) {
     if (protectionEnabledMemory && visualLayer4EnabledMemory && isHostInVisualCache(hostname)) {
       markTabBlocked(details.tabId);
       redirectTabToBlocked(details.tabId, hostname, "adult_visual").catch(() => {});
       return;
     }
-  } else if (visualHostCacheReady) {
-    visualHostCacheReady
-      .then(() => {
-        if (
-          protectionEnabledMemory &&
-          visualLayer4EnabledMemory &&
-          isHostInVisualCache(hostname)
-        ) {
-          markTabBlocked(details.tabId);
-          return redirectTabToBlocked(details.tabId, hostname, "adult_visual");
-        }
-        return undefined;
-      })
-      .catch(() => {});
+  } else if (settingsReady || visualHostCacheReady) {
+    (async () => {
+      await Promise.all([settingsReady, visualHostCacheReady]);
+      if (
+        protectionEnabledMemory &&
+        visualLayer4EnabledMemory &&
+        isHostInVisualCache(hostname)
+      ) {
+        markTabBlocked(details.tabId);
+        await redirectTabToBlocked(details.tabId, hostname, "adult_visual");
+      }
+    })().catch(() => {});
   }
 
   // Layer 2: skip IP literals, .local, .internal, invalid RFC-1035 hostnames.
@@ -2142,13 +2143,16 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 });
 
 // Keep static DNR ruleset & in-memory toggle flags aligned across SW init and changes.
-getSettings()
+settingsReady = getSettings()
   .then((settings) => {
     protectionEnabledMemory = settings.protectionEnabled;
     visualLayer4EnabledMemory = settings.visualLayer4Enabled;
+    settingsHydrated = true;
     return syncDnrRuleset(settings.protectionEnabled);
   })
-  .catch(() => {});
+  .catch(() => {
+    settingsHydrated = true;
+  });
 visualHostCacheReady = syncVisualHostCacheFromStorage().catch(() => {});
 
 if (chrome.runtime.onStartup) {
