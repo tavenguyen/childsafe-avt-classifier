@@ -867,3 +867,18 @@ test("ESCALATE_VISUAL_SCAN rejects missing (undefined) sender.frameId", async ()
   assert.equal(res.error_code, "INVALID_SENDER");
   assert.equal(state.captureCalls, 0);
 });
+
+test("manifest.json grants <all_urls> for captureVisibleTab while keeping adult_dom_guard http(s)-only top frame", () => {
+  const manifestPath = path.join(REPO_ROOT, "extension", "manifest.json");
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  assert.ok(
+    Array.isArray(manifest.host_permissions) && manifest.host_permissions.includes("<all_urls>"),
+    "MV3 chrome.tabs.captureVisibleTab requires <all_urls> or activeTab in manifest"
+  );
+  const adultScript = manifest.content_scripts.find(
+    (entry) => Array.isArray(entry.js) && entry.js.includes("adult_dom_guard.js")
+  );
+  assert.ok(adultScript);
+  assert.deepEqual(adultScript.matches, ["http://*/*", "https://*/*"]);
+  assert.equal(adultScript.all_frames, false);
+});
