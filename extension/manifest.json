@@ -27,6 +27,11 @@
         "id": "childsafe_static_blocklist",
         "enabled": true,
         "path": "rules/blocklist_static.json"
+      },
+      {
+        "id": "childsafe_safesearch",
+        "enabled": true,
+        "path": "rules/safesearch_rules.json"
       }
     ]
   },
@@ -53,8 +58,23 @@
     },
     {
       "matches": ["http://*/*", "https://*/*"],
-      "js": ["adult_dom_guard.js"],
-      "run_at": "document_idle",
+      "js": ["shared/guard_core.js", "adult_dom_guard.js"],
+      "run_at": "document_start",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://www.google.com/search*",
+        "https://www.google.com.vn/search*",
+        "https://www.bing.com/images/*",
+        "https://www.bing.com/search*",
+        "https://duckduckgo.com/*",
+        "https://search.brave.com/images*",
+        "https://search.brave.com/search*",
+        "https://coccoc.com/search*"
+      ],
+      "js": ["shared/guard_core.js", "search_image_guard.js"],
+      "run_at": "document_start",
       "all_frames": false
     }
   ],

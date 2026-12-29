@@ -12,8 +12,14 @@ const URL_CACHE_TTL_MS = 60 * 60 * 1000; // 60 min
 const URL_CACHE_MAX_ENTRIES = 500;
 const URL_CACHE_PREFIX = "url_check:";
 const STATIC_RULESET_ID = "childsafe_static_blocklist";
+const SAFESEARCH_RULESET_ID = "childsafe_safesearch";
+const MANAGED_RULESET_IDS = Object.freeze([STATIC_RULESET_ID, SAFESEARCH_RULESET_ID]);
 const OFFLINE_LONGTAIL_PATH = "rules/blocklist_longtail.txt";
 const POPUNDER_BLOCK_TTL_MS = 5_000; // 5 s popunder correlation window
+const PREPAINT_IMAGE_FETCH_TIMEOUT_MS = 1_200;
+const PREPAINT_IMAGE_MAX_BYTES = 2 * 1024 * 1024;
+const PREPAINT_IMAGE_MAX_COUNT = 5;
+const FALLBACK_UNBLUR_YIELD_MS = 60;
 
 const TRUSTED_SKIP_DOMAINS = Object.freeze([
   "github.com",
@@ -1028,6 +1034,239 @@ async function encodeStaticTiles(dataUrl, quality) {
   }
 }
 
+/**
+ * Validates that a candidate image URL is http(s) and NOT targeting a private/local host (PA-W1).
+ * @param {string} rawUrl
+ * @returns {boolean}
+ */
+function isAllowedPublicImageUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl) return false;
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  return !isPrivateOrLocalHostBg(parsed.hostname);
+}
+
+/**
+ * Fetches up to PREPAINT_IMAGE_MAX_COUNT public image URLs in parallel (no credentials/referrer,
+ * <= 2 MB cap, 1200 ms timeout) and encodes them to 224x224 JPEG Uint8Array frames (PA-W1).
+ * Rejects private/local hostnames BOTH before fetch AND on res.url after redirects.
+ *
+ * @param {string[]} imageUrls
+ * @param {number} quality
+ * @param {{ cancelled: boolean, abortController?: AbortController }} [scanState]
+ * @returns {Promise<Uint8Array[]>}
+ */
+async function fetchAndEncodeImageUrls(imageUrls, quality, scanState) {
+  if (!Array.isArray(imageUrls) || imageUrls.length === 0) return [];
+  if (scanState && scanState.cancelled) return [];
+
+  const uniqueUrls = [];
+  const seen = new Set();
+  for (let i = 0; i < imageUrls.length && uniqueUrls.length < PREPAINT_IMAGE_MAX_COUNT; i++) {
+    const raw = typeof imageUrls[i] === "string" ? imageUrls[i].trim() : "";
+    if (!raw || seen.has(raw)) continue;
+    if (!isAllowedPublicImageUrl(raw)) continue;
+    seen.add(raw);
+    uniqueUrls.push(raw);
+  }
+  if (uniqueUrls.length === 0) return [];
+
+  const fetchOne = async (targetUrl) => {
+    if (scanState && scanState.cancelled) return null;
+    const controller = new AbortController();
+    const onScanAbort = () => {
+      try {
+        controller.abort("scan_cancelled");
+      } catch {
+        // Ignore abort errors.
+      }
+    };
+    if (scanState && scanState.abortController && scanState.abortController.signal) {
+      if (scanState.abortController.signal.aborted) return null;
+      scanState.abortController.signal.addEventListener("abort", onScanAbort, { once: true });
+    }
+    const timer = setTimeout(() => {
+      try {
+        controller.abort("image_fetch_timeout");
+      } catch {
+        // Ignore abort errors.
+      }
+    }, PREPAINT_IMAGE_FETCH_TIMEOUT_MS);
+
+    let bitmap = null;
+    let res = null;
+    const cancelAndAbort = (response, reason) => {
+      try {
+        if (response && response.body && typeof response.body.cancel === "function") {
+          const cancelPromise = response.body.cancel(reason);
+          if (cancelPromise && typeof cancelPromise.catch === "function") {
+            cancelPromise.catch(() => {});
+          }
+        }
+      } catch {
+        // Ignore body cancel errors.
+      }
+      try {
+        controller.abort(reason || "image_rejected");
+      } catch {
+        // Ignore abort errors.
+      }
+    };
+
+    const readResponseBlobWithCap = async (response) => {
+      if (response.body && typeof response.body.getReader === "function") {
+        const reader = response.body.getReader();
+        const chunks = [];
+        let totalBytes = 0;
+        try {
+          while (true) {
+            if (scanState && scanState.cancelled) {
+              for (let i = 0; i < chunks.length; i++) chunks[i].fill(0);
+              chunks.length = 0;
+              try {
+                const p = reader.cancel("scan_cancelled");
+                if (p && typeof p.catch === "function") p.catch(() => {});
+              } catch {
+                // Ignore cancel errors.
+              }
+              cancelAndAbort(response, "scan_cancelled");
+              return null;
+            }
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value) continue;
+            const chunk =
+              value instanceof Uint8Array
+                ? value
+                : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+            totalBytes += chunk.byteLength;
+            if (totalBytes > PREPAINT_IMAGE_MAX_BYTES) {
+              chunk.fill(0);
+              for (let i = 0; i < chunks.length; i++) chunks[i].fill(0);
+              chunks.length = 0;
+              try {
+                const p = reader.cancel("image_too_large");
+                if (p && typeof p.catch === "function") p.catch(() => {});
+              } catch {
+                // Ignore cancel errors.
+              }
+              cancelAndAbort(response, "image_too_large");
+              return null;
+            }
+            chunks.push(chunk);
+          }
+          if (totalBytes <= 0) return null;
+          const mimeType =
+            response.headers && typeof response.headers.get === "function"
+              ? response.headers.get("content-type") || "image/jpeg"
+              : "image/jpeg";
+          return new Blob(chunks, { type: mimeType });
+        } finally {
+          for (let i = 0; i < chunks.length; i++) chunks[i].fill(0);
+          chunks.length = 0;
+          if (typeof reader.releaseLock === "function") {
+            try {
+              reader.releaseLock();
+            } catch {
+              // Ignore releaseLock errors.
+            }
+          }
+        }
+      }
+      // Fallback for minimal mock responses without ReadableStream getReader().
+      const fallbackBlob = await response.blob();
+      if (!fallbackBlob || fallbackBlob.size <= 0 || fallbackBlob.size > PREPAINT_IMAGE_MAX_BYTES) {
+        cancelAndAbort(response, "image_too_large");
+        return null;
+      }
+      return fallbackBlob;
+    };
+
+    try {
+      res = await fetch(targetUrl, {
+        credentials: "omit",
+        referrerPolicy: "no-referrer",
+        cache: "force-cache",
+        signal: controller.signal,
+      });
+      if (!res || !res.ok) {
+        cancelAndAbort(res, "non_ok_response");
+        return null;
+      }
+
+      // PA-W1: re-validate final URL after any HTTP redirect.
+      const finalUrl = typeof res.url === "string" && res.url ? res.url : targetUrl;
+      if (!isAllowedPublicImageUrl(finalUrl)) {
+        cancelAndAbort(res, "redirect_blocked");
+        return null;
+      }
+
+      if (res.headers && typeof res.headers.get === "function") {
+        const lenHeader = res.headers.get("content-length");
+        if (lenHeader) {
+          const parsedLen = Number(lenHeader);
+          if (Number.isFinite(parsedLen) && parsedLen > PREPAINT_IMAGE_MAX_BYTES) {
+            cancelAndAbort(res, "content_length_too_large");
+            return null;
+          }
+        }
+      }
+
+      const blob = await readResponseBlobWithCap(res);
+      if (!blob) {
+        return null;
+      }
+
+      if (scanState && scanState.cancelled) return null;
+      bitmap = await createImageBitmap(blob);
+      if (!bitmap || bitmap.width <= 0 || bitmap.height <= 0) {
+        return null;
+      }
+      if (scanState && scanState.cancelled) return null;
+      return await cropBitmapToJpegBytes(
+        bitmap,
+        0,
+        0,
+        bitmap.width,
+        bitmap.height,
+        quality
+      );
+    } catch {
+      if (res) {
+        cancelAndAbort(res, "image_fetch_error");
+      }
+      return null;
+    } finally {
+      clearTimeout(timer);
+      if (scanState && scanState.abortController && scanState.abortController.signal) {
+        scanState.abortController.signal.removeEventListener("abort", onScanAbort);
+      }
+      if (bitmap && typeof bitmap.close === "function") {
+        bitmap.close();
+      }
+    }
+  };
+
+  const results = await Promise.all(uniqueUrls.map((u) => fetchOne(u)));
+  const frames = [];
+  for (let i = 0; i < results.length; i++) {
+    const item = results[i];
+    if (item instanceof Uint8Array && item.byteLength > 0) {
+      frames.push(item);
+    }
+  }
+  if (scanState && scanState.cancelled) {
+    clearFrameBuffers(frames);
+    return [];
+  }
+  return frames;
+}
+
 function normalizeClampedPlayerRect(rawRect, viewportWidth, viewportHeight) {
   if (
     !rawRect ||
@@ -1389,94 +1628,167 @@ async function handleEscalateVisualScan(message, sender, tabId) {
   let batchBytes = null;
 
   try {
-    const captureCount = mode === "video_burst" ? VISUAL_BURST_FRAMES : 1;
+    let usedDirectFetch = false;
 
-    for (let i = 0; i < captureCount; i++) {
-      if (i > 0) {
-        const stillAlive = await sleepForScan(VISUAL_BURST_INTERVAL_MS, scanState);
-        if (!stillAlive) {
+    // Phase A0: for static_tiles with direct imageUrls, fetch & encode in parallel without captureVisibleTab.
+    if (
+      mode === "static_tiles" &&
+      Array.isArray(message.imageUrls) &&
+      message.imageUrls.length > 0
+    ) {
+      const directFrames = await fetchAndEncodeImageUrls(
+        message.imageUrls,
+        VISUAL_JPEG_QUALITY,
+        scanState
+      );
+      if (scanState.cancelled) {
+        clearFrameBuffers(directFrames);
+        return {
+          ok: false,
+          status: 0,
+          data: null,
+          error_code: "SCAN_CANCELLED",
+          detail: "Visual scan cancelled during image fetch",
+          aborted: true,
+          timed_out: false,
+        };
+      }
+      if (directFrames.length > 0) {
+        frames = directFrames;
+        usedDirectFetch = true;
+      }
+    }
+
+    if (!usedDirectFetch) {
+      // PA-W5 / BLOCKER-2: ALWAYS unblur before captureVisibleTab fallback (even when imageUrls is empty).
+      if (chrome.tabs && typeof chrome.tabs.sendMessage === "function") {
+        try {
+          await chrome.tabs.sendMessage(effectiveTabId, { type: "UNBLUR_FOR_FALLBACK" });
+        } catch {
+          // Content script may have unloaded.
+        }
+      }
+      const stillAliveBeforeCapture = await sleepForScan(FALLBACK_UNBLUR_YIELD_MS, scanState);
+      if (!stillAliveBeforeCapture) {
+        return {
+          ok: false,
+          status: 0,
+          data: null,
+          error_code: "SCAN_CANCELLED",
+          detail: "Visual scan cancelled before capture fallback",
+          aborted: true,
+          timed_out: false,
+        };
+      }
+
+      const captureCount = mode === "video_burst" ? VISUAL_BURST_FRAMES : 1;
+
+      for (let i = 0; i < captureCount; i++) {
+        if (i > 0) {
+          const stillAlive = await sleepForScan(VISUAL_BURST_INTERVAL_MS, scanState);
+          if (!stillAlive) {
+            return {
+              ok: false,
+              status: 0,
+              data: null,
+              error_code: "SCAN_CANCELLED",
+              detail: "Visual scan cancelled due to tab/window change",
+              aborted: true,
+              timed_out: false,
+            };
+          }
+        }
+
+        // P2-W1: verify immediately BEFORE captureVisibleTab
+        const okBefore = await verifyActiveTabMatches(
+          effectiveTabId,
+          windowId,
+          expectedUrl,
+          scanState
+        );
+        if (!okBefore) {
           return {
             ok: false,
             status: 0,
             data: null,
             error_code: "SCAN_CANCELLED",
-            detail: "Visual scan cancelled due to tab/window change",
+            detail: "Visual scan cancelled before capture",
             aborted: true,
             timed_out: false,
           };
         }
+
+        let dataUrl;
+        try {
+          dataUrl = await chrome.tabs.captureVisibleTab(windowId, {
+            format: "jpeg",
+            quality: VISUAL_CAPTURE_QUALITY,
+          });
+        } catch {
+          return {
+            ok: true,
+            status: 200,
+            data: { action: "SKIPPED", reason: "capture_failed" },
+            error_code: null,
+            detail: null,
+            aborted: false,
+            timed_out: false,
+          };
+        }
+
+        // P2-W1: verify immediately AFTER captureVisibleTab
+        const okAfter = await verifyActiveTabMatches(
+          effectiveTabId,
+          windowId,
+          expectedUrl,
+          scanState
+        );
+        if (!okAfter || !dataUrl) {
+          return {
+            ok: false,
+            status: 0,
+            data: null,
+            error_code: "SCAN_CANCELLED",
+            detail: "Visual scan cancelled after capture",
+            aborted: true,
+            timed_out: false,
+          };
+        }
+
+        rawDataUrls.push(dataUrl);
       }
 
-      // P2-W1: verify immediately BEFORE captureVisibleTab
-      const okBefore = await verifyActiveTabMatches(
-        effectiveTabId,
-        windowId,
-        expectedUrl,
-        scanState
-      );
-      if (!okBefore) {
+      if (scanState.cancelled) {
         return {
           ok: false,
           status: 0,
           data: null,
           error_code: "SCAN_CANCELLED",
-          detail: "Visual scan cancelled before capture",
+          detail: "Visual scan cancelled before encoding",
           aborted: true,
           timed_out: false,
         };
       }
+    }
 
-      let dataUrl;
-      try {
-        dataUrl = await chrome.tabs.captureVisibleTab(windowId, {
-          format: "jpeg",
-          quality: VISUAL_CAPTURE_QUALITY,
-        });
-      } catch {
-        return {
-          ok: true,
-          status: 200,
-          data: { action: "SKIPPED", reason: "capture_failed" },
-          error_code: null,
-          detail: null,
-          aborted: false,
-          timed_out: false,
-        };
-      }
-
-      // P2-W1: verify immediately AFTER captureVisibleTab
-      const okAfter = await verifyActiveTabMatches(
-        effectiveTabId,
-        windowId,
-        expectedUrl,
-        scanState
+    const reencodeFramesAtQuality = async (sourceFrames, quality) => {
+      const reencoded = await Promise.all(
+        sourceFrames.map(async (bytes) => {
+          if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) return null;
+          let bmp = null;
+          try {
+            bmp = await createImageBitmap(new Blob([bytes], { type: "image/jpeg" }));
+            if (!bmp || bmp.width <= 0 || bmp.height <= 0) return null;
+            return await cropBitmapToJpegBytes(bmp, 0, 0, bmp.width, bmp.height, quality);
+          } catch {
+            return null;
+          } finally {
+            if (bmp && typeof bmp.close === "function") bmp.close();
+          }
+        })
       );
-      if (!okAfter || !dataUrl) {
-        return {
-          ok: false,
-          status: 0,
-          data: null,
-          error_code: "SCAN_CANCELLED",
-          detail: "Visual scan cancelled after capture",
-          aborted: true,
-          timed_out: false,
-        };
-      }
-
-      rawDataUrls.push(dataUrl);
-    }
-
-    if (scanState.cancelled) {
-      return {
-        ok: false,
-        status: 0,
-        data: null,
-        error_code: "SCAN_CANCELLED",
-        detail: "Visual scan cancelled before encoding",
-        aborted: true,
-        timed_out: false,
-      };
-    }
+      return reencoded.filter((f) => f instanceof Uint8Array && f.byteLength > 0);
+    };
 
     const encodeWithQuality = async (quality) => {
       if (mode === "static_tiles") {
@@ -1497,14 +1809,51 @@ async function handleEscalateVisualScan(message, sender, tabId) {
       return burstFrames;
     };
 
-    frames = await encodeWithQuality(VISUAL_JPEG_QUALITY);
+    if (!usedDirectFetch) {
+      frames = await encodeWithQuality(VISUAL_JPEG_QUALITY);
+    }
+
+    if (frames.length === 0) {
+      return {
+        ok: true,
+        status: 200,
+        data: { action: "SKIPPED", reason: "no_frames" },
+        error_code: null,
+        detail: null,
+        aborted: false,
+        timed_out: false,
+      };
+    }
+
     batchBytes = packVisualBinaryBatch(frames);
 
     if (batchBytes.byteLength > VISUAL_MAX_PAYLOAD_BYTES) {
-      clearFrameBuffers(frames);
       batchBytes.fill(0);
       batchBytes = null;
-      frames = await encodeWithQuality(VISUAL_JPEG_FALLBACK_QUALITY);
+      if (usedDirectFetch) {
+        // MAJOR-1: re-encode in-memory frames locally without re-fetching URLs over the network.
+        const previousFrames = frames;
+        frames = [];
+        try {
+          frames = await reencodeFramesAtQuality(previousFrames, VISUAL_JPEG_FALLBACK_QUALITY);
+        } finally {
+          clearFrameBuffers(previousFrames);
+        }
+      } else {
+        clearFrameBuffers(frames);
+        frames = await encodeWithQuality(VISUAL_JPEG_FALLBACK_QUALITY);
+      }
+      if (frames.length === 0) {
+        return {
+          ok: true,
+          status: 200,
+          data: { action: "SKIPPED", reason: "no_frames" },
+          error_code: null,
+          detail: null,
+          aborted: false,
+          timed_out: false,
+        };
+      }
       batchBytes = packVisualBinaryBatch(frames);
     }
 
@@ -1703,7 +2052,7 @@ async function handleEscalateVisualScan(message, sender, tabId) {
 }
 
 /**
- * Syncs the static declarativeNetRequest blocklist ruleset with protectionEnabled.
+ * Syncs managed declarativeNetRequest rulesets (blocklist + SafeSearch) with protectionEnabled.
  * @param {boolean} enabled
  */
 async function syncDnrRuleset(enabled) {
@@ -1714,12 +2063,21 @@ async function syncDnrRuleset(enabled) {
     return;
   }
   try {
+    let enableRulesetIds = enabled ? [...MANAGED_RULESET_IDS] : [];
+    let disableRulesetIds = enabled ? [] : [...MANAGED_RULESET_IDS];
+
     if (typeof chrome.declarativeNetRequest.getEnabledRulesets === "function") {
       try {
         const currentEnabled = await chrome.declarativeNetRequest.getEnabledRulesets();
-        const isCurrentlyEnabled =
-          Array.isArray(currentEnabled) && currentEnabled.includes(STATIC_RULESET_ID);
-        if (Boolean(enabled) === isCurrentlyEnabled) {
+        const currentSet = new Set(Array.isArray(currentEnabled) ? currentEnabled : []);
+        if (enabled) {
+          enableRulesetIds = MANAGED_RULESET_IDS.filter((id) => !currentSet.has(id));
+          disableRulesetIds = [];
+        } else {
+          enableRulesetIds = [];
+          disableRulesetIds = MANAGED_RULESET_IDS.filter((id) => currentSet.has(id));
+        }
+        if (enableRulesetIds.length === 0 && disableRulesetIds.length === 0) {
           return;
         }
       } catch {
@@ -1727,8 +2085,8 @@ async function syncDnrRuleset(enabled) {
       }
     }
     await chrome.declarativeNetRequest.updateEnabledRulesets({
-      enableRulesetIds: enabled ? [STATIC_RULESET_ID] : [],
-      disableRulesetIds: enabled ? [] : [STATIC_RULESET_ID],
+      enableRulesetIds,
+      disableRulesetIds,
     });
   } catch {
     // Ignore errors when ruleset is unavailable or unchanged.
@@ -2796,6 +3154,9 @@ globalThis.__ChildSafeBackgroundTest = {
   syncVisualSafeHostCacheFromStorage,
   isHostInVisualSafeCache,
   syncDnrRuleset,
+  MANAGED_RULESET_IDS,
+  SAFESEARCH_RULESET_ID,
+  fetchAndEncodeImageUrls,
   isFastSafeHost,
   isLocalHelperBackendUrl,
   checkHostnameAndRedirect,

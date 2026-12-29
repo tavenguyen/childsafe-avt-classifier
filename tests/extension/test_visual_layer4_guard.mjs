@@ -7,10 +7,12 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
+const GUARD_CORE_PATH = path.join(REPO_ROOT, "extension", "shared", "guard_core.js");
 const ADULT_GUARD_PATH = path.join(REPO_ROOT, "extension", "adult_dom_guard.js");
 const BACKGROUND_PATH = path.join(REPO_ROOT, "extension", "background.js");
 
 function loadAdultGuard(options = {}) {
+  const coreCode = fs.readFileSync(GUARD_CORE_PATH, "utf8");
   const code = fs.readFileSync(ADULT_GUARD_PATH, "utf8");
   const context = {
     console,
@@ -26,6 +28,7 @@ function loadAdultGuard(options = {}) {
   };
   context.globalThis = context;
   vm.createContext(context);
+  vm.runInContext(coreCode, context, { filename: GUARD_CORE_PATH });
   vm.runInContext(code, context, { filename: ADULT_GUARD_PATH });
   return context.__ChildSafeAdultGuardTest;
 }
@@ -55,12 +58,13 @@ function createChromeMock(initialStorage = {}) {
     tabs: new Map(),
     fetchCalls: [],
     redirects: [],
+    tabMessages: [],
     drawImageCalls: [],
     captureCalls: 0,
     storageData,
     listeners,
     onCaptureHook: null,
-    enabledRulesets: ["childsafe_static_blocklist"],
+    enabledRulesets: ["childsafe_static_blocklist", "childsafe_safesearch"],
     updateEnabledRulesetsCalls: 0,
     longtailFetchCalls: 0,
     mockJpegSize: 8,
@@ -158,6 +162,10 @@ function createChromeMock(initialStorage = {}) {
       },
       async update(tabId, props) {
         state.redirects.push({ tabId, url: props.url });
+      },
+      async sendMessage(tabId, msg) {
+        state.tabMessages.push({ tabId, msg });
+        return { ok: true };
       },
       async captureVisibleTab(windowId, options) {
         state.captureCalls += 1;
@@ -906,29 +914,41 @@ test("manifest.json grants <all_urls> for captureVisibleTab while keeping adult_
   assert.equal(adultScript.all_frames, false);
 });
 
-test("PERF-2: syncDnrRuleset is idempotent and skips updateEnabledRulesets when state matches", async () => {
+test("PERF-2: syncDnrRuleset is idempotent and manages both blocklist and SafeSearch rulesets", async () => {
   const { bg, state } = loadBackgroundWithMock();
   // SW wake-up must NOT call updateEnabledRulesets
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(state.updateEnabledRulesetsCalls, 0);
 
-  // Desired state matches already-enabled ruleset -> 0 calls
+  // Desired state matches already-enabled rulesets -> 0 calls
   await bg.syncDnrRuleset(true);
   assert.equal(state.updateEnabledRulesetsCalls, 0);
 
-  // Transition to disabled -> 1 call
+  // Transition to disabled -> 1 call disables both
   await bg.syncDnrRuleset(false);
   assert.equal(state.updateEnabledRulesetsCalls, 1);
   assert.deepEqual(state.enabledRulesets, []);
 
-  // Desired state matches already-disabled ruleset -> still 1 call
+  // Desired state matches already-disabled rulesets -> still 1 call
   await bg.syncDnrRuleset(false);
   assert.equal(state.updateEnabledRulesetsCalls, 1);
 
-  // Transition back to enabled -> 2 calls
+  // Transition back to enabled -> 2 calls enables both
   await bg.syncDnrRuleset(true);
   assert.equal(state.updateEnabledRulesetsCalls, 2);
-  assert.deepEqual(state.enabledRulesets, ["childsafe_static_blocklist"]);
+  assert.deepEqual(
+    [...state.enabledRulesets].sort(),
+    ["childsafe_safesearch", "childsafe_static_blocklist"]
+  );
+
+  // Partial state (only one ruleset enabled) -> 1 repair call restores missing ruleset
+  state.enabledRulesets = ["childsafe_static_blocklist"];
+  await bg.syncDnrRuleset(true);
+  assert.equal(state.updateEnabledRulesetsCalls, 3);
+  assert.deepEqual(
+    [...state.enabledRulesets].sort(),
+    ["childsafe_safesearch", "childsafe_static_blocklist"]
+  );
 });
 
 test("PERF-3: webNavigation.onCommitted skips longtail parse and /api/v1/url/check for core safe hosts", async () => {
@@ -1183,4 +1203,164 @@ test("Audit fixes: cross-cache eviction, video_burst on safe host, DNR probe fai
   // (d) Host spoofing guards
   assert.equal(bg.isLocalHelperBackendUrl("http://127.0.0.1.evil.com:8000"), false);
   assert.equal(bg.isFastSafeHost("notgoogle.com"), false);
+});
+
+test("PA-W1: fetchAndEncodeImageUrls blocks private/local hosts before fetch and after redirect", async () => {
+  const { bg, state } = loadBackgroundWithMock();
+  state.fetchResponseImpl = async (url) => {
+    if (String(url).includes("redirect-to-lan.example")) {
+      return {
+        ok: true,
+        status: 200,
+        url: "http://10.0.0.1/internal.jpg",
+        headers: { get: () => "1024" },
+        blob: async () => ({ size: 1024 }),
+      };
+    }
+    if (String(url).includes("public-cdn.example")) {
+      return {
+        ok: true,
+        status: 200,
+        url: "https://public-cdn.example/photo.jpg",
+        headers: { get: () => "2048" },
+        blob: async () => ({ size: 2048 }),
+      };
+    }
+    return { ok: false, status: 404 };
+  };
+
+  const frames = await bg.fetchAndEncodeImageUrls(
+    [
+      "http://192.168.1.1/cam.jpg",
+      "http://127.0.0.1/secret.png",
+      "https://redirect-to-lan.example/pic.jpg",
+      "https://public-cdn.example/photo.jpg",
+    ],
+    0.65,
+    { cancelled: false, abortController: new AbortController() }
+  );
+
+  // Private URLs must NEVER even reach fetch()
+  const fetchedUrls = state.fetchCalls.map((c) => String(c.url));
+  assert.equal(fetchedUrls.some((u) => u.includes("192.168.1.1")), false);
+  assert.equal(fetchedUrls.some((u) => u.includes("127.0.0.1")), false);
+  assert.equal(fetchedUrls.includes("https://redirect-to-lan.example/pic.jpg"), true);
+  assert.equal(fetchedUrls.includes("https://public-cdn.example/photo.jpg"), true);
+
+  // Redirect to 10.0.0.1 must be dropped; only public-cdn.example frame survives
+  assert.equal(frames.length, 1);
+  assert.ok(frames[0] instanceof Uint8Array && frames[0].byteLength > 0);
+});
+
+test("BLOCKER-1: fetchAndEncodeImageUrls stream-reads <= 2 MB cap and cancels/aborts oversized streams", async () => {
+  const { bg, state } = loadBackgroundWithMock();
+  let readerCancelled = false;
+  let bodyCancelled = false;
+  let capturedSignal = null;
+
+  state.fetchResponseImpl = async (_url, init) => {
+    capturedSignal = init.signal;
+    let reads = 0;
+    return {
+      ok: true,
+      status: 200,
+      url: "https://huge-stream.example/photo.jpg",
+      headers: { get: () => null }, // no content-length header
+      body: {
+        cancel: async () => {
+          bodyCancelled = true;
+        },
+        getReader: () => ({
+          read: async () => {
+            reads += 1;
+            if (reads <= 3) {
+              // 3 * 1 MB = 3 MB > 2 MB cap
+              return { done: false, value: new Uint8Array(1024 * 1024) };
+            }
+            return { done: true, value: undefined };
+          },
+          cancel: async () => {
+            readerCancelled = true;
+          },
+          releaseLock: () => {},
+        }),
+      },
+    };
+  };
+
+  const frames = await bg.fetchAndEncodeImageUrls(
+    ["https://huge-stream.example/photo.jpg"],
+    0.65,
+    { cancelled: false, abortController: new AbortController() }
+  );
+
+  assert.equal(frames.length, 0);
+  assert.equal(readerCancelled, true, "Expected reader.cancel() on oversized stream");
+  assert.equal(bodyCancelled, true, "Expected res.body.cancel() on oversized stream");
+  assert.equal(capturedSignal && capturedSignal.aborted, true, "Expected AbortController.abort()");
+});
+
+test("BLOCKER-2: UNBLUR_FOR_FALLBACK fires before captureVisibleTab even when imageUrls is empty", async () => {
+  const { bg, state } = loadBackgroundWithMock();
+  const tabId = 905;
+  const url = "https://canvas-only.example/view";
+  state.tabs.set(tabId, { id: tabId, active: true, windowId: 1, url });
+  state.fetchResponseImpl = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ action: "ALLOW", max_tile_nsfw: 0.05 }),
+  });
+
+  const res = await bg.handleEscalateVisualScan(
+    {
+      type: "ESCALATE_VISUAL_SCAN",
+      mode: "static_tiles",
+      score: 1,
+      playerRect: null,
+      viewportWidth: 1280,
+      viewportHeight: 720,
+      imageUrls: [],
+    },
+    { tab: { id: tabId, url }, frameId: 0 },
+    tabId
+  );
+
+  assert.equal(res.ok, true);
+  assert.equal(state.captureCalls, 1);
+  assert.ok(
+    state.tabMessages.some((m) => m.tabId === tabId && m.msg && m.msg.type === "UNBLUR_FOR_FALLBACK"),
+    "Expected UNBLUR_FOR_FALLBACK message even when imageUrls is empty"
+  );
+});
+
+test("Phase A2: comic 18+ hostnames hit scoreT2Hostname >= 4 while clean/numeric sites stay < 4", () => {
+  const guard = loadAdultGuard();
+  for (const host of [
+    "truyen18.org",
+    "manhwa18.cc",
+    "comic-18.xyz",
+    "truyennguoilon.com",
+    "anh18.org",
+    "truyendam.net",
+  ]) {
+    assert.ok(
+      guard.scoreT2Hostname(host) >= 4,
+      `Expected ${host} to score >= 4, got ${guard.scoreT2Hostname(host)}`
+    );
+  }
+  for (const cleanHost of [
+    "truyenfull.vn",
+    "mangaupdates.com",
+    "phim1800.com",
+    "clip180.com",
+    "anime690.com",
+    "anh180.com",
+    "truyendammy.com",
+    "truyendamme.com",
+  ]) {
+    assert.ok(
+      guard.scoreT2Hostname(cleanHost) < 4,
+      `Expected ${cleanHost} to score < 4, got ${guard.scoreT2Hostname(cleanHost)}`
+    );
+  }
 });

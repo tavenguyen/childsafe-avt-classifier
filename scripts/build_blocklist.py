@@ -89,6 +89,13 @@ HIGH_PRIORITY_ADULT_SEED: tuple[str, ...] = (
     "cliphot.com",
     "gaigoi.com",
     "hentaivn.moe",
+    "truyen18.org",
+    "truyensex.org",
+    "manhwa18.cc",
+    "manhwa18.net",
+    "sayhentai.tv",
+    "hentaicube.xyz",
+    "lxmanga.cc",
 )
 
 # Priority order matters when trimming above MAX_STATIC_RULES: porn -> gambling -> malware.
