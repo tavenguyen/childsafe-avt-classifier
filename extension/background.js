@@ -67,6 +67,12 @@ const ALLOWED_MESSAGE_TYPES = new Set([
   "INFER_TEXT_BATCH",
   "ESCALATE_MEDIA_BATCH",
   "GET_TAB_DIAGNOSTIC",
+  "START_TAB_CAPTURE",
+  "STOP_TAB_CAPTURE",
+  "GET_TAB_CAPTURE_STATUS",
+  "OFFSCREEN_HEARTBEAT",
+  "TAB_CAPTURE_HARD_BLOCK",
+  "TAB_CAPTURE_DRM_DETECTED",
 ]);
 
 const MEDIA_URL_CACHE_MAX_ENTRIES = 1000;
@@ -3274,6 +3280,433 @@ if (chrome.tabs && chrome.tabs.onActivated) {
   });
 }
 
+/**
+ * Singleton state for Phase C Tier B tab capture (`PC-W3`, `PC-W4`).
+ * @type {{ tabId: number, sessionId: string, videoId: string, origin: string, drmDetected: boolean } | null}
+ */
+let activeTabCapture = null;
+/** @type {number | null} */
+let lastDrmDetectedTabId = null;
+
+function getActiveTabCapture() {
+  return activeTabCapture ? { ...activeTabCapture } : null;
+}
+
+function isEligibleForTabCapture(urlString) {
+  if (typeof urlString !== "string" || !urlString) return false;
+  let parsed;
+  try {
+    parsed = new URL(urlString);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+  if (
+    host === "youtube.com" ||
+    host.endsWith(".youtube.com") ||
+    host === "youtu.be" ||
+    host.endsWith(".youtu.be")
+  ) {
+    return false;
+  }
+  return isAllowedForumTextUrlBg(urlString);
+}
+
+async function ensureOffscreenDocument() {
+  if (!chrome.offscreen || typeof chrome.offscreen.createDocument !== "function") {
+    throw new Error("Offscreen API unavailable");
+  }
+  if (chrome.runtime && typeof chrome.runtime.getContexts === "function") {
+    let contexts = [];
+    try {
+      contexts = await chrome.runtime.getContexts({
+        contextTypes: ["OFFSCREEN_DOCUMENT"],
+      });
+    } catch {
+      contexts = [];
+    }
+    if (Array.isArray(contexts) && contexts.length > 0) {
+      if (typeof chrome.offscreen.closeDocument === "function") {
+        try {
+          await chrome.offscreen.closeDocument();
+        } catch {
+          // Ignore close errors if already closed or still closing.
+        }
+      } else {
+        return;
+      }
+    }
+  }
+  await chrome.offscreen.createDocument({
+    url: "offscreen.html",
+    reasons: ["USER_MEDIA", "AUDIO_PLAYBACK"],
+    justification: "Analyze non-YouTube video tab frames and audio for child safety",
+  });
+}
+
+async function stopTabCapture() {
+  const prev = activeTabCapture;
+  activeTabCapture = null;
+  try {
+    if (chrome.runtime && typeof chrome.runtime.sendMessage === "function") {
+      const p = chrome.runtime.sendMessage({
+        type: "OFFSCREEN_STOP_CAPTURE",
+        tabId: prev ? prev.tabId : null,
+        sessionId: prev ? prev.sessionId : null,
+      });
+      if (p && typeof p.catch === "function") {
+        await p.catch(() => {});
+      }
+    }
+  } catch {
+    // Best-effort stop signal.
+  }
+  if (chrome.offscreen && typeof chrome.offscreen.closeDocument === "function") {
+    try {
+      await chrome.offscreen.closeDocument();
+    } catch {
+      // Document may already be closed.
+    }
+  }
+  return {
+    ok: true,
+    status: 200,
+    data: { active: false, stoppedTabId: prev ? prev.tabId : null },
+    error_code: null,
+    detail: null,
+    aborted: false,
+    timed_out: false,
+  };
+}
+
+async function handleStartTabCapture(message, sender) {
+  if (
+    !sender ||
+    (chrome.runtime &&
+      typeof chrome.runtime.id === "string" &&
+      sender.id !== chrome.runtime.id) ||
+    sender.tab
+  ) {
+    return {
+      ok: false,
+      status: 403,
+      data: null,
+      error_code: "INVALID_SENDER",
+      detail: "START_TAB_CAPTURE must originate from extension UI",
+      aborted: false,
+      timed_out: false,
+    };
+  }
+
+  const settings = await getSettings();
+  if (!settings.protectionEnabled) {
+    return {
+      ok: false,
+      status: 409,
+      data: null,
+      error_code: "PROTECTION_DISABLED",
+      detail: "Bảo vệ chủ động đang tắt.",
+      aborted: false,
+      timed_out: false,
+    };
+  }
+
+  let targetTab = null;
+  if (message && typeof message.tabId === "number" && message.tabId >= 0) {
+    try {
+      targetTab = await chrome.tabs.get(message.tabId);
+    } catch {
+      targetTab = null;
+    }
+  } else if (chrome.tabs && typeof chrome.tabs.query === "function") {
+    try {
+      const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+      targetTab = Array.isArray(tabs) && tabs.length > 0 ? tabs[0] : null;
+    } catch {
+      targetTab = null;
+    }
+  }
+
+  if (!targetTab || typeof targetTab.id !== "number" || typeof targetTab.url !== "string") {
+    return {
+      ok: false,
+      status: 404,
+      data: null,
+      error_code: "TAB_NOT_FOUND",
+      detail: "Không tìm thấy tab hợp lệ.",
+      aborted: false,
+      timed_out: false,
+    };
+  }
+
+  if (!isEligibleForTabCapture(targetTab.url)) {
+    let reason = "Trang này không được phép quét AV (nhạy cảm hoặc nội bộ).";
+    try {
+      const host = new URL(targetTab.url).hostname.toLowerCase();
+      if (
+        host === "youtube.com" ||
+        host.endsWith(".youtube.com") ||
+        host === "youtu.be" ||
+        host.endsWith(".youtu.be")
+      ) {
+        reason = "YouTube đã có bảo vệ AVT + Beep riêng, không cần bật quét tabCapture.";
+      }
+    } catch {
+      // Keep default reason.
+    }
+    return {
+      ok: false,
+      status: 403,
+      data: null,
+      error_code: "INELIGIBLE_TAB",
+      detail: reason,
+      aborted: false,
+      timed_out: false,
+    };
+  }
+
+  if (activeTabCapture) {
+    await stopTabCapture();
+  }
+
+  if (!chrome.tabCapture || typeof chrome.tabCapture.getMediaStreamId !== "function") {
+    return {
+      ok: false,
+      status: 501,
+      data: null,
+      error_code: "TAB_CAPTURE_UNAVAILABLE",
+      detail: "Trình duyệt không hỗ trợ chrome.tabCapture.",
+      aborted: false,
+      timed_out: false,
+    };
+  }
+
+  let streamId;
+  try {
+    streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: targetTab.id });
+  } catch (err) {
+    return {
+      ok: false,
+      status: 500,
+      data: null,
+      error_code: "STREAM_ID_FAILED",
+      detail: err instanceof Error ? err.message : "Không lấy được streamId của tab.",
+      aborted: false,
+      timed_out: false,
+    };
+  }
+
+  if (!streamId || typeof streamId !== "string") {
+    return {
+      ok: false,
+      status: 500,
+      data: null,
+      error_code: "STREAM_ID_EMPTY",
+      detail: "streamId rỗng.",
+      aborted: false,
+      timed_out: false,
+    };
+  }
+
+  try {
+    await ensureOffscreenDocument();
+  } catch (err) {
+    return {
+      ok: false,
+      status: 500,
+      data: null,
+      error_code: "OFFSCREEN_FAILED",
+      detail: err instanceof Error ? err.message : "Không thể mở offscreen document.",
+      aborted: false,
+      timed_out: false,
+    };
+  }
+
+  const sessionId = generateUuidV4();
+  const videoId = "tab_" + sessionId.replace(/-/g, "").slice(0, 12);
+  const origin = new URL(targetTab.url).origin;
+  lastDrmDetectedTabId = null;
+
+  activeTabCapture = {
+    tabId: targetTab.id,
+    sessionId,
+    videoId,
+    origin,
+    drmDetected: false,
+  };
+
+  let startResp = null;
+  try {
+    const p = chrome.runtime.sendMessage({
+      type: "OFFSCREEN_START_CAPTURE",
+      streamId,
+      tabId: targetTab.id,
+      sessionId,
+      videoId,
+      backendUrl: settings.backendUrl,
+      demoAccessCode: settings.demoAccessCode,
+    });
+    startResp = p && typeof p.then === "function" ? await p : p;
+  } catch (err) {
+    await stopTabCapture();
+    return {
+      ok: false,
+      status: 500,
+      data: null,
+      error_code: "OFFSCREEN_START_FAILED",
+      detail: err instanceof Error ? err.message : "Không thể bắt đầu offscreen capture.",
+      aborted: false,
+      timed_out: false,
+    };
+  }
+
+  if (!startResp || startResp.ok !== true) {
+    await stopTabCapture();
+    return {
+      ok: false,
+      status: 500,
+      data: null,
+      error_code: "OFFSCREEN_START_FAILED",
+      detail:
+        (startResp && (startResp.error || startResp.detail)) ||
+        "Offscreen từ chối bắt đầu capture.",
+      aborted: false,
+      timed_out: false,
+    };
+  }
+
+  return {
+    ok: true,
+    status: 200,
+    data: { active: true, tabId: targetTab.id, sessionId, videoId },
+    error_code: null,
+    detail: null,
+    aborted: false,
+    timed_out: false,
+  };
+}
+
+async function handleOffscreenHeartbeat(message, sender) {
+  if (
+    !sender ||
+    (chrome.runtime &&
+      typeof chrome.runtime.id === "string" &&
+      sender.id !== chrome.runtime.id) ||
+    sender.tab
+  ) {
+    return { ok: false, status: 403, error_code: "INVALID_SENDER" };
+  }
+  if (
+    !activeTabCapture ||
+    !message ||
+    message.tabId !== activeTabCapture.tabId ||
+    message.sessionId !== activeTabCapture.sessionId
+  ) {
+    return { ok: false, status: 409, error_code: "SESSION_MISMATCH" };
+  }
+
+  let tab = null;
+  try {
+    tab = await chrome.tabs.get(activeTabCapture.tabId);
+  } catch {
+    tab = null;
+  }
+
+  if (!tab || typeof tab.url !== "string" || !isEligibleForTabCapture(tab.url)) {
+    await stopTabCapture();
+    return { ok: false, status: 409, error_code: "TAB_INELIGIBLE" };
+  }
+
+  try {
+    const currentOrigin = new URL(tab.url).origin;
+    if (currentOrigin !== activeTabCapture.origin) {
+      await stopTabCapture();
+      return { ok: false, status: 409, error_code: "ORIGIN_CHANGED" };
+    }
+  } catch {
+    await stopTabCapture();
+    return { ok: false, status: 409, error_code: "INVALID_URL" };
+  }
+
+  return { ok: true, status: 200, data: { active: true } };
+}
+
+async function handleTabCaptureHardBlock(message, sender) {
+  if (
+    !sender ||
+    (chrome.runtime &&
+      typeof chrome.runtime.id === "string" &&
+      sender.id !== chrome.runtime.id) ||
+    sender.tab ||
+    !activeTabCapture ||
+    !message ||
+    message.tabId !== activeTabCapture.tabId ||
+    message.sessionId !== activeTabCapture.sessionId
+  ) {
+    return {
+      ok: false,
+      status: 403,
+      data: null,
+      error_code: "INVALID_SENDER",
+      detail: "TAB_CAPTURE_HARD_BLOCK rejected",
+      aborted: false,
+      timed_out: false,
+    };
+  }
+
+  const targetTabId = activeTabCapture.tabId;
+  let hostname = "";
+  let tabUrl = "";
+  try {
+    const tab = await chrome.tabs.get(targetTabId);
+    if (tab && typeof tab.url === "string") {
+      tabUrl = tab.url;
+      hostname = new URL(tab.url).hostname.toLowerCase();
+    }
+  } catch {
+    try {
+      hostname = new URL(activeTabCapture.origin).hostname.toLowerCase();
+      tabUrl = activeTabCapture.origin;
+    } catch {
+      hostname = "";
+    }
+  }
+
+  await muteTabByChildSafe(targetTabId, tabUrl);
+
+  if (chrome.tabs && typeof chrome.tabs.sendMessage === "function") {
+    try {
+      await chrome.tabs.sendMessage(
+        targetTabId,
+        {
+          type: "APPLY_PLAYER_CURTAIN",
+          reason:
+            typeof message.triggeredLabel === "string" && message.triggeredLabel
+              ? message.triggeredLabel
+              : "adult_visual",
+          hostname,
+        },
+        { frameId: 0 }
+      );
+    } catch {
+      // Content script may have unloaded.
+    }
+  }
+
+  await stopTabCapture();
+
+  return {
+    ok: true,
+    status: 200,
+    data: { blocked: true, tabId: targetTabId },
+    error_code: null,
+    detail: null,
+    aborted: false,
+    timed_out: false,
+  };
+}
+
 if (chrome.tabs && chrome.tabs.onUpdated) {
   chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
     if (!changeInfo) return;
@@ -3287,6 +3720,24 @@ if (chrome.tabs && chrome.tabs.onUpdated) {
       }
     }
     if (typeof changeInfo.url === "string") {
+      if (lastDrmDetectedTabId === tabId) {
+        lastDrmDetectedTabId = null;
+      }
+      if (activeTabCapture && activeTabCapture.tabId === tabId) {
+        let shouldStopCapture = !isEligibleForTabCapture(changeInfo.url);
+        if (!shouldStopCapture) {
+          try {
+            if (new URL(changeInfo.url).origin !== activeTabCapture.origin) {
+              shouldStopCapture = true;
+            }
+          } catch {
+            shouldStopCapture = true;
+          }
+        }
+        if (shouldStopCapture) {
+          stopTabCapture().catch(() => {});
+        }
+      }
       tabAudibleSince.delete(tabId);
       const handleUrlChangeUnmute = () => {
         const mutedUrl = mutedUrlByTab.get(tabId);
@@ -3322,6 +3773,12 @@ if (chrome.windows && chrome.windows.onFocusChanged) {
 }
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  if (lastDrmDetectedTabId === tabId) {
+    lastDrmDetectedTabId = null;
+  }
+  if (activeTabCapture && activeTabCapture.tabId === tabId) {
+    stopTabCapture().catch(() => {});
+  }
   cancelVisualScan(tabId);
   visualScanStats.delete(tabId);
   playerWatchStats.delete(tabId);
@@ -3377,6 +3834,9 @@ if (chrome.storage && chrome.storage.onChanged) {
       syncVisualHostDynamicDnrRules().catch(() => {});
       if (!protectionEnabledMemory) {
         unmuteAllChildSafeMutedTabs().catch(() => {});
+        if (activeTabCapture) {
+          stopTabCapture().catch(() => {});
+        }
       }
     }
     if (changes.visualLayer4Enabled) {
@@ -4716,6 +5176,103 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return handleGetTabDiagnostic(message, sender);
       }
 
+      case "START_TAB_CAPTURE": {
+        return handleStartTabCapture(message, sender);
+      }
+
+      case "STOP_TAB_CAPTURE": {
+        if (sender.tab) {
+          return {
+            ok: false,
+            status: 403,
+            data: null,
+            error_code: "INVALID_SENDER",
+            detail: "STOP_TAB_CAPTURE must originate from extension UI",
+            aborted: false,
+            timed_out: false,
+          };
+        }
+        return stopTabCapture();
+      }
+
+      case "GET_TAB_CAPTURE_STATUS": {
+        if (sender.tab) {
+          return {
+            ok: false,
+            status: 403,
+            data: null,
+            error_code: "INVALID_SENDER",
+            detail: "GET_TAB_CAPTURE_STATUS must originate from extension UI",
+            aborted: false,
+            timed_out: false,
+          };
+        }
+        const isDrm =
+          activeTabCapture
+            ? Boolean(activeTabCapture.drmDetected)
+            : typeof message.tabId === "number" && lastDrmDetectedTabId === message.tabId;
+        return {
+          ok: true,
+          status: 200,
+          data: activeTabCapture
+            ? {
+                active: true,
+                tabId: activeTabCapture.tabId,
+                sessionId: activeTabCapture.sessionId,
+                videoId: activeTabCapture.videoId,
+                origin: activeTabCapture.origin,
+                drmDetected: isDrm,
+              }
+            : {
+                active: false,
+                tabId: null,
+                sessionId: null,
+                videoId: null,
+                origin: null,
+                drmDetected: isDrm,
+              },
+          error_code: null,
+          detail: null,
+          aborted: false,
+          timed_out: false,
+        };
+      }
+
+      case "OFFSCREEN_HEARTBEAT": {
+        return handleOffscreenHeartbeat(message, sender);
+      }
+
+      case "TAB_CAPTURE_HARD_BLOCK": {
+        return handleTabCaptureHardBlock(message, sender);
+      }
+
+      case "TAB_CAPTURE_DRM_DETECTED": {
+        if (
+          !sender ||
+          (chrome.runtime &&
+            typeof chrome.runtime.id === "string" &&
+            sender.id !== chrome.runtime.id) ||
+          sender.tab ||
+          !activeTabCapture ||
+          message.tabId !== activeTabCapture.tabId ||
+          message.sessionId !== activeTabCapture.sessionId
+        ) {
+          return { ok: false, status: 403, error_code: "INVALID_SENDER" };
+        }
+        activeTabCapture.drmDetected = true;
+        lastDrmDetectedTabId = activeTabCapture.tabId;
+        await stopTabCapture();
+        return {
+          ok: true,
+          status: 200,
+          data: { stopped: true, drmDetected: true },
+          error_code: null,
+          detail: null,
+          aborted: false,
+          timed_out: false,
+        };
+      }
+
       default:
         return {
           ok: false,
@@ -4793,6 +5350,12 @@ globalThis.__ChildSafeBackgroundTest = {
   mediaUrlScoreCache,
   handleGetTabDiagnostic,
   isAllowedForumTextUrlBg,
+  isEligibleForTabCapture,
+  handleStartTabCapture,
+  stopTabCapture,
+  handleOffscreenHeartbeat,
+  handleTabCaptureHardBlock,
+  getActiveTabCapture,
   cancelVisualScan,
   cancelAllVisualScans,
   activeVisualScans,

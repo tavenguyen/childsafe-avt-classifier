@@ -314,6 +314,8 @@
     const testBeepStatus = document.getElementById("test-beep-status");
     const clearCacheBtn = document.getElementById("btn-clear-safe-cache");
     const cacheFeedback = document.getElementById("cache-feedback");
+    const tabCaptureBtn = document.getElementById("btn-tab-capture");
+    const tabCaptureStatus = document.getElementById("tab-capture-status");
     const diagnoseBtn = document.getElementById("btn-diagnose-tab");
     const copyDiagBtn = document.getElementById("btn-copy-diag");
     const diagOutput = document.getElementById("diag-output");
@@ -452,6 +454,107 @@
           cacheFeedback.textContent = ok
             ? "Đã xóa cache an toàn & web chặn."
             : "Không thể xóa cache an toàn & web chặn.";
+        }
+      });
+    }
+
+    if (tabCaptureBtn) {
+      let currentTabId = null;
+      let isActiveOnCurrentTab = false;
+
+      const sendRuntimeMsg = (msg) =>
+        new Promise((resolve) => {
+          if (!globalThis.chrome || !chrome.runtime || !chrome.runtime.sendMessage) {
+            resolve({ ok: false, detail: "Chrome runtime không khả dụng." });
+            return;
+          }
+          try {
+            chrome.runtime.sendMessage(msg, (resp) => {
+              if (chrome.runtime && chrome.runtime.lastError) {
+                resolve({ ok: false, detail: chrome.runtime.lastError.message });
+                return;
+              }
+              resolve(resp || { ok: false, detail: "Không nhận được phản hồi." });
+            });
+          } catch (err) {
+            resolve({ ok: false, detail: err && err.message ? err.message : String(err) });
+          }
+        });
+
+      const refreshTabCaptureUi = async () => {
+        if (globalThis.chrome && chrome.tabs && typeof chrome.tabs.query === "function") {
+          try {
+            const tabs = await new Promise((resolve) => {
+              chrome.tabs.query({ active: true, currentWindow: true }, (res) => resolve(res || []));
+            });
+            const activeTab = Array.isArray(tabs) && tabs.length > 0 ? tabs[0] : null;
+            currentTabId = activeTab && typeof activeTab.id === "number" ? activeTab.id : null;
+          } catch (_) {
+            currentTabId = null;
+          }
+        }
+        const statusResp = await sendRuntimeMsg({
+          type: "GET_TAB_CAPTURE_STATUS",
+          tabId: currentTabId
+        });
+        const data = statusResp && statusResp.data ? statusResp.data : {};
+        isActiveOnCurrentTab = Boolean(
+          data.active && currentTabId !== null && data.tabId === currentTabId
+        );
+        tabCaptureBtn.textContent = isActiveOnCurrentTab
+          ? "Dừng quét AV tab này"
+          : "Bật quét AV toàn diện (Beta)";
+        if (tabCaptureStatus) {
+          if (isActiveOnCurrentTab) {
+            tabCaptureStatus.textContent = "Đang quét AV toàn diện trên tab này.";
+          } else if (data.drmDetected) {
+            tabCaptureStatus.textContent =
+              "Trang này dùng DRM (bảo vệ bản quyền), không thể quét bằng tabCapture.";
+          } else {
+            tabCaptureStatus.textContent = "";
+          }
+        }
+      };
+
+      refreshTabCaptureUi().catch(() => {});
+
+      tabCaptureBtn.addEventListener("click", async () => {
+        if (tabCaptureBtn.disabled) return;
+        tabCaptureBtn.disabled = true;
+        try {
+          if (isActiveOnCurrentTab) {
+            const resp = await sendRuntimeMsg({ type: "STOP_TAB_CAPTURE" });
+            if (resp && resp.ok) {
+              isActiveOnCurrentTab = false;
+              tabCaptureBtn.textContent = "Bật quét AV toàn diện (Beta)";
+              if (tabCaptureStatus) tabCaptureStatus.textContent = "Đã dừng quét AV tab này.";
+            } else if (tabCaptureStatus) {
+              tabCaptureStatus.textContent =
+                (resp && resp.detail) || "Không thể dừng quét AV.";
+            }
+          } else {
+            const resp = await sendRuntimeMsg({
+              type: "START_TAB_CAPTURE",
+              tabId: currentTabId
+            });
+            if (resp && resp.ok) {
+              isActiveOnCurrentTab = true;
+              tabCaptureBtn.textContent = "Dừng quét AV tab này";
+              if (tabCaptureStatus) {
+                tabCaptureStatus.textContent = "Đang quét AV toàn diện trên tab này.";
+              }
+            } else {
+              isActiveOnCurrentTab = false;
+              tabCaptureBtn.textContent = "Bật quét AV toàn diện (Beta)";
+              if (tabCaptureStatus) {
+                tabCaptureStatus.textContent =
+                  (resp && resp.detail) ||
+                  "Không thể bật quét AV (trang YouTube, Gmail, ngân hàng, nội bộ hoặc DRM).";
+              }
+            }
+          }
+        } finally {
+          tabCaptureBtn.disabled = false;
         }
       });
     }
