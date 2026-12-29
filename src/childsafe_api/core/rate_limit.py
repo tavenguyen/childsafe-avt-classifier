@@ -20,6 +20,7 @@ DEFAULT_RATE_LIMITS: dict[str, RateLimitRule] = {
     "prepare": RateLimitRule(rate_per_sec=6 / 60.0, burst=2),
     "infer_av": RateLimitRule(rate_per_sec=45 / 60.0, burst=10),
     "infer_transcript": RateLimitRule(rate_per_sec=15 / 60.0, burst=4),
+    "infer_text_batch": RateLimitRule(rate_per_sec=15 / 60.0, burst=5),
     "infer_visual_frame": RateLimitRule(rate_per_sec=20 / 60.0, burst=6),
     "url_check": RateLimitRule(rate_per_sec=30 / 60.0, burst=10),
     "session_reset": RateLimitRule(rate_per_sec=20 / 60.0, burst=5),

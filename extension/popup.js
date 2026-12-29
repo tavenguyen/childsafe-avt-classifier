@@ -314,6 +314,9 @@
     const testBeepStatus = document.getElementById("test-beep-status");
     const clearCacheBtn = document.getElementById("btn-clear-safe-cache");
     const cacheFeedback = document.getElementById("cache-feedback");
+    const diagnoseBtn = document.getElementById("btn-diagnose-tab");
+    const copyDiagBtn = document.getElementById("btn-copy-diag");
+    const diagOutput = document.getElementById("diag-output");
 
     const stored = await loadSettings();
     if (urlInput && typeof stored.backendUrl === "string") {
@@ -449,6 +452,50 @@
           cacheFeedback.textContent = ok
             ? "Đã xóa cache an toàn & web chặn."
             : "Không thể xóa cache an toàn & web chặn.";
+        }
+      });
+    }
+
+    let lastDiagJson = "";
+    if (diagnoseBtn && diagOutput) {
+      diagnoseBtn.addEventListener("click", () => {
+        if (!globalThis.chrome || !chrome.runtime || !chrome.runtime.sendMessage) {
+          diagOutput.style.display = "block";
+          diagOutput.textContent = "Chrome runtime không khả dụng.";
+          return;
+        }
+        diagnoseBtn.disabled = true;
+        diagOutput.style.display = "block";
+        diagOutput.textContent = "Đang thu thập chẩn đoán...";
+        try {
+          chrome.runtime.sendMessage({ type: "GET_TAB_DIAGNOSTIC" }, (resp) => {
+            diagnoseBtn.disabled = false;
+            if (chrome.runtime && chrome.runtime.lastError) {
+              diagOutput.textContent = `Lỗi: ${chrome.runtime.lastError.message}`;
+              return;
+            }
+            const payload = resp && resp.data ? resp.data : resp;
+            lastDiagJson = JSON.stringify(payload || {}, null, 2);
+            diagOutput.textContent = lastDiagJson;
+            if (copyDiagBtn) copyDiagBtn.style.display = "inline-block";
+          });
+        } catch (err) {
+          diagnoseBtn.disabled = false;
+          diagOutput.textContent = `Lỗi: ${err && err.message ? err.message : String(err)}`;
+        }
+      });
+    }
+
+    if (copyDiagBtn) {
+      copyDiagBtn.addEventListener("click", async () => {
+        if (!lastDiagJson) return;
+        try {
+          if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+            await navigator.clipboard.writeText(lastDiagJson);
+            if (cacheFeedback) cacheFeedback.textContent = "Đã copy JSON chẩn đoán.";
+          }
+        } catch (_) {
+          if (cacheFeedback) cacheFeedback.textContent = "Không thể copy JSON.";
         }
       });
     }

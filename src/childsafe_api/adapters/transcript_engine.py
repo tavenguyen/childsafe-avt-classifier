@@ -287,6 +287,23 @@ _EDGE_STRIP_CHARS = "".join(
 )
 _TOKEN_RE = re.compile(r"[^\s,;:.?()\[\]{}\"'/\\|]+", re.UNICODE)
 _SPACE_RE = re.compile(r"\s+")
+_VI_TEXT_CHAR_RE = re.compile(
+    r"[ăâđêôơưĂÂĐÊÔƠƯ"
+    r"ạảãấầẩẫậắằẳẵặẹẻẽếềểễệịỉĩọỏõốồổỗộớờởỡợụủũứừửữựỳỵỷỹ"
+    r"ẠẢÃẤẦẨẪẬẮẰẲẴẶẸẺẼẾỀỂỄỆỊỈĨỌỎÕỐỒỔỖỘỚỜỞỠỢỤỦŨỨỪỬỮỰỲỴỶỸ]"
+)
+_VI_TEXT_MARKER_RE = re.compile(
+    r"\b(?:vcl|vkl|dkm|dcm|vai\s+lon|dit\s+me|du\s+ma|do\s+ngu|"
+    r"khong|duoc|chua|nguoi|minh|cua|chich|dit|lon|cac)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_text_lang(text: str) -> str:
+    """Detect whether a short comment is Vietnamese ('vi') or English ('en')."""
+    if _VI_TEXT_CHAR_RE.search(text) or _VI_TEXT_MARKER_RE.search(text):
+        return "vi"
+    return "en"
 
 
 @dataclass(frozen=True)
@@ -1465,6 +1482,69 @@ class HybridTranscriptEngine:
 
     def _score_toxicity_sync(self, texts: Sequence[str]) -> list[float]:
         return self._score_en_sync(texts)
+
+    def _score_text_batch_sync(
+        self,
+        texts: Sequence[str],
+        *,
+        lang: str = "auto",
+    ) -> tuple[list[float], list[str]]:
+        if not texts:
+            return [], []
+
+        has_en = self._onnx_session is not None or self._roberta_torch is not None
+        has_vi = self._vi_onnx_session is not None or self._vi_torch is not None
+        if not has_en and not has_vi:
+            from childsafe_api.core.errors import AppError
+
+            raise AppError(
+                "Transcript classifiers warming up",
+                error_code="SERVICE_WARMING_UP",
+                status_code=503,
+            )
+
+        norm_lang = (lang or "auto").strip().lower()
+        langs: list[str] = []
+        vi_indices: list[int] = []
+        en_indices: list[int] = []
+
+        for idx, text in enumerate(texts):
+            if norm_lang == "vi":
+                item_lang = "vi"
+            elif norm_lang == "en":
+                item_lang = "en"
+            else:
+                item_lang = detect_text_lang(text)
+            langs.append(item_lang)
+            if not text.strip():
+                continue
+            if item_lang == "vi":
+                vi_indices.append(idx)
+            else:
+                en_indices.append(idx)
+
+        probs = [0.0] * len(texts)
+        if vi_indices:
+            vi_texts = [texts[i] for i in vi_indices]
+            vi_scores = self._score_vi_sync(vi_texts) if has_vi else self._score_en_sync(vi_texts)
+            for idx, score in zip(vi_indices, vi_scores, strict=True):
+                probs[idx] = max(0.0, min(1.0, float(score)))
+        if en_indices:
+            en_texts = [texts[i] for i in en_indices]
+            en_scores = self._score_en_sync(en_texts) if has_en else self._score_vi_sync(en_texts)
+            for idx, score in zip(en_indices, en_scores, strict=True):
+                probs[idx] = max(0.0, min(1.0, float(score)))
+
+        return probs, langs
+
+    async def score_text_batch(
+        self,
+        texts: Sequence[str],
+        *,
+        lang: str = "auto",
+    ) -> tuple[list[float], list[str]]:
+        """Score a batch of short comments on CPU ONNX without acquiring the GPU lock."""
+        return await asyncio.to_thread(self._score_text_batch_sync, texts, lang=lang)
 
     def _infer_chunk_sync(
         self,

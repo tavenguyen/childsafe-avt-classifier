@@ -28,6 +28,7 @@ from childsafe_api.api.v1.routers import (
     health,
     prepare,
     session,
+    text_batch,
     transcript,
     url_check,
     visual,
@@ -46,6 +47,7 @@ from childsafe_api.domain.protocols import (
     TranscriptEngine,
     UrlChecker,
 )
+from childsafe_api.schemas.text_batch import MAX_TEXT_BATCH_PAYLOAD_BYTES
 from childsafe_api.schemas.visual import MAX_VISUAL_PAYLOAD_BYTES
 from childsafe_api.services.av_orchestrator import AVOrchestrator
 from childsafe_api.services.transcript_orchestrator import TranscriptOrchestrator
@@ -330,6 +332,7 @@ def create_app(
             "/api/v1/infer/av-chunk": cfg.max_av_chunk_bytes,
             "/api/v1/infer/transcript-chunk": cfg.max_tr_chunk_bytes,
             "/api/v1/infer/visual-frame": MAX_VISUAL_PAYLOAD_BYTES,
+            "/api/v1/infer/text-batch": MAX_TEXT_BATCH_PAYLOAD_BYTES,
         },
     )
 
@@ -373,6 +376,7 @@ def create_app(
     app.include_router(health.router)
     app.include_router(av.router)
     app.include_router(transcript.router)
+    app.include_router(text_batch.router)
     app.include_router(chunks.router)
     app.include_router(visual.router)
     app.include_router(prepare.router)

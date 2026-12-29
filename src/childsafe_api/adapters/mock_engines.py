@@ -6,7 +6,11 @@ from collections.abc import Sequence
 from typing import Any
 
 from childsafe_api.adapters.av_engine import VisualScanOutput
-from childsafe_api.core.errors import UnsupportedLivestreamError, YoutubeBotBlockedError
+from childsafe_api.core.errors import (
+    AppError,
+    UnsupportedLivestreamError,
+    YoutubeBotBlockedError,
+)
 from childsafe_api.domain.models import (
     FEATURE_VECTOR_BYTES,
     ActionType,
@@ -22,6 +26,8 @@ from childsafe_api.domain.models import (
 )
 
 _ZERO_VECTOR_FP16 = b"\x00" * FEATURE_VECTOR_BYTES
+_MOCK_TOXIC_KEYWORDS = ("fuck", "địt", "bitch", "lồn", "cặc", "chịch", "đồ ngu")
+_MOCK_VI_MARKERS = ("địt", "lồn", "cặc", "chịch", "đồ ngu", "đ", "ă", "â", "ê", "ô", "ơ", "ư")
 
 
 class MockAVEngine:
@@ -183,6 +189,35 @@ class MockTranscriptEngine:
             toxic_prob=0.05,
             beep_spans=(),
         )
+
+    async def score_text_batch(
+        self,
+        texts: Sequence[str],
+        *,
+        lang: str = "auto",
+    ) -> tuple[list[float], list[str]]:
+        """Deterministic offline toxicity scoring for text-batch tests."""
+        if not self._ready:
+            raise AppError(
+                "Transcript classifiers warming up",
+                error_code="SERVICE_WARMING_UP",
+                status_code=503,
+            )
+        norm_lang = (lang or "auto").strip().lower()
+        probs: list[float] = []
+        langs: list[str] = []
+        for text in texts:
+            lowered = text.lower()
+            if norm_lang in {"vi", "en"}:
+                item_lang = norm_lang
+            elif any(marker in lowered for marker in _MOCK_VI_MARKERS):
+                item_lang = "vi"
+            else:
+                item_lang = "en"
+            is_toxic = any(kw in lowered for kw in _MOCK_TOXIC_KEYWORDS)
+            probs.append(0.95 if is_toxic else 0.05)
+            langs.append(item_lang)
+        return probs, langs
 
 
 class MockMediaFetcher:

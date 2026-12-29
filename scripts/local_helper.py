@@ -60,6 +60,10 @@ from childsafe_api.core.security import build_youtube_watch_url  # noqa: E402
 from childsafe_api.domain.models import ActionType, PriorityType, VerdictType  # noqa: E402
 from childsafe_api.schemas.av import AVInferRequest  # noqa: E402
 from childsafe_api.schemas.prepare import VideoPrepareRequest, VideoPrepareResponse  # noqa: E402
+from childsafe_api.schemas.text_batch import (  # noqa: E402
+    MAX_TEXT_BATCH_PAYLOAD_BYTES,
+    TextBatchRequest,
+)
 from childsafe_api.schemas.transcript import TranscriptInferRequest  # noqa: E402
 from childsafe_api.schemas.url_check import URLCheckRequest, URLCheckResponse  # noqa: E402
 from childsafe_api.schemas.visual import (  # noqa: E402
@@ -2661,6 +2665,7 @@ def create_helper_app(
     tr_sem = asyncio.Semaphore(1)
     seg_sem = asyncio.Semaphore(1)
     visual_sem = asyncio.Semaphore(2)
+    text_batch_sem = asyncio.Semaphore(4)
     active_bg_procs: dict[str, set[asyncio.subprocess.Process]] = {}
     video_locks: dict[str, asyncio.Lock] = {}
     skipped_buffer_videos: OrderedDict[str, None] = OrderedDict()
@@ -4067,6 +4072,87 @@ def create_helper_app(
                     "/api/v1/infer/visual-frame",
                     content=payload_bytes,
                     headers=forward_headers,
+                )
+        except httpx.HTTPError:
+            return _error_response(502, "UPSTREAM_UNREACHABLE", "Backend is unreachable")
+
+        if resp.status_code == 200:
+            _mark_modal_warm()
+        return _relay_httpx_response(resp)
+
+    @app.post("/api/v1/infer/text-batch")
+    async def infer_text_batch(request: Request) -> Response:
+        content_type_raw = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+        if content_type_raw != "application/json":
+            return _error_response(
+                415,
+                "UNSUPPORTED_MEDIA_TYPE",
+                "Expected Content-Type: application/json",
+            )
+
+        raw_cl = request.headers.get("content-length")
+        if raw_cl is not None:
+            try:
+                parsed_cl = int(raw_cl.strip())
+            except ValueError:
+                return _error_response(400, "INVALID_REQUEST", "Invalid Content-Length header")
+            if parsed_cl < 0:
+                return _error_response(400, "INVALID_REQUEST", "Invalid Content-Length header")
+            if parsed_cl > MAX_TEXT_BATCH_PAYLOAD_BYTES:
+                return _error_response(
+                    413,
+                    "PAYLOAD_TOO_LARGE",
+                    "Text batch payload exceeds maximum allowed size",
+                )
+
+        body_buf = bytearray()
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            body_buf.extend(chunk)
+            if len(body_buf) > MAX_TEXT_BATCH_PAYLOAD_BYTES:
+                return _error_response(
+                    413,
+                    "PAYLOAD_TOO_LARGE",
+                    "Text batch payload exceeds maximum allowed size",
+                )
+
+        try:
+            payload_obj = json.loads(body_buf.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return _error_response(422, "VALIDATION_ERROR", "Malformed JSON payload")
+
+        try:
+            req = TextBatchRequest.model_validate(payload_obj)
+        except Exception:  # noqa: BLE001
+            return _error_response(422, "VALIDATION_ERROR", "Invalid text batch request payload")
+
+        # Strict Warm-Only policy: never wake cold Modal for forum text comments.
+        if not _is_modal_warm():
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "probs": [],
+                    "langs": [],
+                    "latency_ms": 0.0,
+                    "skipped": True,
+                    "reason": "cold_modal",
+                },
+            )
+
+        forward_headers = _upstream_headers(
+            demo_code=demo_code,
+            incoming_demo_code=request.headers.get("X-Demo-Code"),
+            content_type="application/json",
+        )
+
+        try:
+            async with text_batch_sem:
+                resp = await _get_client().post(
+                    "/api/v1/infer/text-batch",
+                    content=req.model_dump_json().encode("utf-8"),
+                    headers=forward_headers,
+                    timeout=5.0,
                 )
         except httpx.HTTPError:
             return _error_response(502, "UPSTREAM_UNREACHABLE", "Backend is unreachable")

@@ -106,6 +106,13 @@ class TranscriptEngine(Protocol):
         video_id: str | None = None,
     ) -> TranscriptOutput: ...
 
+    async def score_text_batch(
+        self,
+        texts: Sequence[str],
+        *,
+        lang: str = "auto",
+    ) -> tuple[list[float], list[str]]: ...
+
 
 class MediaFetcher(Protocol):
     """Media resolver and RAM-buffered prefetcher contract."""

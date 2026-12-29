@@ -64,6 +64,59 @@ const ALLOWED_MESSAGE_TYPES = new Set([
   "BLOCK_ADULT_PAGE",
   "ESCALATE_VISUAL_SCAN",
   "MUTE_CURRENT_TAB",
+  "INFER_TEXT_BATCH",
+  "GET_TAB_DIAGNOSTIC",
+]);
+
+const TEXT_BATCH_TIMEOUT_MS = 4_000;
+const TEXT_BATCH_MAX_ITEMS = 16;
+const TEXT_BATCH_MAX_LEN = 280;
+
+const GENERAL_COMMUNITY_HOSTS_BG = new Set([
+  "reddit.com",
+  "facebook.com",
+  "x.com",
+  "twitter.com",
+  "voz.vn",
+  "tinhte.vn",
+  "webtretho.com",
+  "spiderum.com",
+  "threads.net",
+  "instagram.com",
+]);
+
+const PRIVATE_FORUM_HOST_DENYLIST_BG = new Set([
+  "mail.google.com",
+  "accounts.google.com",
+  "docs.google.com",
+  "drive.google.com",
+  "outlook.live.com",
+  "outlook.office.com",
+  "outlook.office365.com",
+  "login.microsoftonline.com",
+  "messenger.com",
+  "zalo.me",
+  "chat.zalo.me",
+  "discord.com",
+  "web.whatsapp.com",
+  "web.telegram.org",
+  "slack.com",
+  "teams.microsoft.com",
+  "appleid.apple.com",
+  "icloud.com",
+  "vietcombank.com.vn",
+  "techcombank.com.vn",
+  "mbbank.com.vn",
+  "bidv.com.vn",
+  "acb.com.vn",
+  "tpb.vn",
+  "vpbank.com.vn",
+  "agribank.com.vn",
+  "momo.vn",
+  "zalopay.vn",
+  "vnpay.vn",
+  "paypal.com",
+  "stripe.com",
 ]);
 
 const VISUAL_HOST_CACHE_KEY = "visualHostCache";
@@ -3155,6 +3208,341 @@ if (chrome.storage && chrome.storage.onChanged) {
   });
 }
 
+function isHostInSetBg(rawHostname, hostSet) {
+  const hostname = String(rawHostname || "")
+    .trim()
+    .toLowerCase()
+    .replace(/\.+$/, "");
+  if (!hostname) return false;
+  if (hostSet.has(hostname)) return true;
+  for (const allowed of hostSet) {
+    if (hostname.endsWith("." + allowed)) return true;
+  }
+  return false;
+}
+
+function isAllowedForumTextUrlBg(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl) return false;
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  const hostname = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+  if (isPrivateOrLocalHostBg(hostname)) return false;
+  if (isHostInSetBg(hostname, PRIVATE_FORUM_HOST_DENYLIST_BG)) return false;
+  if (hasSensitivePathSegmentBg(parsed.pathname, parsed.hash)) return false;
+  if (isHostInSetBg(hostname, GENERAL_COMMUNITY_HOSTS_BG)) return true;
+  return !isSensitiveUrlForCaptureBg(rawUrl);
+}
+
+/**
+ * Handles INFER_TEXT_BATCH from forum_text_guard.js (Hybrid ViSoBERT/RoBERTa).
+ * Strict sender checks, private-host denylist, <=16 items <=280 chars, 3-header allowlist.
+ *
+ * @param {any} message
+ * @param {any} sender
+ */
+async function handleInferTextBatch(message, sender) {
+  if (
+    !sender ||
+    (chrome.runtime &&
+      typeof chrome.runtime.id === "string" &&
+      sender.id !== chrome.runtime.id) ||
+    !sender.tab ||
+    typeof sender.tab.id !== "number" ||
+    sender.tab.id < 0 ||
+    sender.frameId !== 0
+  ) {
+    return {
+      ok: false,
+      status: 403,
+      data: null,
+      error_code: "INVALID_SENDER",
+      detail: "INFER_TEXT_BATCH must originate from a top-level content frame",
+      aborted: false,
+      timed_out: false,
+    };
+  }
+
+  const settings = await getSettings();
+  if (!settings.protectionEnabled || !settings.forumTextGuardEnabled) {
+    return {
+      ok: true,
+      status: 200,
+      data: { skipped: true, reason: "disabled" },
+      error_code: null,
+      detail: null,
+      aborted: false,
+      timed_out: false,
+    };
+  }
+
+  let initialTab;
+  try {
+    initialTab = await chrome.tabs.get(sender.tab.id);
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      data: null,
+      error_code: "TAB_UNAVAILABLE",
+      detail: "Unable to read tab state",
+      aborted: true,
+      timed_out: false,
+    };
+  }
+
+  const authoritativeUrl =
+    initialTab && typeof initialTab.url === "string" ? initialTab.url : "";
+  if (
+    !authoritativeUrl ||
+    typeof sender.tab.url !== "string" ||
+    authoritativeUrl !== sender.tab.url
+  ) {
+    return {
+      ok: false,
+      status: 403,
+      data: null,
+      error_code: "URL_MISMATCH",
+      detail: "Sender tab URL does not match authoritative tab URL",
+      aborted: true,
+      timed_out: false,
+    };
+  }
+
+  if (!isAllowedForumTextUrlBg(authoritativeUrl)) {
+    return {
+      ok: false,
+      status: 403,
+      data: null,
+      error_code: "SENSITIVE_URL_BLOCKED",
+      detail: "Host or path is not eligible for forum text inference",
+      aborted: false,
+      timed_out: false,
+    };
+  }
+
+  const rawTexts = message && Array.isArray(message.texts) ? message.texts : null;
+  if (!rawTexts || rawTexts.length < 1 || rawTexts.length > TEXT_BATCH_MAX_ITEMS) {
+    return {
+      ok: false,
+      status: 422,
+      data: null,
+      error_code: "INVALID_TEXT_BATCH",
+      detail: "texts must contain 1..16 strings",
+      aborted: false,
+      timed_out: false,
+    };
+  }
+
+  const cleanedTexts = [];
+  for (let i = 0; i < rawTexts.length; i++) {
+    if (typeof rawTexts[i] !== "string") {
+      return {
+        ok: false,
+        status: 422,
+        data: null,
+        error_code: "INVALID_TEXT_BATCH",
+        detail: "Each text item must be a string",
+        aborted: false,
+        timed_out: false,
+      };
+    }
+    const trimmed = rawTexts[i].trim();
+    if (!trimmed || trimmed.length > TEXT_BATCH_MAX_LEN) {
+      return {
+        ok: false,
+        status: 422,
+        data: null,
+        error_code: "INVALID_TEXT_BATCH",
+        detail: "Each text item must be 1..280 characters after trimming",
+        aborted: false,
+        timed_out: false,
+      };
+    }
+    cleanedTexts.push(trimmed);
+  }
+
+  const lang =
+    message.lang === "vi" || message.lang === "en" ? message.lang : "auto";
+  const headers = { "Content-Type": "application/json" };
+  if (settings.demoAccessCode) {
+    headers["X-Demo-Code"] = settings.demoAccessCode;
+  }
+
+  const controller = trackController(sender.tab.id);
+  let timedOut = false;
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    controller.abort("text_batch_timeout");
+  }, TEXT_BATCH_TIMEOUT_MS);
+
+  try {
+    const res = await fetch(`${settings.backendUrl}/api/v1/infer/text-batch`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ texts: cleanedTexts, lang }),
+      credentials: "omit",
+      cache: "no-store",
+      referrerPolicy: "no-referrer",
+      signal: controller.signal,
+    });
+    let payload = null;
+    try {
+      payload = await res.json();
+    } catch {
+      payload = null;
+    }
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        data: payload,
+        error_code: `HTTP_${res.status}`,
+        detail: "Text batch inference failed",
+        aborted: false,
+        timed_out: false,
+      };
+    }
+    return {
+      ok: true,
+      status: res.status,
+      data: payload,
+      error_code: null,
+      detail: null,
+      aborted: false,
+      timed_out: false,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      data: null,
+      error_code: timedOut ? "CLIENT_TIMEOUT" : "NETWORK_ERROR",
+      detail: err instanceof Error ? err.message : "Network error",
+      aborted: false,
+      timed_out: timedOut,
+    };
+  } finally {
+    clearTimeout(timeoutId);
+    untrackController(sender.tab.id, controller);
+  }
+}
+
+/**
+ * Handles GET_TAB_DIAGNOSTIC from popup UI.
+ * Never exposes demoAccessCode or raw page/comment text.
+ *
+ * @param {any} message
+ * @param {any} sender
+ */
+async function handleGetTabDiagnostic(message, sender) {
+  if (!sender || sender.id !== chrome.runtime.id || sender.tab) {
+    return {
+      ok: false,
+      status: 403,
+      data: null,
+      error_code: "INVALID_SENDER",
+      detail: "GET_TAB_DIAGNOSTIC is restricted to extension UI",
+      aborted: false,
+      timed_out: false,
+    };
+  }
+
+  const settings = await getSettings();
+  let targetTab = null;
+
+  if (typeof message.tabId === "number" && message.tabId >= 0) {
+    try {
+      targetTab = await chrome.tabs.get(message.tabId);
+    } catch {
+      targetTab = null;
+    }
+  } else if (chrome.tabs && typeof chrome.tabs.query === "function") {
+    try {
+      const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+      targetTab = Array.isArray(tabs) && tabs.length > 0 ? tabs[0] : null;
+    } catch {
+      targetTab = null;
+    }
+  }
+
+  const tabId = targetTab && typeof targetTab.id === "number" ? targetTab.id : null;
+  let hostname = "";
+  if (targetTab && typeof targetTab.url === "string") {
+    try {
+      hostname = new URL(targetTab.url).hostname.toLowerCase();
+    } catch {
+      hostname = "";
+    }
+  }
+
+  let guardDiag = null;
+  let forumDiag = null;
+  if (tabId !== null && chrome.tabs && typeof chrome.tabs.sendMessage === "function") {
+    const [guardRes, forumRes] = await Promise.allSettled([
+      chrome.tabs.sendMessage(
+        tabId,
+        { type: "GET_TAB_DIAGNOSTIC", target: "guard" },
+        { frameId: 0 }
+      ),
+      chrome.tabs.sendMessage(
+        tabId,
+        { type: "GET_TAB_DIAGNOSTIC", target: "forum" },
+        { frameId: 0 }
+      ),
+    ]);
+    if (
+      guardRes.status === "fulfilled" &&
+      guardRes.value &&
+      guardRes.value.guard
+    ) {
+      guardDiag = guardRes.value.guard;
+    }
+    if (
+      forumRes.status === "fulfilled" &&
+      forumRes.value &&
+      forumRes.value.forum
+    ) {
+      forumDiag = forumRes.value.forum;
+    }
+  }
+
+  return {
+    ok: true,
+    status: 200,
+    data: {
+      tabId,
+      hostname,
+      sw: {
+        protectionEnabled: settings.protectionEnabled,
+        visualLayer4Enabled: settings.visualLayer4Enabled,
+        forumTextGuardEnabled: settings.forumTextGuardEnabled,
+        inVisualHostCache: hostname ? isHostInVisualCache(hostname) : false,
+        inVisualSafeHostCache: hostname ? isHostInVisualSafeCache(hostname) : false,
+        mutedByChildSafe: tabId !== null ? mutedByChildSafeTabs.has(tabId) : false,
+        sensitiveUrlForCapture:
+          targetTab && typeof targetTab.url === "string"
+            ? isSensitiveUrlForCaptureBg(targetTab.url)
+            : true,
+        allowedForumTextUrl:
+          targetTab && typeof targetTab.url === "string"
+            ? isAllowedForumTextUrlBg(targetTab.url)
+            : false,
+      },
+      guard: guardDiag,
+      forum: forumDiag,
+    },
+    error_code: null,
+    detail: null,
+    aborted: false,
+    timed_out: false,
+  };
+}
+
 /**
  * Selects timeout based on caller phase hint.
  * @param {string | undefined} phase
@@ -3522,6 +3910,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         };
       }
 
+      case "INFER_TEXT_BATCH": {
+        return handleInferTextBatch(message, sender);
+      }
+
+      case "GET_TAB_DIAGNOSTIC": {
+        return handleGetTabDiagnostic(message, sender);
+      }
+
       default:
         return {
           ok: false,
@@ -3590,6 +3986,9 @@ globalThis.__ChildSafeBackgroundTest = {
   normalizeClampedPlayerRect,
   encodePlayerRectCrop,
   handleEscalateVisualScan,
+  handleInferTextBatch,
+  handleGetTabDiagnostic,
+  isAllowedForumTextUrlBg,
   cancelVisualScan,
   cancelAllVisualScans,
   activeVisualScans,

@@ -309,7 +309,140 @@
     return false;
   }
 
-  function isSensitivePageForCapture(rawHostname, rawPathname, options) {
+  const SENSITIVE_INPUT_SELECTOR =
+    'input[type="password" i], input[autocomplete^="cc-" i], input[autocomplete="one-time-code" i], input[autocomplete="current-password" i], input[autocomplete="new-password" i]';
+
+  function isElementVisibleForPrivacy(el, win) {
+    if (!el || typeof el !== "object") return false;
+    if (el.hidden === true) return false;
+    if (
+      typeof el.getAttribute === "function" &&
+      el.getAttribute("aria-hidden") === "true"
+    ) {
+      return false;
+    }
+    if (typeof el.closest === "function") {
+      try {
+        if (el.closest('[hidden], [aria-hidden="true"]')) {
+          return false;
+        }
+      } catch (_err) {
+        // Ignore invalid selector in minimal mocks.
+      }
+    }
+
+    let hasLayoutInfo = false;
+    const view =
+      win !== undefined
+        ? win
+        : typeof window !== "undefined"
+          ? window
+          : null;
+
+    if (el.style && typeof el.style === "object") {
+      if (
+        el.style.display === "none" ||
+        el.style.visibility === "hidden" ||
+        el.style.opacity === "0"
+      ) {
+        return false;
+      }
+    }
+
+    if (view && typeof view.getComputedStyle === "function") {
+      try {
+        const style = view.getComputedStyle(el);
+        if (style && typeof style === "object") {
+          if (
+            style.display !== undefined ||
+            style.visibility !== undefined ||
+            style.opacity !== undefined
+          ) {
+            hasLayoutInfo = true;
+          }
+          if (
+            style.display === "none" ||
+            style.visibility === "hidden" ||
+            style.opacity === "0"
+          ) {
+            return false;
+          }
+        }
+      } catch (_err) {
+        // Ignore getComputedStyle errors on detached/mock nodes.
+      }
+    }
+
+    if (typeof el.getBoundingClientRect === "function") {
+      hasLayoutInfo = true;
+      try {
+        const rect = el.getBoundingClientRect();
+        if (rect && (rect.width <= 0 || rect.height <= 0)) {
+          return false;
+        }
+      } catch (_err) {
+        // Ignore layout API errors.
+      }
+    }
+
+    if (
+      typeof el.offsetWidth === "number" &&
+      typeof el.offsetHeight === "number"
+    ) {
+      hasLayoutInfo = true;
+      if (el.offsetWidth <= 0 || el.offsetHeight <= 0) {
+        return false;
+      }
+    }
+
+    // Fail-closed for minimal test mocks lacking layout/style APIs.
+    if (!hasLayoutInfo) {
+      return true;
+    }
+
+    return true;
+  }
+
+  function findVisibleSensitiveInputs(doc, win) {
+    if (!doc) {
+      return { hasVisible: false, visibleCount: 0, hiddenCount: 0 };
+    }
+    let nodes = [];
+    if (typeof doc.querySelectorAll === "function") {
+      try {
+        nodes = doc.querySelectorAll(SENSITIVE_INPUT_SELECTOR) || [];
+      } catch (_err) {
+        nodes = [];
+      }
+    }
+    if ((!nodes || nodes.length === 0) && typeof doc.querySelector === "function") {
+      try {
+        const found = doc.querySelector(SENSITIVE_INPUT_SELECTOR);
+        if (found) nodes = [found];
+      } catch (_err) {
+        nodes = [];
+      }
+    }
+
+    let visibleCount = 0;
+    let hiddenCount = 0;
+    for (let i = 0; i < nodes.length; i++) {
+      const el = nodes[i];
+      if (!el) continue;
+      if (isElementVisibleForPrivacy(el, win)) {
+        visibleCount++;
+      } else {
+        hiddenCount++;
+      }
+    }
+    return {
+      hasVisible: visibleCount > 0,
+      visibleCount,
+      hiddenCount,
+    };
+  }
+
+  function diagnosePrivacyGate(rawHostname, rawPathname, options) {
     const opts = options && typeof options === "object" ? options : {};
     const protocolRaw =
       typeof opts.protocol === "string"
@@ -320,14 +453,35 @@
           ? window.location.protocol
           : "https:";
     const protocol = protocolRaw.toLowerCase();
-    if (protocol !== "http:" && protocol !== "https:") return true;
+    if (protocol !== "http:" && protocol !== "https:") {
+      return {
+        passed: false,
+        reason: "non_http_protocol",
+        hiddenSensitiveInputsIgnored: 0,
+        visibleSensitiveInputs: 0,
+      };
+    }
 
     const hostname = normalizeHostname(rawHostname);
     // Layer 1: empty, local, RFC1918, CGNAT, 0/8, link-local, IPv6 literals, single-label, internal TLDs
-    if (isPrivateOrLocalHost(hostname)) return true;
+    if (isPrivateOrLocalHost(hostname)) {
+      return {
+        passed: false,
+        reason: "private_or_local_host",
+        hiddenSensitiveInputsIgnored: 0,
+        visibleSensitiveInputs: 0,
+      };
+    }
 
     // Layer 2: allowlist + .edu/.gov TLDs
-    if (isSafeHost(hostname)) return true;
+    if (isSafeHost(hostname)) {
+      return {
+        passed: false,
+        reason: "safe_host_allowlist",
+        hiddenSensitiveInputsIgnored: 0,
+        visibleSensitiveInputs: 0,
+      };
+    }
 
     // Layer 3: sensitive URL path & hash segments (segment-boundary match)
     const rawHash =
@@ -338,9 +492,16 @@
             typeof window.location.hash === "string"
           ? window.location.hash
           : "";
-    if (hasSensitivePathSegment(rawPathname, rawHash)) return true;
+    if (hasSensitivePathSegment(rawPathname, rawHash)) {
+      return {
+        passed: false,
+        reason: "sensitive_path_segment",
+        hiddenSensitiveInputsIgnored: 0,
+        visibleSensitiveInputs: 0,
+      };
+    }
 
-    // Layer 4: live DOM visibility & PII inputs
+    // Layer 4: live DOM visibility & visible-only PII inputs (GUARD-W1)
     const doc =
       opts.doc !== undefined
         ? opts.doc
@@ -349,17 +510,40 @@
           : null;
     if (doc) {
       if (typeof doc.visibilityState === "string" && doc.visibilityState !== "visible") {
-        return true;
+        return {
+          passed: false,
+          reason: "document_hidden",
+          hiddenSensitiveInputsIgnored: 0,
+          visibleSensitiveInputs: 0,
+        };
       }
-      if (typeof doc.querySelector === "function") {
-        const sensitiveInput = doc.querySelector(
-          'input[type="password" i], input[autocomplete^="cc-" i], input[autocomplete="one-time-code" i], input[autocomplete="current-password" i], input[autocomplete="new-password" i]'
-        );
-        if (sensitiveInput) return true;
+      const scan = findVisibleSensitiveInputs(doc, opts.win);
+      if (scan.hasVisible) {
+        return {
+          passed: false,
+          reason: "visible_sensitive_input",
+          hiddenSensitiveInputsIgnored: scan.hiddenCount,
+          visibleSensitiveInputs: scan.visibleCount,
+        };
       }
+      return {
+        passed: true,
+        reason: "ok",
+        hiddenSensitiveInputsIgnored: scan.hiddenCount,
+        visibleSensitiveInputs: 0,
+      };
     }
 
-    return false;
+    return {
+      passed: true,
+      reason: "ok",
+      hiddenSensitiveInputsIgnored: 0,
+      visibleSensitiveInputs: 0,
+    };
+  }
+
+  function isSensitivePageForCapture(rawHostname, rawPathname, options) {
+    return !diagnosePrivacyGate(rawHostname, rawPathname, options).passed;
   }
 
   function isAsciiAlnum(code) {
@@ -426,6 +610,7 @@
     SAFE_HOST_ALLOWLIST,
     SAFE_TLD_SUFFIXES,
     SENSITIVE_PATH_SEGMENTS,
+    SENSITIVE_INPUT_SELECTOR,
     T2_STRONG_HOST_PATTERNS,
     T2_MEDIUM_HOST_PATTERNS,
     T2_MORPHOLOGICAL_HOST_RE,
@@ -435,6 +620,9 @@
     isSafeHost,
     isPrivateOrLocalHost,
     hasSensitivePathSegment,
+    isElementVisibleForPrivacy,
+    findVisibleSensitiveInputs,
+    diagnosePrivacyGate,
     isSensitivePageForCapture,
     hasWordOrPhrase,
     getHostWithoutTld,

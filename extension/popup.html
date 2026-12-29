@@ -162,6 +162,21 @@
       min-height: 14px;
       margin-top: 6px;
     }
+
+    .diag-pre {
+      margin: 8px 0 0;
+      padding: 8px;
+      max-height: 180px;
+      overflow: auto;
+      border-radius: 7px;
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      background: #0f172a;
+      color: #cbd5e1;
+      font-size: 10px;
+      line-height: 1.35;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
   </style>
 </head>
 <body>
@@ -236,6 +251,12 @@
       <button id="btn-clear-safe-cache" type="button" class="btn-secondary">Xóa cache an toàn &amp; web chặn</button>
     </div>
     <div id="cache-feedback" class="feedback"></div>
+
+    <div class="btn-row" style="margin-top: 8px;">
+      <button id="btn-diagnose-tab" type="button" class="btn-secondary">Soi chẩn đoán trang này</button>
+      <button id="btn-copy-diag" type="button" class="btn-secondary" style="flex: 0 0 auto; display: none;">Copy JSON</button>
+    </div>
+    <pre id="diag-output" class="diag-pre" style="display: none;"></pre>
   </section>
 
   <script src="popup.js"></script>

@@ -735,11 +735,26 @@
     return 0;
   }
 
-  function computeScore(hostname) {
+  function diagnosePrivacyGate(rawHostname, rawPathname, options) {
+    if (core && typeof core.diagnosePrivacyGate === "function") {
+      return core.diagnosePrivacyGate(rawHostname, rawPathname, options);
+    }
+    const sensitive = isSensitivePageForCapture(rawHostname, rawPathname, options);
+    return {
+      passed: !sensitive,
+      reason: sensitive ? "sensitive_page" : "ok",
+      hiddenSensitiveInputsIgnored: 0,
+      visibleSensitiveInputs: 0,
+    };
+  }
+
+  function computeScoreBreakdown(hostname) {
     const { ratingContent, combinedText, metaAndTitleText } = collectMetadataFields();
 
     const t1 = scoreT1Rating(ratingContent);
-    if (t1 >= 5) return t1;
+    if (t1 >= 5) {
+      return { t1, t2: 0, t3: 0, t4: 0, t5: 0, t6: 0, total: t1 };
+    }
 
     const t2 = scoreT2Hostname(hostname);
     const t3 = scoreT3StrongPhrases(combinedText);
@@ -747,7 +762,11 @@
     const t5 = scoreT5WeakWords(combinedText);
     const t6 = scoreT6SafeContext(metaAndTitleText);
 
-    return t1 + t2 + t3 + t4 + t5 + t6;
+    return { t1, t2, t3, t4, t5, t6, total: t1 + t2 + t3 + t4 + t5 + t6 };
+  }
+
+  function computeScore(hostname) {
+    return computeScoreBreakdown(hostname).total;
   }
 
   function readGuardSettings(hostname, callback) {
@@ -1259,6 +1278,27 @@
       let hysteresisHitCount = 0;
       let lastKnownHref = String(window.location.href || "");
 
+      const initialPrivacy = diagnosePrivacyGate(hostname, initialPathname, {
+        hash: initialHash,
+      });
+
+      const lastDiagState = {
+        privacyGate: initialPrivacy,
+        domScore: { t1: 0, t2: earlyT2Score, t3: 0, t4: 0, t5: 0, t6: 0, total: earlyT2Score },
+        isVisualSafeCached: Boolean(settings.isVisualSafeCached),
+        lastVisualScan: null,
+        episodeTier: "clean",
+        curtainActive: false,
+      };
+
+      const refreshPrivacyDiag = () => {
+        lastDiagState.privacyGate = diagnosePrivacyGate(
+          hostname,
+          String(window.location.pathname || ""),
+          { hash: String(window.location.hash || "") }
+        );
+      };
+
       function getCurtainApi() {
         return typeof globalThis !== "undefined" && globalThis.ChildSafePlayerCurtain
           ? globalThis.ChildSafePlayerCurtain
@@ -1274,6 +1314,7 @@
 
       function resetPlayerCurtainState() {
         curtainActiveForUrl = null;
+        lastDiagState.curtainActive = false;
         hysteresisHitCount = 0;
         boostTicksRemaining = 0;
         cleanConsecutiveTicks = 0;
@@ -1314,6 +1355,7 @@
           });
           if (shown) {
             curtainActiveForUrl = currentHref;
+            lastDiagState.curtainActive = true;
             stopPlayerWatchTimer();
             removePrepaintBlur(document);
             return true;
@@ -1429,10 +1471,17 @@
 
             const data = response && response.data ? response.data : null;
             const action = data && typeof data.action === "string" ? data.action : "";
+            const reason = data && typeof data.reason === "string" ? data.reason : null;
             const maxTileNsfw =
               data && typeof data.max_tile_nsfw === "number" && Number.isFinite(data.max_tile_nsfw)
                 ? data.max_tile_nsfw
                 : null;
+            lastDiagState.lastVisualScan = {
+              mode: "player_watch",
+              action: action || null,
+              maxTileNsfw,
+              reason,
+            };
 
             if (action === "HARD_BLOCK") {
               if (!data || !data.redirected) {
@@ -1504,6 +1553,7 @@
         if (!episodeGuardChecked && pathname !== "/") {
           episodeGuardChecked = true;
           const classification = classifyEpisodeMetadata({ doc: document, pathname });
+          lastDiagState.episodeTier = classification.tier;
           if (classification.tier === "episode_explicit") {
             activatePlayerCurtain(player.el, "episode_explicit");
             sendMuteCurrentTab("episode_explicit");
@@ -1563,6 +1613,12 @@
             );
             if (typeof sendResponse === "function") {
               sendResponse({ ok: true });
+            }
+          } else if (msg && msg.type === "GET_TAB_DIAGNOSTIC") {
+            if (msg.target !== "guard") return false;
+            refreshPrivacyDiag();
+            if (typeof sendResponse === "function") {
+              sendResponse({ guard: lastDiagState });
             }
           }
         };
@@ -1833,10 +1889,21 @@
                 imageUrls,
               },
               (response) => {
+                const data = response && response.data ? response.data : null;
                 const action =
-                  response && response.data && typeof response.data.action === "string"
-                    ? response.data.action
-                    : "";
+                  data && typeof data.action === "string" ? data.action : "";
+                const maxTileNsfw =
+                  data && typeof data.max_tile_nsfw === "number" && Number.isFinite(data.max_tile_nsfw)
+                    ? data.max_tile_nsfw
+                    : null;
+                const reason =
+                  data && typeof data.reason === "string" ? data.reason : null;
+                lastDiagState.lastVisualScan = {
+                  mode: "static_tiles",
+                  action: action || null,
+                  maxTileNsfw,
+                  reason,
+                };
                 if (action !== "HARD_BLOCK") {
                   removePrepaintBlur(document);
                 }
@@ -1855,7 +1922,10 @@
       function evaluate() {
         if (blocked) return;
         syncUrlChangeIfNeeded();
-        const score = computeScore(hostname);
+        refreshPrivacyDiag();
+        const breakdown = computeScoreBreakdown(hostname);
+        lastDiagState.domScore = breakdown;
+        const score = breakdown.total;
         latestScore = score;
         if (score >= BLOCK_THRESHOLD) {
           blocked = true;

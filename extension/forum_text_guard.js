@@ -18,6 +18,8 @@
   const BLUR_CLASS = "childsafe-forum-blur";
   const BADGE_CLASS = "childsafe-forum-badge";
   const BADGE_ATTR = "data-childsafe-forum-badge";
+  const ORIG_FLEX_WRAP_ATTR = "data-childsafe-orig-flex-wrap";
+  const SOFT_ONLY_ATTR = "data-childsafe-soft-only";
   const BADGE_TEXT = "ChildSafe đã làm mờ bình luận chứa ngôn từ nhạy cảm";
   const ESCALATE_SEXUAL_THRESHOLD = 5;
   const MUTATION_DEBOUNCE_MS = 180;
@@ -28,6 +30,43 @@
   const SOFT_AXIS_SCORE = 2;
   const BLUR_THRESHOLD = 3;
   const MIN_SOFT_AXES_TO_BLUR = 2;
+
+  const AI_BATCH_MAX_ITEMS = 16;
+  const AI_TEXT_MIN_LEN = 20;
+  const AI_TEXT_MAX_LEN = 280;
+  const AI_BLUR_THRESHOLD = 0.72;
+  const AI_UNBLUR_THRESHOLD = 0.40;
+  const AI_SCORE_CACHE_MAX = 500;
+  const AMBIGUOUS_SLANG_TERMS = new Set([
+    "vl",
+    "vcl",
+    "vkl",
+    "đm",
+    "dm",
+    "dmm",
+    "dcm",
+    "clm",
+    "cmm",
+    "đmm",
+    "đcm",
+    "clgt",
+  ]);
+  const FORUM_URL_MARKERS = [
+    "/threads/",
+    "/thread/",
+    "/forum",
+    "/topic/",
+    "/topics/",
+    "/r/",
+    "/comments/",
+    "/diendan",
+  ];
+  const FORUM_GENERATOR_RE = /(?:discourse|vbulletin|phpbb|flarum|xenforo)/i;
+  const EMAIL_TOKEN_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+  const MENTION_TOKEN_RE = /(^|[^\p{L}\p{N}_])@[A-Za-z0-9_.-]+/gu;
+  const LONG_NUMBER_OR_PHONE_RE = /(?:\+?\d[\d\s().-]{4,}\d|\d{6,})/g;
+
+  const aiScoreCache = new Map();
 
   const ZERO_WIDTH_RE = /[\u200B-\u200D\uFEFF]/g;
   const ELONGATED_CHARS_RE = /([\p{L}])\1{2,}/gu;
@@ -444,12 +483,100 @@
   }
 
   function hasSensitiveInputs(doc) {
-    if (!doc || typeof doc.querySelector !== "function") return false;
+    if (!doc) return false;
+    if (core && typeof core.findVisibleSensitiveInputs === "function") {
+      const win = typeof window !== "undefined" ? window : null;
+      return core.findVisibleSensitiveInputs(doc, win).hasVisible;
+    }
+    if (typeof doc.querySelector !== "function") return false;
     return Boolean(
       doc.querySelector(
         'input[type="password" i], input[autocomplete^="cc-" i], input[autocomplete="one-time-code" i], input[autocomplete="current-password" i], input[autocomplete="new-password" i]'
       )
     );
+  }
+
+  function scrubPiiFromComment(rawText) {
+    if (typeof rawText !== "string" || !rawText) return "";
+    return rawText
+      .replace(ZERO_WIDTH_RE, "")
+      .replace(URL_TOKEN_RE, " ")
+      .replace(EMAIL_TOKEN_RE, " ")
+      .replace(MENTION_TOKEN_RE, "$1")
+      .replace(LONG_NUMBER_OR_PHONE_RE, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, AI_TEXT_MAX_LEN);
+  }
+
+  function setAiScoreCache(key, prob) {
+    if (!key || typeof prob !== "number" || !Number.isFinite(prob)) return;
+    if (aiScoreCache.has(key)) {
+      aiScoreCache.delete(key);
+    } else if (aiScoreCache.size >= AI_SCORE_CACHE_MAX) {
+      const oldest = aiScoreCache.keys().next().value;
+      if (oldest !== undefined) aiScoreCache.delete(oldest);
+    }
+    aiScoreCache.set(key, prob);
+  }
+
+  function isForumDiscussionContext(doc, url) {
+    let urlStr = "";
+    if (typeof url === "string") {
+      urlStr = url;
+    } else if (url && typeof url.href === "string") {
+      urlStr = url.href;
+    } else if (url && typeof url.pathname === "string") {
+      urlStr = url.pathname;
+    }
+
+    if (urlStr) {
+      let pathname = urlStr.toLowerCase();
+      try {
+        pathname = new URL(urlStr).pathname.toLowerCase();
+      } catch (_err) {
+        pathname = urlStr.split("?")[0].split("#")[0].toLowerCase();
+      }
+      for (let i = 0; i < FORUM_URL_MARKERS.length; i++) {
+        if (pathname.includes(FORUM_URL_MARKERS[i])) {
+          return true;
+        }
+      }
+    }
+
+    if (!doc) return false;
+
+    if (typeof doc.querySelector === "function") {
+      try {
+        if (doc.querySelector('html[data-app="public"]')) return true;
+        if (doc.querySelector(".p-body, .message-body")) return true;
+        const genMeta = doc.querySelector('meta[name="generator"]');
+        if (
+          genMeta &&
+          typeof genMeta.getAttribute === "function" &&
+          FORUM_GENERATOR_RE.test(String(genMeta.getAttribute("content") || ""))
+        ) {
+          return true;
+        }
+      } catch (_err) {
+        // Ignore invalid selector in minimal mocks.
+      }
+    }
+
+    if (typeof doc.querySelectorAll === "function") {
+      try {
+        const postBlocks = doc.querySelectorAll(
+          'article, [class*="post"], [class*="message"]'
+        );
+        if (postBlocks && postBlocks.length >= 3) {
+          return true;
+        }
+      } catch (_err) {
+        // Ignore invalid selector in minimal mocks.
+      }
+    }
+
+    return false;
   }
 
   function isAllowedForumHost(rawHostname, rawPathname, options) {
@@ -826,8 +953,30 @@
     return false;
   }
 
-  function collectCandidateElements(root) {
+  function collectCandidateElements(root, options) {
     if (!root || typeof root.querySelectorAll !== "function") return [];
+    const opts = options && typeof options === "object" ? options : {};
+    const doc =
+      opts.doc !== undefined
+        ? opts.doc
+        : typeof document !== "undefined"
+          ? document
+          : root;
+    const url =
+      opts.url !== undefined
+        ? opts.url
+        : typeof window !== "undefined" && window.location
+          ? window.location.href
+          : "";
+    const allowFallback =
+      typeof opts.allowFallback === "boolean"
+        ? opts.allowFallback
+        : opts.fromBootstrap === true
+          ? isForumDiscussionContext(doc, url)
+          : url
+            ? isForumDiscussionContext(doc, url)
+            : true;
+
     const seen = new Set();
     const candidates = [];
 
@@ -846,12 +995,14 @@
       }
     }
 
-    // Universal structural fallback (RD-1) for custom forum frameworks
+    // Universal structural fallback (RD-1) gated by PE-W7 forum/discussion context check
     let containers = [];
-    try {
-      containers = root.querySelectorAll(FALLBACK_CONTAINER_SELECTOR);
-    } catch (_err) {
-      containers = [];
+    if (allowFallback) {
+      try {
+        containers = root.querySelectorAll(FALLBACK_CONTAINER_SELECTOR);
+      } catch (_err) {
+        containers = [];
+      }
     }
     for (let i = 0; i < containers.length; i++) {
       const container = containers[i];
@@ -898,7 +1049,7 @@
     style.id = BLUR_STYLE_ID;
     style.textContent = [
       `.${BLUR_CLASS} { filter: blur(8px) !important; user-select: none !important; transition: filter 0.15s ease; }`,
-      `.${BADGE_CLASS} { display: inline-block; margin: 2px 0 4px; padding: 2px 8px; border-radius: 6px; background: rgba(15, 23, 42, 0.9); color: #fde68a; font-size: 11px; font-weight: 600; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; line-height: 1.4; }`,
+      `.${BADGE_CLASS} { display: inline-block; width: max-content; max-width: 100%; white-space: nowrap; flex: 0 0 auto; align-self: flex-start; margin: 2px 0 4px; padding: 2px 8px; border-radius: 6px; background: rgba(15, 23, 42, 0.9); color: #fde68a; font-size: 11px; font-weight: 600; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; line-height: 1.4; overflow: hidden; text-overflow: ellipsis; z-index: 2; }`,
     ].join("\n");
     const target = doc.head || doc.documentElement;
     if (target && typeof target.appendChild === "function") {
@@ -911,7 +1062,39 @@
     if (el.classList.contains(BLUR_CLASS)) return;
     el.classList.add(BLUR_CLASS);
 
-    if (doc && typeof doc.createElement === "function" && el.parentNode && typeof el.parentNode.insertBefore === "function") {
+    if (
+      doc &&
+      typeof doc.createElement === "function" &&
+      el.parentNode &&
+      typeof el.parentNode.insertBefore === "function"
+    ) {
+      const parent = el.parentNode;
+      const win =
+        (doc && doc.defaultView) ||
+        (typeof window !== "undefined" ? window : null);
+      if (win && typeof win.getComputedStyle === "function") {
+        try {
+          const pStyle = win.getComputedStyle(parent);
+          if (
+            pStyle &&
+            (pStyle.display === "flex" || pStyle.display === "inline-flex") &&
+            pStyle.flexWrap !== "wrap" &&
+            parent.style
+          ) {
+            if (
+              typeof parent.getAttribute === "function" &&
+              typeof parent.setAttribute === "function" &&
+              parent.getAttribute(ORIG_FLEX_WRAP_ATTR) === null
+            ) {
+              parent.setAttribute(ORIG_FLEX_WRAP_ATTR, parent.style.flexWrap || "");
+            }
+            parent.style.flexWrap = "wrap";
+          }
+        } catch (_err) {
+          // Ignore getComputedStyle errors on minimal mocks.
+        }
+      }
+
       const prev = el.previousElementSibling;
       const alreadyBadged =
         prev &&
@@ -923,10 +1106,61 @@
         if (typeof badge.setAttribute === "function") {
           badge.setAttribute(BADGE_ATTR, "1");
         }
+        if (badge.style && typeof badge.style === "object") {
+          badge.style.whiteSpace = "nowrap";
+          badge.style.flex = "0 0 auto";
+          badge.style.alignSelf = "flex-start";
+          badge.style.width = "max-content";
+          badge.style.maxWidth = "100%";
+        }
         badge.textContent = BADGE_TEXT;
-        el.parentNode.insertBefore(badge, el);
+        parent.insertBefore(badge, el);
       }
     }
+  }
+
+  function restoreParentFlexWrapIfUnbadged(parent) {
+    if (!parent || typeof parent.getAttribute !== "function") return;
+    const orig = parent.getAttribute(ORIG_FLEX_WRAP_ATTR);
+    if (orig === null) return;
+    const hasRemainingBadge =
+      (typeof parent.querySelector === "function" &&
+        Boolean(parent.querySelector(`[${BADGE_ATTR}="1"]`))) ||
+      (parent.children &&
+        Array.from(parent.children).some(
+          (c) =>
+            c &&
+            typeof c.getAttribute === "function" &&
+            c.getAttribute(BADGE_ATTR) === "1"
+        ));
+    if (hasRemainingBadge) return;
+    if (parent.style) {
+      parent.style.flexWrap = orig || "";
+    }
+    if (typeof parent.removeAttribute === "function") {
+      parent.removeAttribute(ORIG_FLEX_WRAP_ATTR);
+    }
+  }
+
+  function removeBlurFromElement(el) {
+    if (!el || !el.classList) return;
+    if (!el.classList.contains(BLUR_CLASS)) return;
+    const parent = el.parentNode || null;
+    el.classList.remove(BLUR_CLASS);
+    if (typeof el.removeAttribute === "function") {
+      el.removeAttribute(SOFT_ONLY_ATTR);
+    }
+    const prev = el.previousElementSibling;
+    if (
+      prev &&
+      typeof prev.getAttribute === "function" &&
+      prev.getAttribute(BADGE_ATTR) === "1" &&
+      prev.parentNode &&
+      typeof prev.parentNode.removeChild === "function"
+    ) {
+      prev.parentNode.removeChild(prev);
+    }
+    restoreParentFlexWrapIfUnbadged(parent);
   }
 
   function removeAllBlurs(doc) {
@@ -936,12 +1170,25 @@
       if (blurred[i] && blurred[i].classList) {
         blurred[i].classList.remove(BLUR_CLASS);
       }
+      if (blurred[i] && typeof blurred[i].removeAttribute === "function") {
+        blurred[i].removeAttribute(SOFT_ONLY_ATTR);
+      }
     }
     const badges = doc.querySelectorAll(`[${BADGE_ATTR}="1"]`);
     for (let i = 0; i < badges.length; i++) {
       const b = badges[i];
       if (b && b.parentNode && typeof b.parentNode.removeChild === "function") {
         b.parentNode.removeChild(b);
+      }
+    }
+    const wrappedParents = doc.querySelectorAll(`[${ORIG_FLEX_WRAP_ATTR}]`);
+    for (let i = 0; i < wrappedParents.length; i++) {
+      const p = wrappedParents[i];
+      if (p && p.style && typeof p.getAttribute === "function") {
+        p.style.flexWrap = p.getAttribute(ORIG_FLEX_WRAP_ATTR) || "";
+      }
+      if (p && typeof p.removeAttribute === "function") {
+        p.removeAttribute(ORIG_FLEX_WRAP_ATTR);
       }
     }
   }
@@ -960,8 +1207,15 @@
         ? opts.maxPerBatch
         : MAX_ELEMENTS_PER_BATCH;
 
-    const candidates = collectCandidateElements(root);
+    const candidates = collectCandidateElements(root, {
+      doc,
+      url: opts.url,
+      allowFallback: opts.allowFallback,
+      fromBootstrap: opts.fromBootstrap,
+    });
     const blurredNow = new Set();
+    const softAiCandidates = [];
+    const cleanAiCandidates = [];
     let scannedCount = 0;
     let blurredCount = 0;
     let sexualCount = 0;
@@ -997,18 +1251,185 @@
       scannedCount++;
 
       const result = scoreForumText(text);
+      const hasStrongNonAmbiguousA = result.groupAHits.some(
+        (t) => !AMBIGUOUS_SLANG_TERMS.has(String(t).toLowerCase())
+      );
+      const softOnly = result.shouldBlur && !hasStrongNonAmbiguousA;
+
       if (result.shouldBlur) {
         ensureBlurStyleInjected(doc);
         applyBlurToElement(el, doc);
+        if (softOnly && typeof el.setAttribute === "function") {
+          el.setAttribute(SOFT_ONLY_ATTR, "1");
+        }
         blurredNow.add(el);
         blurredCount++;
         if (result.sexualMatch) {
           sexualCount++;
         }
+        if (softOnly && softAiCandidates.length < AI_BATCH_MAX_ITEMS) {
+          const scrubbed = scrubPiiFromComment(text);
+          if (scrubbed.length >= AI_TEXT_MIN_LEN) {
+            softAiCandidates.push({
+              el,
+              scrubbed,
+              softOnly: true,
+              sexualMatch: Boolean(result.sexualMatch),
+            });
+          }
+        }
+      } else if (cleanAiCandidates.length < AI_BATCH_MAX_ITEMS) {
+        const scrubbed = scrubPiiFromComment(text);
+        if (scrubbed.length >= AI_TEXT_MIN_LEN && scrubbed.length <= AI_TEXT_MAX_LEN) {
+          cleanAiCandidates.push({
+            el,
+            scrubbed,
+            softOnly: false,
+            sexualMatch: false,
+          });
+        }
       }
     }
 
-    return { scannedCount, blurredCount, sexualCount, hasMore };
+    // Prioritize softOnly flagged comments ahead of clean comments within the 16-item AI batch.
+    const aiCandidates = softAiCandidates
+      .concat(cleanAiCandidates)
+      .slice(0, AI_BATCH_MAX_ITEMS);
+
+    return {
+      scannedCount,
+      blurredCount,
+      sexualCount,
+      hasMore,
+      candidateCount: candidates.length,
+      aiCandidates,
+    };
+  }
+
+  function applyAiScoreDecision(item, prob, doc, diagState, onSexualDecrement) {
+    if (!item || !item.el || typeof prob !== "number" || !Number.isFinite(prob)) {
+      return;
+    }
+    if (item.el.isConnected === false) {
+      return;
+    }
+    if (prob >= AI_BLUR_THRESHOLD) {
+      if (!item.el.classList || !item.el.classList.contains(BLUR_CLASS)) {
+        ensureBlurStyleInjected(doc);
+        applyBlurToElement(item.el, doc);
+        if (diagState) diagState.blurredCount += 1;
+      }
+    } else if (item.softOnly && prob < AI_UNBLUR_THRESHOLD) {
+      if (item.el.classList && item.el.classList.contains(BLUR_CLASS)) {
+        removeBlurFromElement(item.el);
+        if (diagState && diagState.blurredCount > 0) {
+          diagState.blurredCount -= 1;
+        }
+        if (item.sexualMatch) {
+          if (typeof onSexualDecrement === "function") {
+            onSexualDecrement();
+          } else if (diagState && diagState.sexualCount > 0) {
+            diagState.sexualCount -= 1;
+          }
+        }
+      }
+    }
+  }
+
+  function extractAiProbList(data) {
+    if (!data || typeof data !== "object") return null;
+    if (Array.isArray(data.scores)) return data.scores;
+    if (Array.isArray(data.probs)) return data.probs;
+    if (Array.isArray(data.results)) {
+      return data.results.map((r) =>
+        typeof r === "number"
+          ? r
+          : r && typeof r.toxicity_prob === "number"
+            ? r.toxicity_prob
+            : r && typeof r.prob === "number"
+              ? r.prob
+              : r && typeof r.score === "number"
+                ? r.score
+                : null
+      );
+    }
+    return null;
+  }
+
+  function refineWithHybridAi(aiCandidates, doc, diagState, isStillValid, onSexualDecrement) {
+    if (!Array.isArray(aiCandidates) || aiCandidates.length === 0) return;
+
+    const uncachedItems = [];
+    const uncachedTexts = [];
+    const textIndexMap = new Map();
+
+    for (let i = 0; i < aiCandidates.length; i++) {
+      const item = aiCandidates[i];
+      if (!item || !item.scrubbed) continue;
+      if (aiScoreCache.has(item.scrubbed)) {
+        applyAiScoreDecision(
+          item,
+          aiScoreCache.get(item.scrubbed),
+          doc,
+          diagState,
+          onSexualDecrement
+        );
+        continue;
+      }
+      if (!textIndexMap.has(item.scrubbed)) {
+        if (uncachedTexts.length >= AI_BATCH_MAX_ITEMS) continue;
+        textIndexMap.set(item.scrubbed, uncachedTexts.length);
+        uncachedTexts.push(item.scrubbed);
+      }
+      uncachedItems.push(item);
+    }
+
+    if (uncachedTexts.length === 0) return;
+    if (
+      typeof chrome === "undefined" ||
+      !chrome.runtime ||
+      typeof chrome.runtime.sendMessage !== "function"
+    ) {
+      return;
+    }
+
+    if (diagState) diagState.aiCalls += 1;
+    try {
+      chrome.runtime.sendMessage(
+        {
+          type: "INFER_TEXT_BATCH",
+          texts: uncachedTexts,
+          lang: "auto",
+        },
+        (response) => {
+          if (chrome.runtime && chrome.runtime.lastError) return;
+          if (typeof isStillValid === "function" && !isStillValid()) return;
+          if (!response || !response.ok || !response.data) return;
+          if (response.data.skipped) {
+            if (diagState) diagState.aiSkippedCold += 1;
+            return;
+          }
+          const probs = extractAiProbList(response.data);
+          if (!Array.isArray(probs)) return;
+          for (let i = 0; i < uncachedTexts.length; i++) {
+            const p = probs[i];
+            if (typeof p === "number" && Number.isFinite(p)) {
+              setAiScoreCache(uncachedTexts[i], p);
+            }
+          }
+          for (let i = 0; i < uncachedItems.length; i++) {
+            const item = uncachedItems[i];
+            const idx = textIndexMap.get(item.scrubbed);
+            const p = typeof idx === "number" ? probs[idx] : null;
+            if (typeof p === "number" && Number.isFinite(p)) {
+              applyAiScoreDecision(item, p, doc, diagState, onSexualDecrement);
+            }
+          }
+        }
+      );
+    } catch (_err) {
+      // Fail open to local Tier D1 state.
+    }
   }
 
   function scheduleIdle(fn) {
@@ -1045,6 +1466,30 @@
     }
   }
 
+  function registerDiagnosticListener(getForumDiag) {
+    if (
+      typeof chrome === "undefined" ||
+      !chrome.runtime ||
+      !chrome.runtime.onMessage ||
+      typeof chrome.runtime.onMessage.addListener !== "function"
+    ) {
+      return;
+    }
+    try {
+      chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+        if (!sender || sender.id !== chrome.runtime.id || sender.tab) return;
+        if (msg && msg.type === "GET_TAB_DIAGNOSTIC") {
+          if (msg.target !== "forum") return false;
+          if (typeof sendResponse === "function") {
+            sendResponse({ forum: getForumDiag() });
+          }
+        }
+      });
+    } catch (_err) {
+      // Ignore listener registration errors.
+    }
+  }
+
   function bootstrap() {
     if (!isTopFrame()) return;
     if (typeof window === "undefined" || !window.location) return;
@@ -1052,17 +1497,42 @@
 
     const hostname = normalizeHostname(window.location.hostname);
     const pathname = window.location.pathname || "/";
-    if (
-      !isAllowedForumHost(hostname, pathname, {
-        protocol: window.location.protocol,
-        hash: window.location.hash,
-        doc: document,
-      })
-    ) {
+    const allowed = isAllowedForumHost(hostname, pathname, {
+      protocol: window.location.protocol,
+      hash: window.location.hash,
+      doc: document,
+    });
+
+    const diagState = {
+      allowed,
+      reason: allowed ? "ok" : "host_or_privacy_blocked",
+      forumContext: isForumDiscussionContext(document, window.location.href),
+      candidates: 0,
+      blurredCount: 0,
+      sexualCount: 0,
+      escalated: false,
+      aiCalls: 0,
+      aiSkippedCold: 0,
+    };
+
+    registerDiagnosticListener(() => ({
+      allowed: diagState.allowed,
+      reason: diagState.reason,
+      forumContext: diagState.forumContext,
+      candidates: diagState.candidates,
+      blurredCount: diagState.blurredCount,
+      sexualCount: diagState.sexualCount,
+      escalated: diagState.escalated,
+      aiCalls: diagState.aiCalls,
+      aiSkippedCold: diagState.aiSkippedCold,
+    }));
+
+    if (!allowed) {
       return;
     }
 
     let enabled = true;
+    let scanGeneration = 0;
     let scannedSet = new WeakSet();
     let totalSexualCount = 0;
     let escalated = false;
@@ -1097,19 +1567,63 @@
         typeof core.hasSensitivePathSegment === "function" &&
         core.hasSensitivePathSegment(window.location.pathname, window.location.hash)
       ) {
+        diagState.allowed = false;
+        diagState.reason = "sensitive_path_segment";
         removeAllBlurs(document);
         return;
       }
-      if (hasSensitiveInputs(document)) return;
+      if (hasSensitiveInputs(document)) {
+        diagState.allowed = false;
+        diagState.reason = "visible_sensitive_input";
+        return;
+      }
+      diagState.allowed = true;
+      diagState.reason = "ok";
+      diagState.forumContext = isForumDiscussionContext(
+        document,
+        window.location.href
+      );
+
       const res = scanCommentElements(document, {
         scannedSet,
         doc: document,
+        url: window.location.href,
+        fromBootstrap: true,
         maxPerBatch: MAX_ELEMENTS_PER_BATCH,
       });
       totalSexualCount += res.sexualCount;
+      diagState.candidates = Math.max(diagState.candidates, res.candidateCount || 0);
+      diagState.blurredCount += res.blurredCount;
+      diagState.sexualCount = totalSexualCount;
+
+      if (res.aiCandidates && res.aiCandidates.length > 0) {
+        const gen = scanGeneration;
+        refineWithHybridAi(
+          res.aiCandidates,
+          document,
+          diagState,
+          () => {
+            if (gen !== scanGeneration || !enabled) return false;
+            if (
+              core &&
+              typeof core.hasSensitivePathSegment === "function" &&
+              core.hasSensitivePathSegment(window.location.pathname, window.location.hash)
+            ) {
+              return false;
+            }
+            if (hasSensitiveInputs(document)) return false;
+            return true;
+          },
+          () => {
+            totalSexualCount = Math.max(0, totalSexualCount - 1);
+            diagState.sexualCount = totalSexualCount;
+          }
+        );
+      }
 
       if (!escalated && shouldEscalateForumPage(hostname, totalSexualCount)) {
         escalated = true;
+        diagState.escalated = true;
         sendEscalationMessage(hostname, totalSexualCount);
       }
 
@@ -1152,14 +1666,19 @@
     };
 
     const applyEnabledState = (nextEnabled) => {
+      scanGeneration += 1;
       enabled = Boolean(nextEnabled);
       if (enabled) {
         scannedSet = new WeakSet();
         totalSexualCount = 0;
+        diagState.blurredCount = 0;
+        diagState.sexualCount = 0;
         scheduleIdle(runScan);
         startObserver();
       } else {
         stopObserver();
+        diagState.blurredCount = 0;
+        diagState.sexualCount = 0;
         removeAllBlurs(document);
       }
     };
@@ -1210,13 +1729,20 @@
   globalThis.__ChildSafeForumGuardTest = {
     deobfuscateForumText,
     scoreForumText,
+    scrubPiiFromComment,
+    isForumDiscussionContext,
     isAllowedForumHost,
     isGeneralCommunityHost,
     shouldEscalateForumPage,
     scanCommentElements,
+    refineWithHybridAi,
     removeAllBlurs,
+    aiScoreCache,
     BLUR_CLASS,
     BADGE_ATTR,
+    ORIG_FLEX_WRAP_ATTR,
+    AI_BLUR_THRESHOLD,
+    AI_UNBLUR_THRESHOLD,
     ESCALATE_SEXUAL_THRESHOLD,
     GENERAL_COMMUNITY_ALLOWLIST,
   };
