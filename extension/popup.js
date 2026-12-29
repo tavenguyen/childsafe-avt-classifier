@@ -17,7 +17,8 @@
     demoHudEnabled: "demoHudEnabled",
     beepMode: "beepMode",
     protectionEnabled: "protectionEnabled",
-    visualLayer4Enabled: "visualLayer4Enabled"
+    visualLayer4Enabled: "visualLayer4Enabled",
+    forumTextGuardEnabled: "forumTextGuardEnabled"
   };
 
   const SAFE_CACHE_KEY = "localSafeSeenCache";
@@ -306,6 +307,7 @@
     const statusLine = document.getElementById("server-status");
     const protectionToggle = document.getElementById("toggle-protection");
     const visualL4Toggle = document.getElementById("visual-l4-toggle");
+    const forumTextToggle = document.getElementById("forum-text-toggle");
     const demoHudToggle = document.getElementById("toggle-demo-hud");
     const beepModeSelect = document.getElementById("beep-mode");
     const testBeepBtn = document.getElementById("test-beep-btn");
@@ -325,6 +327,9 @@
     }
     if (visualL4Toggle) {
       visualL4Toggle.checked = stored.visualLayer4Enabled !== false;
+    }
+    if (forumTextToggle) {
+      forumTextToggle.checked = stored.forumTextGuardEnabled !== false;
     }
     if (demoHudToggle) {
       demoHudToggle.checked = Boolean(stored.demoHudEnabled);
@@ -350,6 +355,7 @@
           [STORAGE_KEYS.demoAccessCode]: accessCodeInput ? accessCodeInput.value.trim() : "",
           [STORAGE_KEYS.protectionEnabled]: protectionToggle ? Boolean(protectionToggle.checked) : true,
           [STORAGE_KEYS.visualLayer4Enabled]: visualL4Toggle ? Boolean(visualL4Toggle.checked) : true,
+          [STORAGE_KEYS.forumTextGuardEnabled]: forumTextToggle ? Boolean(forumTextToggle.checked) : true,
           [STORAGE_KEYS.demoHudEnabled]: demoHudToggle ? Boolean(demoHudToggle.checked) : false,
           [STORAGE_KEYS.beepMode]:
             beepModeSelect && beepModeSelect.value === "silent_mute" ? "silent_mute" : "beep"
@@ -417,6 +423,14 @@
       visualL4Toggle.addEventListener("change", async () => {
         await saveSettings({
           [STORAGE_KEYS.visualLayer4Enabled]: Boolean(visualL4Toggle.checked)
+        });
+      });
+    }
+
+    if (forumTextToggle) {
+      forumTextToggle.addEventListener("change", async () => {
+        await saveSettings({
+          [STORAGE_KEYS.forumTextGuardEnabled]: Boolean(forumTextToggle.checked)
         });
       });
     }

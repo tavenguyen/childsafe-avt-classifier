@@ -430,7 +430,7 @@ function generateUuidV4() {
 
 /**
  * Reads extension settings from chrome.storage.local safely.
- * @returns {Promise<{backendUrl: string, demoAccessCode: string, demoHudEnabled: boolean, beepMode: string, protectionEnabled: boolean, visualLayer4Enabled: boolean}>}
+ * @returns {Promise<{backendUrl: string, demoAccessCode: string, demoHudEnabled: boolean, beepMode: string, protectionEnabled: boolean, visualLayer4Enabled: boolean, forumTextGuardEnabled: boolean}>}
  */
 async function getSettings() {
   const stored = await chrome.storage.local.get({
@@ -440,6 +440,7 @@ async function getSettings() {
     beepMode: "beep",
     protectionEnabled: true,
     visualLayer4Enabled: true,
+    forumTextGuardEnabled: true,
   });
 
   const validUrl = validateBackendUrl(stored.backendUrl) || DEFAULT_BACKEND_URL;
@@ -455,6 +456,7 @@ async function getSettings() {
     beepMode: stored.beepMode === "silent_mute" ? "silent_mute" : "beep",
     protectionEnabled: stored.protectionEnabled !== false,
     visualLayer4Enabled: stored.visualLayer4Enabled !== false,
+    forumTextGuardEnabled: stored.forumTextGuardEnabled !== false,
   };
 }
 
@@ -3049,7 +3051,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       case "BLOCK_ADULT_PAGE": {
         const settings = await getSettings();
-        if (!settings.protectionEnabled) {
+        const blockCategory =
+          message.category === "adult_forum_comments"
+            ? "adult_forum_comments"
+            : "adult_heuristic";
+        if (
+          !settings.protectionEnabled ||
+          (blockCategory === "adult_forum_comments" && !settings.forumTextGuardEnabled)
+        ) {
           return {
             ok: true,
             status: 200,
@@ -3078,7 +3087,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         if (typeof tabId === "number" && tabId >= 0) {
           markTabBlocked(tabId);
-          await redirectTabToBlocked(tabId, domain, "adult_heuristic");
+          await redirectTabToBlocked(tabId, domain, blockCategory);
         }
 
         return {
