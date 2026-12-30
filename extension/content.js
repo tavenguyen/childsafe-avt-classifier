@@ -44,6 +44,11 @@
       title: "Không kết nối được dịch vụ nền",
       subtitle: "Không kết nối được dịch vụ nền tại cổng 8000.",
     },
+    UPSTREAM_UNREACHABLE: {
+      key: "upstream_unreachable",
+      title: "Không kết nối được máy chủ kiểm tra",
+      subtitle: "Không kết nối được máy chủ kiểm tra (502).",
+    },
   });
 
   const overlay =
@@ -117,24 +122,25 @@
         ? mapped.subtitle
         : state.message || "Không thể phân tích video này lúc này.";
       const allowBypass = code === "UNSUPPORTED_LIVESTREAM";
-      const isHelperOffline = code === "HELPER_OFFLINE";
+      const isRetryableNotice =
+        code === "HELPER_OFFLINE" || code === "UPSTREAM_UNREACHABLE";
       if (overlay && typeof overlay.showNotice === "function") {
         safeCall(overlay, "showNotice", {
           key: mapped ? mapped.key : undefined,
           title,
           subtitle,
           code,
-          allowBypass: isHelperOffline ? false : allowBypass,
+          allowBypass: isRetryableNotice ? false : allowBypass,
           bypassLabel: "Xem livestream (tắt tạm phiên này)",
           onBypass:
-            !isHelperOffline && allowBypass
+            !isRetryableNotice && allowBypass
               ? () => {
                   safeCall(beepController, "stopImmediate");
                   safeCall(adapter, "bypassCurrentLivestream");
                 }
               : null,
-          retryLabel: isHelperOffline ? "Thử lại" : undefined,
-          onRetry: isHelperOffline
+          retryLabel: isRetryableNotice ? "Thử lại" : undefined,
+          onRetry: isRetryableNotice
             ? () => {
                 safeCall(adapter, "retryBootstrap");
               }

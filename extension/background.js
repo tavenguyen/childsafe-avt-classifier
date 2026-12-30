@@ -2939,6 +2939,23 @@ function sleepWithSignal(ms, signal) {
  * @param {number} [options.maxRetries]
  * @returns {Promise<{ok: boolean, status: number, data: any, error_code: string | null, detail: string | null, aborted: boolean, timed_out: boolean}>}
  */
+function parseRetryAfterMs(headerValue) {
+  if (typeof headerValue !== "string") return null;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return null;
+  const num = Number(trimmed);
+  if (Number.isFinite(num)) {
+    if (num < 0) return null;
+    return Math.min(60_000, Math.max(1_000, Math.round(num * 1_000)));
+  }
+  const parsedDate = Date.parse(trimmed);
+  if (Number.isFinite(parsedDate)) {
+    const deltaMs = parsedDate - Date.now();
+    return Math.min(60_000, Math.max(1_000, Math.round(deltaMs)));
+  }
+  return null;
+}
+
 async function backendFetch({
   path,
   method = "GET",
@@ -3025,7 +3042,16 @@ async function backendFetch({
             ? payload.detail
             : `HTTP ${res.status}`;
 
-        // Do not retry non-retryable client errors or structured domain errors.
+        const isRateLimited = res.status === 429;
+        const retryAfterMs = isRateLimited
+          ? parseRetryAfterMs(
+              res.headers && typeof res.headers.get === "function"
+                ? res.headers.get("Retry-After")
+                : null
+            )
+          : null;
+
+        // Do not retry non-retryable client errors (including 429) or structured domain errors.
         const isRetryableHttp =
           res.status >= 500 &&
           res.status !== 503 &&
@@ -3042,6 +3068,7 @@ async function backendFetch({
             detail,
             aborted: false,
             timed_out: false,
+            ...(isRateLimited ? { retry_after_ms: retryAfterMs } : {}),
           };
         }
       } catch (err) {
@@ -5605,6 +5632,8 @@ globalThis.__ChildSafeBackgroundTest = {
   isFastSafeHost,
   isLocalHelperUrl,
   isLocalHelperBackendUrl,
+  parseRetryAfterMs,
+  backendFetch,
   checkHostnameAndRedirect,
   loadOfflineLongtailSet,
   isPrivateOrLocalHostBg,

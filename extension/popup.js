@@ -102,6 +102,10 @@
       return { dot: "error", text: "Không kết nối được dịch vụ nền tại cổng 8000." };
     }
 
+    if (response.error_code === "UPSTREAM_UNREACHABLE" || status === 502) {
+      return { dot: "error", text: "Không kết nối được máy chủ kiểm tra (502)." };
+    }
+
     if (response.error) {
       return { dot: "error", text: `Lỗi kết nối: ${String(response.error)}` };
     }

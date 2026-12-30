@@ -28,6 +28,8 @@
   const SEEK_DEBOUNCE_MS = 120;
   const SCHEDULER_INTERVAL_MS = 500;
   const TRANSCRIPT_WARMUP_RETRY_MS = 2_000;
+  const TRANSCRIPT_RATE_LIMIT_MIN_MS = 3_000;
+  const TRANSCRIPT_RATE_LIMIT_MAX_MS = 15_000;
   const TRANSCRIPT_SAFE_START_WAIT_MS = 2_500;
   const PLAYER_WAIT_TIMEOUT_MS = 5_000;
   const READY_CACHE_MS = 60_000;
@@ -44,6 +46,7 @@
     "DEMO_ONLY_RESTRICTED",
     "VIDEO_UNAVAILABLE",
     "HELPER_OFFLINE",
+    "UPSTREAM_UNREACHABLE",
   ]);
 
   const SAFE_CACHE_KEY = "localSafeSeenCache";
@@ -125,6 +128,8 @@
       this.sawBeepOrMute = false;
       this.maxProbSeen = 0;
       this.transcriptWarmingOrFailed = false;
+      this.transcriptBackoffUntil = 0;
+      this.transcriptRateLimitStrikes = 0;
       this.waitingForTranscriptChunkIdx = null;
       this.pendingSafeStartAction = null;
 
@@ -318,6 +323,8 @@
       this._detachVideoListeners();
       this._stopPlayerObserver();
       this._clearTimers();
+      this.transcriptBackoffUntil = 0;
+      this.transcriptRateLimitStrikes = 0;
       this.navigationGen += 1;
     }
 
@@ -403,6 +410,8 @@
       this.sawBeepOrMute = false;
       this.maxProbSeen = 0;
       this.transcriptWarmingOrFailed = false;
+      this.transcriptBackoffUntil = 0;
+      this.transcriptRateLimitStrikes = 0;
       this.waitingForTranscriptChunkIdx = null;
       this.pendingSafeStartAction = null;
       this.isHardBlocked = false;
@@ -1162,6 +1171,8 @@
       }
       this.isSpecialNotice = false;
       this.bootstrapRetryCount = 0;
+      this.transcriptBackoffUntil = 0;
+      this.transcriptRateLimitStrikes = 0;
       this.serverReady = false;
       this.lastReadyAt = 0;
       this._clearTimers();
@@ -1204,6 +1215,17 @@
           phase: "notice",
           error_code: "HELPER_OFFLINE",
           message: "Không kết nối được dịch vụ nền tại cổng 8000.",
+        });
+        return;
+      }
+      if (code === "UPSTREAM_UNREACHABLE") {
+        this.isSpecialNotice = true;
+        this._clearTimers();
+        this.callbacks.onSafeCurtain({
+          active: true,
+          phase: "notice",
+          error_code: "UPSTREAM_UNREACHABLE",
+          message: "Không kết nối được máy chủ kiểm tra (502).",
         });
         return;
       }
@@ -1392,16 +1414,22 @@
           ? 1
           : 2;
 
-      for (let offset = 0; offset <= maxTrOffset; offset++) {
-        const chunkIdx = currentChunkIdx + offset;
-        if (isSafeStartPhase && chunkIdx !== 0 && !effectiveForceSafeStart) continue;
-        const chunkStart = chunkIdx * TRANSCRIPT_STRIDE_SEC;
-        if (chunkStart >= duration) break;
-        const chunkEnd = Math.min(chunkStart + TRANSCRIPT_CHUNK_SEC, duration);
-        if (chunkEnd <= chunkStart) break;
-        if (this.inFlightChunks.has(chunkIdx) || this.completedChunks.has(chunkIdx)) continue;
+      if (now >= this.transcriptBackoffUntil) {
+        const probeOnly = this.transcriptRateLimitStrikes > 0;
+        if (!probeOnly || this.inFlightChunks.size === 0) {
+          for (let offset = 0; offset <= maxTrOffset; offset++) {
+            const chunkIdx = currentChunkIdx + offset;
+            if (isSafeStartPhase && chunkIdx !== 0 && !effectiveForceSafeStart) continue;
+            const chunkStart = chunkIdx * TRANSCRIPT_STRIDE_SEC;
+            if (chunkStart >= duration) break;
+            const chunkEnd = Math.min(chunkStart + TRANSCRIPT_CHUNK_SEC, duration);
+            if (chunkEnd <= chunkStart) break;
+            if (this.inFlightChunks.has(chunkIdx) || this.completedChunks.has(chunkIdx)) continue;
 
-        this._dispatchTranscriptChunk(gen, chunkIdx, chunkStart, chunkEnd, audioLang);
+            this._dispatchTranscriptChunk(gen, chunkIdx, chunkStart, chunkEnd, audioLang);
+            if (probeOnly) break;
+          }
+        }
       }
     }
 
@@ -1575,6 +1603,9 @@
     }
 
     async _dispatchTranscriptChunk(gen, chunkIdx, chunkStart, chunkEnd, audioLang) {
+      if (Date.now() < this.transcriptBackoffUntil) {
+        return;
+      }
       const reqSeekGen = this.seekGen;
       const token = ++this.inFlightTokenSeq;
       this.inFlightChunks.add(chunkIdx);
@@ -1617,6 +1648,30 @@
           this._releaseSafeStartCurtain(gen);
         }
 
+        // 429 / RATE_LIMITED: cool down transcript branch only (never drops chunk, never blocks AV).
+        if (
+          res.status === 429 ||
+          res.error_code === "RATE_LIMITED" ||
+          res.error_code === "HTTP_429"
+        ) {
+          const strike = this.transcriptRateLimitStrikes;
+          this.transcriptRateLimitStrikes = Math.min(strike + 1, 4);
+          const escalatedMs = Math.min(
+            TRANSCRIPT_RATE_LIMIT_MAX_MS,
+            TRANSCRIPT_RATE_LIMIT_MIN_MS * Math.pow(2, strike)
+          );
+          const headerMs =
+            typeof res.retry_after_ms === "number" && Number.isFinite(res.retry_after_ms)
+              ? res.retry_after_ms
+              : 0;
+          const backoffMs = Math.min(
+            TRANSCRIPT_RATE_LIMIT_MAX_MS,
+            Math.max(TRANSCRIPT_RATE_LIMIT_MIN_MS, headerMs, escalatedMs)
+          );
+          this.transcriptBackoffUntil = Date.now() + backoffMs;
+          return;
+        }
+
         // TRANSCRIPT_WARMING_UP (503): retry in 2 s WITHOUT triggering Safe Curtain.
         if (res.error_code === "TRANSCRIPT_WARMING_UP") {
           if (this.transcriptRetryTimer === null) {
@@ -1632,6 +1687,8 @@
         return;
       }
 
+      this.transcriptBackoffUntil = 0;
+      this.transcriptRateLimitStrikes = 0;
       this.completedChunks.add(chunkIdx);
       this.completedTrChunks.add(chunkIdx);
       const data = res.data || {};

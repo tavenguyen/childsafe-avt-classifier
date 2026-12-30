@@ -2560,19 +2560,22 @@ def _error_response(status_code: int, error_code: str, detail: str) -> JSONRespo
     )
 
 
-def _error_payload(status_code: int, error_code: str, detail: str) -> tuple[int, bytes, str]:
+def _error_payload(
+    status_code: int, error_code: str, detail: str
+) -> tuple[int, bytes, str, str | None]:
     body = json.dumps(
         {"error_code": error_code, "detail": detail},
         separators=(",", ":"),
         ensure_ascii=False,
     ).encode("utf-8")
-    return status_code, body, "application/json"
+    return status_code, body, "application/json", None
 
 
-def _httpx_response_payload(resp: httpx.Response) -> tuple[int, bytes, str]:
+def _httpx_response_payload(resp: httpx.Response) -> tuple[int, bytes, str, str | None]:
     content_type = resp.headers.get("content-type", "application/json")
     media_type = content_type.split(";", 1)[0].strip() or "application/json"
-    return resp.status_code, resp.content, media_type
+    retry_after = resp.headers.get("retry-after")
+    return resp.status_code, resp.content, media_type, retry_after
 
 
 def _upstream_headers(
@@ -2689,6 +2692,11 @@ def create_helper_app(
     def _mark_modal_warm() -> None:
         nonlocal last_modal_warm_at
         last_modal_warm_at = time.monotonic()
+
+    def _mark_modal_cold() -> None:
+        nonlocal last_modal_warm_at
+        last_modal_warm_at = None
+        readyz_cache.clear()
 
     def _is_modal_warm() -> bool:
         return (
@@ -3129,11 +3137,11 @@ def create_helper_app(
 
         incoming_demo_code = request.headers.get("X-Demo-Code")
 
-        async def _fetch_readyz() -> tuple[int, bytes, str]:
+        async def _fetch_readyz() -> tuple[int, bytes, str, str | None]:
             cached_inner = readyz_cache.get("readyz")
             if cached_inner is not None and time.monotonic() < cached_inner[0]:
                 _, sc, body_bytes, mt = cached_inner
-                return sc, body_bytes, mt
+                return sc, body_bytes, mt, None
             try:
                 resp = await _get_client().get(
                     "/readyz",
@@ -3143,9 +3151,10 @@ def create_helper_app(
                     ),
                 )
             except httpx.HTTPError:
+                _mark_modal_cold()
                 return _error_payload(502, "UPSTREAM_UNREACHABLE", "Backend is unreachable")
 
-            status_code, body_bytes, media_type = _httpx_response_payload(resp)
+            status_code, body_bytes, media_type, retry_after = _httpx_response_payload(resp)
             if status_code == 200:
                 _mark_modal_warm()
                 try:
@@ -3163,10 +3172,20 @@ def create_helper_app(
                         body_bytes,
                         media_type,
                     )
-            return status_code, body_bytes, media_type
+            elif status_code in (502, 503):
+                _mark_modal_cold()
+            return status_code, body_bytes, media_type, retry_after
 
-        status_code, content, media_type = await single_flight.run("readyz", _fetch_readyz)
-        return Response(content=content, status_code=status_code, media_type=media_type)
+        status_code, content, media_type, retry_after = await single_flight.run(
+            "readyz", _fetch_readyz
+        )
+        headers = {"Retry-After": retry_after} if retry_after is not None else None
+        return Response(
+            content=content,
+            status_code=status_code,
+            media_type=media_type,
+            headers=headers,
+        )
 
     @app.get("/api/v1/video/{video_id}/status")
     async def video_status(video_id: str, request: Request) -> Response:
@@ -3182,8 +3201,11 @@ def create_helper_app(
                     incoming_demo_code=request.headers.get("X-Demo-Code"),
                 ),
             )
+            if resp.status_code in (502, 503):
+                _mark_modal_cold()
             return _relay_httpx_response(resp)
         except httpx.HTTPError:
+            _mark_modal_cold()
             return _error_response(502, "UPSTREAM_UNREACHABLE", "Backend is unreachable")
 
     @app.get("/api/v1/video/{video_id}/captions")
@@ -3252,8 +3274,11 @@ def create_helper_app(
                     content_type="application/json",
                 ),
             )
+            if resp.status_code in (502, 503):
+                _mark_modal_cold()
             return _relay_httpx_response(resp)
         except httpx.HTTPError:
+            _mark_modal_cold()
             return _error_response(502, "UPSTREAM_UNREACHABLE", "Backend is unreachable")
 
     @app.post("/api/v1/video/prepare", response_model=VideoPrepareResponse)
@@ -3353,7 +3378,7 @@ def create_helper_app(
             None if is_high_priority_av else active_bg_procs.setdefault(req.video_id, set())
         )
 
-        async def _run_av_once() -> tuple[int, bytes, str]:
+        async def _run_av_once() -> tuple[int, bytes, str, str | None]:
             if not req.is_ad:
                 cached_inner = result_cache.get(cache_key)
                 if cached_inner is not None:
@@ -3363,6 +3388,7 @@ def create_helper_app(
                             hit_inner.status_code,
                             bytes(hit_inner.body),
                             hit_inner.media_type or "application/json",
+                            None,
                         )
 
             chunk_bytes = b""
@@ -3445,7 +3471,7 @@ def create_helper_app(
                                             ensure_ascii=False,
                                         ).encode("utf-8")
                                         result_cache.put(cache_key, skip_bytes)
-                                        return 200, skip_bytes, "application/json"
+                                        return 200, skip_bytes, "application/json", None
                     except Exception as exc:  # noqa: BLE001
                         logger.debug(
                             "Static-scene check failed for video_id=%s (%s); falling back",
@@ -3602,6 +3628,8 @@ def create_helper_app(
                 )
                 if resp.status_code == 200:
                     _mark_modal_warm()
+                elif resp.status_code in (502, 503):
+                    _mark_modal_cold()
                 if not req.is_ad and resp.status_code == 200:
                     content_type = resp.headers.get("content-type", "")
                     if "json" in content_type.lower():
@@ -3666,14 +3694,21 @@ def create_helper_app(
                             _schedule_segment_prefetch(req.video_id, cur_seg_idx + 1, seg_stream)
                 return _httpx_response_payload(resp)
             except httpx.HTTPError:
+                _mark_modal_cold()
                 return _error_payload(502, "UPSTREAM_UNREACHABLE", "Backend is unreachable")
 
-        status_code, content, media_type = (
+        status_code, content, media_type, retry_after = (
             await _run_av_once()
             if req.is_ad
             else await single_flight.run(f"av:{req.video_id}:{av_win_idx}", _run_av_once)
         )
-        return Response(content=content, status_code=status_code, media_type=media_type)
+        headers = {"Retry-After": retry_after} if retry_after is not None else None
+        return Response(
+            content=content,
+            status_code=status_code,
+            media_type=media_type,
+            headers=headers,
+        )
 
     @app.post("/api/v1/infer/transcript")
     async def infer_transcript(req: TranscriptInferRequest, request: Request) -> Response:
@@ -3697,7 +3732,7 @@ def create_helper_app(
         incoming_demo_code = request.headers.get("X-Demo-Code")
         tr_proc_registry = active_bg_procs.setdefault(req.video_id, set())
 
-        async def _run_tr_once() -> tuple[int, bytes, str]:
+        async def _run_tr_once() -> tuple[int, bytes, str, str | None]:
             if not req.is_ad:
                 cached_inner = result_cache.get(cache_key)
                 if cached_inner is not None:
@@ -3707,6 +3742,7 @@ def create_helper_app(
                             hit_inner.status_code,
                             bytes(hit_inner.body),
                             hit_inner.media_type or "application/json",
+                            None,
                         )
 
             chunk_bytes = b""
@@ -3889,7 +3925,7 @@ def create_helper_app(
                 silent_bytes = json.dumps(
                     silent_payload, separators=(",", ":"), ensure_ascii=False
                 ).encode("utf-8")
-                return 200, silent_bytes, "application/json"
+                return 200, silent_bytes, "application/json", None
 
             upload_bytes = chunk_bytes
             upload_content_type = "application/octet-stream"
@@ -3938,9 +3974,11 @@ def create_helper_app(
                         lang_source=lang_source,
                     ),
                 )
-                status_code, final_content, media_type = _httpx_response_payload(resp)
+                status_code, final_content, media_type, retry_after = _httpx_response_payload(resp)
                 if resp.status_code == 200:
                     _mark_modal_warm()
+                elif resp.status_code in (502, 503):
+                    _mark_modal_cold()
                 if resp.status_code == 200 and "json" in media_type.lower():
                     caption_timed_out = False
                     if caption_task is not None:
@@ -3963,16 +4001,23 @@ def create_helper_app(
                             )
                     if not req.is_ad and not caption_timed_out:
                         result_cache.put(cache_key, final_content)
-                return status_code, final_content, media_type
+                return status_code, final_content, media_type, retry_after
             except httpx.HTTPError:
+                _mark_modal_cold()
                 return _error_payload(502, "UPSTREAM_UNREACHABLE", "Backend is unreachable")
 
-        status_code, content, media_type = (
+        status_code, content, media_type, retry_after = (
             await _run_tr_once()
             if req.is_ad
             else await single_flight.run(f"tr:{req.video_id}:{tr_chunk_idx}", _run_tr_once)
         )
-        return Response(content=content, status_code=status_code, media_type=media_type)
+        headers = {"Retry-After": retry_after} if retry_after is not None else None
+        return Response(
+            content=content,
+            status_code=status_code,
+            media_type=media_type,
+            headers=headers,
+        )
 
     @app.post("/api/v1/infer/av-chunk")
     async def infer_av_chunk_passthrough(request: Request) -> Response:
@@ -4055,10 +4100,13 @@ def create_helper_app(
                     timeout=20.0,
                 )
         except httpx.HTTPError:
+            _mark_modal_cold()
             return _error_response(502, "UPSTREAM_UNREACHABLE", "Backend is unreachable")
 
         if resp.status_code == 200:
             _mark_modal_warm()
+        elif resp.status_code in (502, 503):
+            _mark_modal_cold()
         return _relay_httpx_response(resp)
 
     @app.post("/api/v1/infer/visual-frame")
@@ -4161,10 +4209,13 @@ def create_helper_app(
                     headers=forward_headers,
                 )
         except httpx.HTTPError:
+            _mark_modal_cold()
             return _error_response(502, "UPSTREAM_UNREACHABLE", "Backend is unreachable")
 
         if resp.status_code == 200:
             _mark_modal_warm()
+        elif resp.status_code in (502, 503):
+            _mark_modal_cold()
         return _relay_httpx_response(resp)
 
     @app.post("/api/v1/infer/text-batch")
@@ -4242,10 +4293,13 @@ def create_helper_app(
                     timeout=5.0,
                 )
         except httpx.HTTPError:
+            _mark_modal_cold()
             return _error_response(502, "UPSTREAM_UNREACHABLE", "Backend is unreachable")
 
         if resp.status_code == 200:
             _mark_modal_warm()
+        elif resp.status_code in (502, 503):
+            _mark_modal_cold()
         return _relay_httpx_response(resp)
 
     return app
