@@ -605,8 +605,8 @@ async def test_local_helper_visual_frame_hardening(monkeypatch: pytest.MonkeyPat
             assert resp_warm.json()["action"] == "ALLOW"
             assert len(captured_requests) == 2
 
-            # 7. After >170s idle, Modal is cold again -> SKIPPED_COLD
-            fake_now[0] += 171.0
+            # 7. After >285s idle, Modal is cold again -> SKIPPED_COLD
+            fake_now[0] += 286.0
             resp_stale = await client.post(
                 "/api/v1/infer/visual-frame",
                 content=payload,

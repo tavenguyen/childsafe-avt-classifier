@@ -745,7 +745,21 @@
         return;
       }
 
-      // 1. Auto-wake /readyz (MV3 3 x 15 s wake loop for Modal cold-start).
+      // 1. Start PREPARE_VIDEO (local yt-dlp) immediately in parallel with GET_READY
+      // so stream resolution overlaps with Modal cold start.
+      const prepPromise = this._sendMessage({
+        type: "PREPARE_VIDEO",
+        phase: "cold_start",
+        payload: {
+          session_id: this.sessionId,
+          video_id: this.videoId,
+          start_sec: this.videoEl ? this.videoEl.currentTime || 0.0 : 0.0,
+          audio_lang: this.getAudioLang(),
+        },
+      });
+      void prepPromise.catch(() => {});
+
+      // Auto-wake /readyz (MV3 3 x 15 s wake loop for Modal cold-start).
       if (!(this.serverReady && Date.now() - this.lastReadyAt < READY_CACHE_MS)) {
         let lastReadyRes = null;
         let readyOk = false;
@@ -791,7 +805,7 @@
         this.lastReadyAt = Date.now();
       }
 
-      // 2. Run GET_VIDEO_STATUS and PREPARE_VIDEO in parallel.
+      // 2. Run GET_VIDEO_STATUS in parallel with the already-running PREPARE_VIDEO.
       if (!this.isAdShowing()) {
         this.callbacks.onSafeCurtain({
           active: true,
@@ -806,16 +820,7 @@
           video_id: this.videoId,
           phase: "steady_state",
         }),
-        this._sendMessage({
-          type: "PREPARE_VIDEO",
-          phase: "cold_start",
-          payload: {
-            session_id: this.sessionId,
-            video_id: this.videoId,
-            start_sec: this.videoEl ? this.videoEl.currentTime || 0.0 : 0.0,
-            audio_lang: this.getAudioLang(),
-          },
-        }),
+        prepPromise,
       ]);
       if (gen !== this.navigationGen || !this.mounted) return;
 

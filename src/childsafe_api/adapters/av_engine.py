@@ -348,6 +348,8 @@ class CausalFusionAVEngine:
         model_version: str = "causal_fusion_v3",
         max_pending: int = 12,
         gpu_lock: Any | None = None,
+        local_files_only: bool = False,
+        siglip_prototypes_path: Path | None = None,
     ) -> None:
         self._weights_path = Path(weights_path)
         self._model_config_path = Path(model_config_path)
@@ -363,6 +365,10 @@ class CausalFusionAVEngine:
         self._ast_model_id = ast_model_id
         self._ast_revision = ast_revision
         self._model_version = model_version
+        self._local_files_only = local_files_only
+        self._siglip_prototypes_path = (
+            Path(siglip_prototypes_path) if siglip_prototypes_path is not None else None
+        )
 
         self._is_ready = False
         self._device: Any = None
@@ -388,12 +394,53 @@ class CausalFusionAVEngine:
             self._gpu_sem_state = (loop, asyncio.Semaphore(1))
         return self._gpu_sem_state[1]
 
+    def set_gpu_lock(self, gpu_lock: Any | None) -> None:
+        """Attach or replace the runtime PriorityGPULock (e.g., after CPU snapshot restore)."""
+        self._gpu_lock = gpu_lock
+
     @property
     def is_ready(self) -> bool:
         return self._is_ready
 
-    def load(self) -> None:
-        """Load pinned HF backbones and SafeTensors fusion weights (never pickle/torch.load)."""
+    def _load_siglip_prototypes(self, path: Path) -> bool:
+        """Load precomputed L2-normalized SigLIP zero-shot text prototypes from SafeTensors."""
+        from safetensors.torch import load_file as safetensors_load_file
+
+        try:
+            tensors = safetensors_load_file(str(path), device="cpu")
+            nsfw_feats = tensors.get("nsfw_text_feats")
+            safe_feats = tensors.get("safe_text_feats")
+            if nsfw_feats is None or safe_feats is None:
+                logger.warning(
+                    "SigLIP prototypes file %s missing required keys; falling back to text encoder",
+                    path,
+                )
+                return False
+            self._siglip_nsfw_text_feats = _safe_l2_normalize_torch(nsfw_feats).detach()
+            self._siglip_safe_text_feats = _safe_l2_normalize_torch(safe_feats).detach()
+            return True
+        except Exception:
+            logger.warning(
+                "Failed to load SigLIP prototypes from %s; falling back to text encoder",
+                path,
+                exc_info=True,
+            )
+            self._siglip_nsfw_text_feats = None
+            self._siglip_safe_text_feats = None
+            return False
+
+    def load_cpu(self, *, target_dtype: Any | None = None) -> None:
+        """Load config, calibration, fusion weights, and HF backbones strictly on CPU.
+
+        Makes ZERO ``torch.cuda.*`` calls so it is safe to run inside Modal
+        ``@modal.enter(snap=True)`` CPU memory snapshots.
+
+        When ``siglip_prototypes_path`` exists and loads cleanly, the SigLIP text
+        tower is deleted to reduce snapshot RAM and H2D copy latency, and
+        ``target_dtype`` (e.g., ``torch.float16``) is honored for model weights.
+        Otherwise, weights stay in ``torch.float32`` so CPU zero-shot text encoding
+        never executes half-precision CPU ops.
+        """
         import torch
         from safetensors.torch import load_file as safetensors_load_file
         from scripts.training.causal_fusion_model import (
@@ -409,9 +456,17 @@ class CausalFusionAVEngine:
             VideoMAEModel,
         )
 
-        use_cuda = self._requested_device.startswith("cuda") and torch.cuda.is_available()
-        self._device = torch.device(self._requested_device if use_cuda else "cpu")
-        self._dtype = torch.float16 if self._device.type == "cuda" else torch.float32
+        loaded_prototypes = False
+        if self._siglip_prototypes_path is not None and self._siglip_prototypes_path.is_file():
+            loaded_prototypes = self._load_siglip_prototypes(self._siglip_prototypes_path)
+
+        cpu_dtype = (
+            target_dtype
+            if (loaded_prototypes and target_dtype is not None)
+            else torch.float32
+        )
+        self._device = torch.device("cpu")
+        self._dtype = cpu_dtype
 
         self._calibration = CalibrationParams.from_json(self._calibration_path)
         cfg_dict = json.loads(self._model_config_path.read_text(encoding="utf-8"))
@@ -426,6 +481,7 @@ class CausalFusionAVEngine:
             self._videomae_model_id,
             revision=self._videomae_revision,
             trust_remote_code=False,
+            local_files_only=self._local_files_only,
         )
         self._vmae = (
             VideoMAEModel.from_pretrained(
@@ -433,6 +489,8 @@ class CausalFusionAVEngine:
                 revision=self._videomae_revision,
                 trust_remote_code=False,
                 use_safetensors=True,
+                local_files_only=self._local_files_only,
+                torch_dtype=cpu_dtype,
             )
             .to(self._device, dtype=self._dtype)
             .eval()
@@ -442,6 +500,7 @@ class CausalFusionAVEngine:
             self._siglip_model_id,
             revision=self._siglip_revision,
             trust_remote_code=False,
+            local_files_only=self._local_files_only,
         )
         self._stat_model = (
             AutoModel.from_pretrained(
@@ -449,16 +508,27 @@ class CausalFusionAVEngine:
                 revision=self._siglip_revision,
                 trust_remote_code=False,
                 use_safetensors=True,
+                local_files_only=self._local_files_only,
+                torch_dtype=cpu_dtype,
             )
             .to(self._device, dtype=self._dtype)
             .eval()
         )
-        self._init_siglip_zero_shot_probe()
+        if loaded_prototypes:
+            if hasattr(self._stat_model, "text_model"):
+                delattr(self._stat_model, "text_model")
+                logger.info(
+                    "SigLIP text tower dropped after loading baked prototypes from %s",
+                    self._siglip_prototypes_path,
+                )
+        else:
+            self._init_siglip_zero_shot_probe()
 
         self._ast_proc = ASTFeatureExtractor.from_pretrained(
             self._ast_model_id,
             revision=self._ast_revision,
             trust_remote_code=False,
+            local_files_only=self._local_files_only,
         )
         self._ast = (
             ASTModel.from_pretrained(
@@ -466,10 +536,72 @@ class CausalFusionAVEngine:
                 revision=self._ast_revision,
                 trust_remote_code=False,
                 use_safetensors=True,
+                local_files_only=self._local_files_only,
+                torch_dtype=cpu_dtype,
             )
             .to(self._device, dtype=self._dtype)
             .eval()
         )
+
+    def _move_models_to(self, device: Any, dtype: Any) -> None:
+        """Move loaded models and prototype tensors to ``(device, dtype)``."""
+        import torch
+
+        if self._fusion_model is not None:
+            self._fusion_model = self._fusion_model.to(device, dtype=dtype).eval()
+        if self._vmae is not None:
+            self._vmae = self._vmae.to(device, dtype=dtype).eval()
+        if self._stat_model is not None:
+            self._stat_model = self._stat_model.to(device, dtype=dtype).eval()
+        if self._ast is not None:
+            self._ast = self._ast.to(device, dtype=dtype).eval()
+        if self._siglip_nsfw_text_feats is not None:
+            self._siglip_nsfw_text_feats = self._siglip_nsfw_text_feats.to(
+                device=device, dtype=torch.float32
+            )
+        if self._siglip_safe_text_feats is not None:
+            self._siglip_safe_text_feats = self._siglip_safe_text_feats.to(
+                device=device, dtype=torch.float32
+            )
+        self._device = device
+        self._dtype = dtype
+
+    def activate_cuda(self, *, warmup_iterations: int = 1) -> None:
+        """Move CPU-loaded models to CUDA FP16 (if available) and run warmup."""
+        import torch
+
+        t_start = time.perf_counter()
+        use_cuda = self._requested_device.startswith("cuda") and torch.cuda.is_available()
+        target_device = torch.device(self._requested_device if use_cuda else "cpu")
+        target_dtype = torch.float16 if target_device.type == "cuda" else torch.float32
+
+        self._move_models_to(target_device, target_dtype)
+        h2d_ms = (time.perf_counter() - t_start) * 1000.0
+
+        t_warmup = time.perf_counter()
+        self.warmup(iterations=warmup_iterations)
+        warmup_ms = (time.perf_counter() - t_warmup) * 1000.0
+        total_activate_ms = (time.perf_counter() - t_start) * 1000.0
+
+        logger.info(
+            "AV engine activated: device=%s dtype=%s h2d_ms=%.1f warmup_ms=%.1f total_activate_ms=%.1f",
+            self._device,
+            self._dtype,
+            h2d_ms,
+            warmup_ms,
+            total_activate_ms,
+        )
+
+    def load(self) -> None:
+        """Load pinned HF backbones and SafeTensors fusion weights (never pickle/torch.load)."""
+        import torch
+
+        self.load_cpu(target_dtype=None)
+        use_cuda = self._requested_device.startswith("cuda") and torch.cuda.is_available()
+        target_device = torch.device(self._requested_device if use_cuda else "cpu")
+        target_dtype = torch.float16 if target_device.type == "cuda" else torch.float32
+        if target_device.type != "cpu" or self._dtype != target_dtype:
+            self._move_models_to(target_device, target_dtype)
 
     def warmup(self, iterations: int = 5) -> None:
         """Run dummy forward passes to warm up CUDA kernels before marking ready."""
@@ -497,6 +629,36 @@ class CausalFusionAVEngine:
                     max_history=self._max_history,
                 )
             if self._device.type == "cuda":
+                if self._vmae is not None:
+                    try:
+                        vmae_dummy = torch.zeros(
+                            (1, NUM_VIDEOMAE_FRAMES, FRAME_CHANNELS, FRAME_HEIGHT, FRAME_WIDTH),
+                            device=self._device,
+                            dtype=self._dtype,
+                        )
+                        self._vmae(pixel_values=vmae_dummy)
+                    except Exception:
+                        logger.warning("VideoMAE warmup dummy pass skipped", exc_info=True)
+                if self._stat_model is not None and hasattr(self._stat_model, "get_image_features"):
+                    try:
+                        siglip_dummy = torch.zeros(
+                            (len(SIGLIP_N_CLIP_4_INDICES), FRAME_CHANNELS, FRAME_HEIGHT, FRAME_WIDTH),
+                            device=self._device,
+                            dtype=self._dtype,
+                        )
+                        self._stat_model.get_image_features(pixel_values=siglip_dummy)
+                    except Exception:
+                        logger.warning("SigLIP warmup dummy pass skipped", exc_info=True)
+                if self._ast is not None:
+                    try:
+                        ast_dummy = torch.zeros(
+                            (1, 1024, 128),
+                            device=self._device,
+                            dtype=self._dtype,
+                        )
+                        self._ast(input_values=ast_dummy)
+                    except Exception:
+                        logger.warning("AST warmup dummy pass skipped", exc_info=True)
                 torch.cuda.synchronize(self._device)
 
         self._is_ready = True
@@ -523,6 +685,7 @@ class CausalFusionAVEngine:
                     self._siglip_model_id,
                     revision=self._siglip_revision,
                     trust_remote_code=False,
+                    local_files_only=self._local_files_only,
                 )
 
             def _encode_prompts(prompts: Sequence[str]) -> Any:
@@ -634,8 +797,16 @@ class CausalFusionAVEngine:
     def _infer_single_sync(self, item: dict[str, Any]) -> AVInferenceOutput:
         import torch
 
-        if self._fusion_model is None or self._calibration is None:
-            raise RuntimeError("CausalFusionAVEngine is not loaded. Call load()/warmup() first.")
+        if (
+            not self._is_ready
+            or self._fusion_model is None
+            or self._calibration is None
+            or self._vmae is None
+            or self._ast is None
+        ):
+            raise RuntimeError(
+                "CausalFusionAVEngine is not loaded or ready. Call load()/warmup() first."
+            )
 
         v_dyn, v_stat_raw, _v_stat_l2, audio, audio_valid, window_idx = self._extract_window_features(item)
         history: list[FeatureEntry] = list(item.get("history", ()))

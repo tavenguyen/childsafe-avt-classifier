@@ -48,6 +48,7 @@ _MODEL_CONFIG_PATH = _MODEL_DIR / "model_config.json"
 _CALIBRATION_PATH = _MODEL_DIR / "calibration.json"
 _BLOCKLIST_PATH = _APP_ROOT / "src" / "childsafe_api" / "assets" / "blocklist_longtail.txt"
 _DEMO_CACHE_MOUNT = Path("/demo-cache")
+_SIGLIP_PROTOTYPES_PATH = Path("/opt/hf_cache/siglip_zero_shot_prototypes.safetensors")
 
 # Pinned 40-char Hugging Face commit SHAs matching:
 # - src/childsafe_api/adapters/av_engine.py
@@ -79,8 +80,39 @@ _VI_WHISPER_LOCAL_DIR = Path("/opt/hf_cache/phowhisper-medium-ct2")
 _LOCAL_REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-def _bake_hf_weights() -> None:
-    """Download pinned Hugging Face backbones into the container image layer."""
+def _load_siglip_prompt_sets() -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Read exact SigLIP zero-shot prompt tuples from av_engine.py without duplicating them."""
+    import ast
+
+    av_engine_file = _LOCAL_REPO_ROOT / "src" / "childsafe_api" / "adapters" / "av_engine.py"
+    if not av_engine_file.is_file():
+        return (), ()
+    tree = ast.parse(av_engine_file.read_text(encoding="utf-8"))
+    found: dict[str, tuple[str, ...]] = {}
+    for node in tree.body:
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            if node.target.id in ("_SIGLIP_NSFW_PROMPTS", "_SIGLIP_SAFE_PROMPTS") and node.value:
+                found[node.target.id] = tuple(ast.literal_eval(node.value))
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id in (
+                    "_SIGLIP_NSFW_PROMPTS",
+                    "_SIGLIP_SAFE_PROMPTS",
+                ):
+                    found[target.id] = tuple(ast.literal_eval(node.value))
+    return found.get("_SIGLIP_NSFW_PROMPTS", ()), found.get("_SIGLIP_SAFE_PROMPTS", ())
+
+
+_BAKED_SIGLIP_NSFW_PROMPTS, _BAKED_SIGLIP_SAFE_PROMPTS = _load_siglip_prompt_sets()
+
+
+def _bake_hf_weights(
+    nsfw_prompts: tuple[str, ...] = (),
+    safe_prompts: tuple[str, ...] = (),
+) -> None:
+    """Download pinned Hugging Face backbones and bake SigLIP zero-shot prototypes."""
+    import torch
+    from safetensors.torch import save_file as safetensors_save_file
     from transformers import (
         ASTFeatureExtractor,
         ASTModel,
@@ -108,17 +140,56 @@ def _bake_hf_weights() -> None:
         revision=_PINNED_SIGLIP_REVISION,
         trust_remote_code=False,
     )
-    AutoTokenizer.from_pretrained(
+    siglip_tok = AutoTokenizer.from_pretrained(
         _PINNED_SIGLIP_MODEL_ID,
         revision=_PINNED_SIGLIP_REVISION,
         trust_remote_code=False,
     )
-    AutoModel.from_pretrained(
+    siglip_model = AutoModel.from_pretrained(
         _PINNED_SIGLIP_MODEL_ID,
         revision=_PINNED_SIGLIP_REVISION,
         trust_remote_code=False,
         use_safetensors=True,
-    )
+    ).eval()
+
+    if nsfw_prompts and safe_prompts:
+        def _encode_prompts(
+            prompts: tuple[str, ...],
+            tok: Any,
+            model: Any,
+        ) -> torch.Tensor:
+            tokens = tok(
+                list(prompts),
+                padding="max_length",
+                truncation=True,
+                return_tensors="pt",
+            )
+            with torch.no_grad():
+                out = model.get_text_features(**tokens)
+            if isinstance(out, torch.Tensor):
+                feats = out
+            elif getattr(out, "pooler_output", None) is not None:
+                feats = out.pooler_output
+            else:
+                feats = out.last_hidden_state.mean(dim=1)
+            f32 = feats.to(dtype=torch.float32)
+            norms = f32.norm(dim=-1, keepdim=True)
+            return (
+                torch.where(norms > 1e-12, f32 / norms.clamp_min(1e-12), torch.zeros_like(f32))
+                .detach()
+                .cpu()
+                .contiguous()
+            )
+
+        _SIGLIP_PROTOTYPES_PATH.parent.mkdir(parents=True, exist_ok=True)
+        safetensors_save_file(
+            {
+                "nsfw_text_feats": _encode_prompts(nsfw_prompts, siglip_tok, siglip_model),
+                "safe_text_feats": _encode_prompts(safe_prompts, siglip_tok, siglip_model),
+            },
+            str(_SIGLIP_PROTOTYPES_PATH),
+        )
+    del siglip_model, siglip_tok
 
     ASTFeatureExtractor.from_pretrained(
         _PINNED_AST_MODEL_ID,
@@ -202,7 +273,19 @@ childsafe_image = (
             "HF_HUB_DISABLE_TELEMETRY": "1",
         }
     )
-    .run_function(_bake_hf_weights)
+    .run_function(
+        _bake_hf_weights,
+        kwargs={
+            "nsfw_prompts": _BAKED_SIGLIP_NSFW_PROMPTS,
+            "safe_prompts": _BAKED_SIGLIP_SAFE_PROMPTS,
+        },
+    )
+    .env(
+        {
+            "HF_HUB_OFFLINE": "1",
+            "TRANSFORMERS_OFFLINE": "1",
+        }
+    )
     .pip_install("nvidia-cublas-cu12")
     .run_commands(
         "find /usr/local/lib/python3.11/site-packages/nvidia -maxdepth 2 -type d -name lib "
@@ -264,7 +347,8 @@ def _preload_nvidia_cuda_libs() -> None:
     cpu=4.0,
     memory=8192,
     max_containers=1,
-    scaledown_window=180,
+    scaledown_window=300,
+    enable_memory_snapshot=True,
     secrets=[modal.Secret.from_name("childsafe-secrets")],
     volumes={_DEMO_CACHE_MOUNT.as_posix(): demo_volume},
 )
@@ -320,10 +404,60 @@ class ChildSafeBackend:
                 short_msg,
             )
 
-    @modal.enter()
-    def startup(self) -> None:
-        """Initialize engines, warm up CUDA fusion kernels, and wire FastAPI app."""
+    @modal.enter(snap=True)
+    def snapshot_cpu_models(self) -> None:
+        """Load AV models & static non-secret files on CPU for Modal Memory Snapshot.
+
+        Strict invariants:
+        - ZERO ``torch.cuda.*`` calls
+        - ZERO ``_preload_nvidia_cuda_libs()`` calls
+        - ZERO ``modal.Secret`` / ``Settings()`` reads
+        - ZERO ``/demo-cache`` Volume I/O
+        - ZERO ``threading.Thread`` spawns
+        """
+        import safetensors  # noqa: F401
+        import torch
+        import transformers  # noqa: F401
+
         from childsafe_api.adapters.av_engine import CausalFusionAVEngine
+        from childsafe_api.adapters.demo_cache import LocalDemoCache  # noqa: F401
+        from childsafe_api.adapters.media_decoder import FfmpegMediaDecoder  # noqa: F401
+        from childsafe_api.adapters.media_fetcher import YtDlpMediaFetcher  # noqa: F401
+        from childsafe_api.adapters.memory_store import MemoryStateStore  # noqa: F401
+        from childsafe_api.adapters.transcript_engine import HybridTranscriptEngine  # noqa: F401
+        from childsafe_api.adapters.url_checker import HybridUrlChecker  # noqa: F401
+        from childsafe_api.main import create_app  # noqa: F401
+        from childsafe_api.services.gpu_lock import PriorityGPULock  # noqa: F401
+
+        os.environ.setdefault("HF_HOME", "/opt/hf_cache")
+        os.environ.setdefault("HF_HUB_OFFLINE", "1")
+        os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+
+        # Warm OS page cache for static non-secret files.
+        for static_path in (_BLOCKLIST_PATH, _MODEL_CONFIG_PATH, _CALIBRATION_PATH):
+            if static_path.is_file():
+                _ = static_path.read_bytes()
+
+        av_engine = CausalFusionAVEngine(
+            weights_path=_MODEL_WEIGHTS_PATH,
+            model_config_path=_MODEL_CONFIG_PATH,
+            calibration_path=_CALIBRATION_PATH,
+            device="cuda",
+            videomae_model_id=_PINNED_VIDEOMAE_MODEL_ID,
+            videomae_revision=_PINNED_VIDEOMAE_REVISION,
+            siglip_model_id=_PINNED_SIGLIP_MODEL_ID,
+            siglip_revision=_PINNED_SIGLIP_REVISION,
+            ast_model_id=_PINNED_AST_MODEL_ID,
+            ast_revision=_PINNED_AST_REVISION,
+            local_files_only=True,
+            siglip_prototypes_path=_SIGLIP_PROTOTYPES_PATH,
+        )
+        av_engine.load_cpu(target_dtype=torch.float16)
+        self._av_engine = av_engine
+
+    @modal.enter(snap=False)
+    def activate_cuda_and_app(self) -> None:
+        """Activate CUDA after snapshot restore, warm up kernels, and wire FastAPI app."""
         from childsafe_api.adapters.demo_cache import LocalDemoCache
         from childsafe_api.adapters.media_decoder import FfmpegMediaDecoder
         from childsafe_api.adapters.media_fetcher import YtDlpMediaFetcher
@@ -334,7 +468,7 @@ class ChildSafeBackend:
         from childsafe_api.main import create_app
         from childsafe_api.services.gpu_lock import PriorityGPULock
 
-        os.environ.setdefault("HF_HOME", "/opt/hf_cache")
+        _preload_nvidia_cuda_libs()
         gpu_lock = PriorityGPULock()
 
         cfg = Settings(
@@ -349,23 +483,10 @@ class ChildSafeBackend:
             blocklist_longtail_path=_BLOCKLIST_PATH,
         )
 
-        # 1. Load and warm up CausalFusionAVEngine on CUDA T4 so /readyz=200 opens early.
-        av_engine = CausalFusionAVEngine(
-            weights_path=cfg.model_weights,
-            model_config_path=cfg.model_config_path,
-            calibration_path=cfg.calibration_path,
-            device="cuda",
-            videomae_model_id=_PINNED_VIDEOMAE_MODEL_ID,
-            videomae_revision=_PINNED_VIDEOMAE_REVISION,
-            siglip_model_id=_PINNED_SIGLIP_MODEL_ID,
-            siglip_revision=_PINNED_SIGLIP_REVISION,
-            ast_model_id=_PINNED_AST_MODEL_ID,
-            ast_revision=_PINNED_AST_REVISION,
-            gpu_lock=gpu_lock,
-        )
-        av_engine.load()
-        av_engine.warmup(iterations=5)
-        self._av_engine = av_engine
+        # 1. Move snapshotted CPU models to CUDA T4 and warm up kernels (1 iter).
+        av_engine = self._av_engine
+        av_engine.set_gpu_lock(gpu_lock)
+        av_engine.activate_cuda(warmup_iterations=1)
 
         # 2. Construct HybridTranscriptEngine (Whisper on CUDA, ONNX INT8 classifiers on CPU).
         transcript_engine = HybridTranscriptEngine(

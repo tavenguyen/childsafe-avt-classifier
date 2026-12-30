@@ -8,6 +8,7 @@ from typing import Any
 
 from childsafe_api.core.config import Settings
 from childsafe_api.core.errors import (
+    AppError,
     DemoOnlyRestrictedError,
     InvalidVideoError,
     UnsupportedLivestreamError,
@@ -200,6 +201,13 @@ class AVOrchestrator:
     ) -> AVInferResponse:
         """Run causal Audio-Visual moderation for a single quantized window."""
         t0 = time.perf_counter()
+
+        if not self._av_engine.is_ready:
+            raise AppError(
+                "Audio-visual inference engine is still warming up",
+                error_code="SERVICE_WARMING_UP",
+                status_code=503,
+            )
 
         if (
             predecoded_av is None
