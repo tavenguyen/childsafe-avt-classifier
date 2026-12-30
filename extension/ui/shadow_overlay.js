@@ -79,6 +79,24 @@
     return el;
   }
 
+  function computeSpinDurationSec(opts) {
+    const { phase, latencyMs, remainingSec, totalSec, overtime } =
+      opts && typeof opts === "object" ? opts : {};
+    let dur = 0.9;
+    if (overtime === true || phase === "reconnecting") {
+      dur = 1.8;
+    } else if (Number.isFinite(latencyMs) && latencyMs >= 0) {
+      const clampedMs = Math.max(150, Math.min(1500, latencyMs));
+      const t = (clampedMs - 150) / (1500 - 150);
+      dur = 0.6 + t * (1.8 - 0.6);
+    } else if (Number.isFinite(totalSec) && totalSec > 0 && Number.isFinite(remainingSec)) {
+      const progress = Math.max(0, Math.min(1, 1 - remainingSec / totalSec));
+      dur = 1.6 - progress * (1.6 - 0.7);
+    }
+    const clamped = Math.max(0.6, Math.min(2.0, dur));
+    return Math.round(clamped * 100) / 100;
+  }
+
   function buildProgressRing() {
     const wrap = createEl("div", "cs-ring-wrap");
     wrap.setAttribute("aria-hidden", "true");
@@ -245,7 +263,7 @@
       }
 
       .cs-ring-svg.cs-ring-spinning {
-        animation: cs-spin 0.9s linear infinite;
+        animation: cs-spin var(--cs-spin-duration, 0.9s) linear infinite;
       }
 
       .cs-ring-progress {
@@ -270,14 +288,9 @@
         to { transform: rotate(360deg); }
       }
 
-      @keyframes cs-pulse {
-        0%, 100% { opacity: 1; }
-        50% { opacity: 0.4; }
-      }
-
       @media (prefers-reduced-motion: reduce) {
         .cs-ring-svg.cs-ring-spinning {
-          animation: cs-pulse 1.6s ease-in-out infinite;
+          animation: cs-spin var(--cs-spin-duration, 0.9s) linear infinite;
         }
         .cs-ring-progress {
           transition: none;
@@ -525,6 +538,9 @@
       this._countdownRemainingSec = 0;
       this._countdownActive = false;
       this._countdownOvertime = false;
+      this._curtainPhase = null;
+      this._curtainLatencyMs = null;
+      this._lastSpinDurationSec = null;
 
       this._blockEl = null;
       this._blockTitleEl = null;
@@ -650,6 +666,26 @@
         };
       }
 
+      if (opts) {
+        if (opts.phase !== undefined) {
+          this._curtainPhase = opts.phase ? String(opts.phase) : null;
+        } else if (opts.key) {
+          this._curtainPhase = String(opts.key);
+        } else {
+          this._curtainPhase = null;
+        }
+        if (typeof opts.latencyMs === "number" && Number.isFinite(opts.latencyMs) && opts.latencyMs >= 0) {
+          this._curtainLatencyMs = opts.latencyMs;
+        } else if (!shouldKeepCountdown) {
+          this._curtainLatencyMs = null;
+        }
+      } else {
+        this._curtainPhase = typeof keyOrMsg === "string" && keyOrMsg ? keyOrMsg : null;
+        if (!shouldKeepCountdown) {
+          this._curtainLatencyMs = null;
+        }
+      }
+
       this._noticePayload.onRetry = null;
       this._mode = "safe_curtain";
       this.attach();
@@ -711,10 +747,32 @@
       this._renderCountdown();
     }
 
+    computeSpinDurationSec(opts) {
+      return computeSpinDurationSec(opts);
+    }
+
+    _updateSpinDuration() {
+      if (!this._curtainRingSvgEl) return;
+      const dur = computeSpinDurationSec({
+        phase: this._curtainPhase,
+        latencyMs: this._curtainLatencyMs,
+        remainingSec: this._countdownActive ? this._countdownRemainingSec : undefined,
+        totalSec: this._countdownActive ? this._countdownTotalSec : undefined,
+        overtime: this._countdownOvertime
+      });
+      if (dur === this._lastSpinDurationSec) return;
+      if (this._curtainRingSvgEl.style && typeof this._curtainRingSvgEl.style.setProperty === "function") {
+        this._curtainRingSvgEl.style.setProperty("--cs-spin-duration", `${dur.toFixed(2)}s`);
+        this._lastSpinDurationSec = dur;
+      }
+    }
+
     _renderCountdown() {
       if (!this._curtainRingSvgEl || !this._curtainRingArcEl || !this._curtainRingLabelEl) {
         return;
       }
+
+      this._updateSpinDuration();
 
       if (!this._countdownActive) {
         this._curtainRingSvgEl.classList.add("cs-ring-spinning");
@@ -751,6 +809,8 @@
 
     showNotice(options) {
       this.stopCurtainCountdown();
+      this._curtainPhase = null;
+      this._curtainLatencyMs = null;
       const opts =
         options && typeof options === "object"
           ? options
@@ -791,6 +851,8 @@
 
     showHardBlock(options) {
       this.stopCurtainCountdown();
+      this._curtainPhase = null;
+      this._curtainLatencyMs = null;
       const opts =
         typeof options === "string"
           ? { reason: options }
@@ -820,6 +882,9 @@
         resumeVideo !== undefined ? Boolean(resumeVideo) : prevMode === "safe_curtain";
       this._noticePayload.onRetry = null;
       this._mode = "idle";
+      this._curtainPhase = null;
+      this._curtainLatencyMs = null;
+      this._lastSpinDurationSec = null;
       this._render();
       this._unbindDocMediaGuards();
       if (prevMode === "safe_curtain" || prevMode === "notice") {
@@ -841,6 +906,17 @@
 
     updateDemoHud(data) {
       this._demoHudData = data && typeof data === "object" ? data : null;
+      if (this._mode === "safe_curtain") {
+        if (
+          this._demoHudData &&
+          typeof this._demoHudData.latency_ms === "number" &&
+          Number.isFinite(this._demoHudData.latency_ms) &&
+          this._demoHudData.latency_ms >= 0
+        ) {
+          this._curtainLatencyMs = this._demoHudData.latency_ms;
+        }
+        this._updateSpinDuration();
+      }
       if (this._demoHudEnabled) {
         this.attach();
       }
@@ -865,6 +941,9 @@
       }
       this._noticePayload.onRetry = null;
       this._els = {};
+      this._curtainPhase = null;
+      this._curtainLatencyMs = null;
+      this._lastSpinDurationSec = null;
       this._host = null;
       this._shadow = null;
       this._container = null;
@@ -954,6 +1033,7 @@
       this._curtainRingSvgEl = ring.svg;
       this._curtainRingArcEl = ring.arc;
       this._curtainRingLabelEl = ring.label;
+      this._lastSpinDurationSec = null;
       this._curtainNoticeIconEl = noticeIcon;
       this._curtainTitleEl = curtainTitle;
       this._curtainSubEl = curtainSub;

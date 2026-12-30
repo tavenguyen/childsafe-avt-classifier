@@ -371,6 +371,12 @@ test("shadow_overlay.js: SVG progress ring counts down 12s -> 1s -> 'Sắp sẵn
 
   const styleEl = findAll(playerContainer, (n) => n.tagName === "STYLE")[0];
   assert.ok(styleEl && styleEl.textContent.includes("prefers-reduced-motion: reduce"));
+  assert.ok(!styleEl.textContent.includes("cs-pulse"), "shadow_overlay.js CSS must not contain cs-pulse");
+  const reducedBlock = styleEl.textContent.slice(styleEl.textContent.indexOf("prefers-reduced-motion: reduce"));
+  assert.ok(
+    reducedBlock.includes("cs-spin var(--cs-spin-duration"),
+    "shadow_overlay.js reduced-motion block must keep cs-spin with --cs-spin-duration"
+  );
 
   const labelEl = findAll(playerContainer, (n) => n.classList?.contains("cs-ring-label"))[0];
   const subEl = findAll(playerContainer, (n) => n.classList?.contains("cs-subtitle"))[0];
@@ -477,6 +483,12 @@ test("player_curtain.js: SVG progress ring counts down 12s -> 1s -> 'Sắp sẵn
 
   const styleEl = findAll(documentElement, (n) => n.tagName === "STYLE")[0];
   assert.ok(styleEl && styleEl.textContent.includes("prefers-reduced-motion: reduce"));
+  assert.ok(!styleEl.textContent.includes("cs-pc-pulse"), "player_curtain.js CSS must not contain cs-pc-pulse");
+  const reducedBlock = styleEl.textContent.slice(styleEl.textContent.indexOf("prefers-reduced-motion: reduce"));
+  assert.ok(
+    reducedBlock.includes("cs-pc-spin var(--cs-pc-spin-duration"),
+    "player_curtain.js reduced-motion block must keep cs-pc-spin with --cs-pc-spin-duration"
+  );
 
   const ringWrap = findAll(documentElement, (n) => n.getAttribute?.("data-childsafe-ring") === "1")[0];
   const labelEl = findAll(ringWrap, (n) => n.tagName === "SPAN")[0];
@@ -525,6 +537,129 @@ test("player_curtain.js: showPlayerCurtain() without estimatedWaitSec preserves 
   assert.equal(subEl.textContent, "Nội dung đã bị chặn");
   const svgs = findAll(documentElement, (n) => n.namespaceURI === SVG_NS && n.tagName === "svg");
   assert.equal(svgs.length, 0);
+
+  curtain.hidePlayerCurtain();
+});
+
+test("dynamic spin duration: latency, countdown progress, overtime, and reconnecting", () => {
+  const { overlay } = loadShadowOverlay();
+  const { curtain } = loadPlayerCurtain();
+
+  for (const [label, fn] of [
+    ["shadow_overlay", (o) => overlay.computeSpinDurationSec(o)],
+    ["player_curtain", (o) => curtain.computeSpinDurationSec(o)],
+  ]) {
+    assert.equal(fn({}), 0.9, `${label}: default should be 0.9`);
+    assert.equal(fn({ latencyMs: 100 }), 0.6, `${label}: low latency clamps to 0.6`);
+    assert.equal(fn({ latencyMs: 150 }), 0.6, `${label}: 150ms -> 0.6`);
+    assert.equal(fn({ latencyMs: 825 }), 1.2, `${label}: midpoint 825ms -> 1.2`);
+    assert.equal(fn({ latencyMs: 1500 }), 1.8, `${label}: 1500ms -> 1.8`);
+    assert.equal(fn({ latencyMs: 1600 }), 1.8, `${label}: high latency clamps to 1.8`);
+    assert.equal(fn({ latencyMs: 99999 }), 1.8, `${label}: extreme latency clamps to 1.8`);
+    assert.equal(fn({ remainingSec: 12, totalSec: 12 }), 1.6, `${label}: start of countdown -> 1.6`);
+    assert.equal(fn({ remainingSec: 6, totalSec: 12 }), 1.15, `${label}: half countdown -> 1.15`);
+    assert.equal(fn({ remainingSec: 0, totalSec: 12 }), 0.7, `${label}: end of countdown -> 0.7`);
+    assert.equal(fn({ overtime: true, latencyMs: 100 }), 1.8, `${label}: overtime -> 1.8`);
+    assert.equal(fn({ phase: "reconnecting", latencyMs: 100 }), 1.8, `${label}: reconnecting -> 1.8`);
+    assert.equal(fn(), 0.9, `${label}: omitted opts -> 0.9`);
+    assert.equal(fn(null), 0.9, `${label}: null opts -> 0.9`);
+    assert.equal(fn({ latencyMs: NaN }), 0.9, `${label}: NaN latency -> 0.9`);
+    assert.equal(fn({ latencyMs: Infinity }), 0.9, `${label}: Infinity latency -> 0.9`);
+    assert.equal(fn({ latencyMs: -Infinity }), 0.9, `${label}: -Infinity latency -> 0.9`);
+    assert.equal(fn({ latencyMs: -10 }), 0.9, `${label}: negative latency -> 0.9`);
+    assert.equal(fn({ totalSec: -5, remainingSec: 2 }), 0.9, `${label}: negative totalSec -> 0.9`);
+    assert.equal(fn({ totalSec: "12", remainingSec: 6 }), 0.9, `${label}: string totalSec -> 0.9`);
+    assert.equal(fn({ totalSec: 12, remainingSec: NaN }), 0.9, `${label}: NaN remainingSec -> 0.9`);
+    assert.equal(fn({ totalSec: 12, remainingSec: Infinity }), 0.9, `${label}: Infinity remainingSec -> 0.9`);
+    assert.equal(fn({ totalSec: 12, remainingSec: -Infinity }), 0.9, `${label}: -Infinity remainingSec -> 0.9`);
+    assert.equal(fn({ totalSec: 12, remainingSec: -2 }), 0.7, `${label}: negative remainingSec clamps progress to 1 -> 0.7`);
+    assert.equal(fn({ totalSec: Infinity, remainingSec: 5 }), 0.9, `${label}: Infinity totalSec -> 0.9`);
+  }
+});
+
+test("shadow_overlay.js: updates --cs-spin-duration on countdown ticks and updateDemoHud latency_ms", () => {
+  const { overlay, timers, playerContainer } = loadShadowOverlay();
+
+  // Waking up countdown: starts at 1.60s and speeds up as remainingSec decreases
+  overlay.showSafeCurtain({ key: "waking", phase: "waking_up", estimatedWaitSec: 12 });
+  const svg = findAll(playerContainer, (n) => n.namespaceURI === SVG_NS && n.tagName === "svg")[0];
+  assert.equal(svg.style.getPropertyValue("--cs-spin-duration"), "1.60s");
+
+  timers.tick(); // 11s
+  timers.tick(); // 10s
+  const midDur = Number.parseFloat(svg.style.getPropertyValue("--cs-spin-duration"));
+  assert.ok(midDur < 1.6 && midDur > 0.7, `expected speeding up duration, got ${midDur}`);
+
+  for (let i = 0; i < 9; i++) timers.tick(); // 1s
+  const nearEndDur = Number.parseFloat(svg.style.getPropertyValue("--cs-spin-duration"));
+  assert.ok(nearEndDur < midDur && nearEndDur >= 0.7, `expected faster near end, got ${nearEndDur}`);
+
+  timers.tick(); // 0s -> overtime
+  assert.equal(svg.style.getPropertyValue("--cs-spin-duration"), "1.80s");
+
+  // Reconnecting phase -> 1.80s
+  overlay.showSafeCurtain({ key: "reconnecting", phase: "reconnecting" });
+  assert.equal(svg.style.getPropertyValue("--cs-spin-duration"), "1.80s");
+
+  // Checking phase + live HUD latency_ms updates
+  overlay.showSafeCurtain({ key: "checking", phase: "steady_state" });
+  assert.equal(svg.style.getPropertyValue("--cs-spin-duration"), "0.90s");
+
+  overlay.updateDemoHud({ latency_ms: 100 });
+  assert.equal(svg.style.getPropertyValue("--cs-spin-duration"), "0.60s");
+
+  // Invalid HUD payloads must not overwrite valid duration
+  overlay.updateDemoHud(null);
+  assert.equal(svg.style.getPropertyValue("--cs-spin-duration"), "0.60s");
+  for (const bad of [null, NaN, -10, Infinity]) {
+    overlay.updateDemoHud({ latency_ms: bad });
+    assert.equal(svg.style.getPropertyValue("--cs-spin-duration"), "0.60s");
+  }
+
+  overlay.updateDemoHud({ latency_ms: 1600 });
+  assert.equal(svg.style.getPropertyValue("--cs-spin-duration"), "1.80s");
+
+  // Transition checking (with stale latency_ms) -> waking_up (no latencyMs) clears stale latency and uses countdown
+  overlay.updateDemoHud({ latency_ms: 100 });
+  assert.equal(svg.style.getPropertyValue("--cs-spin-duration"), "0.60s");
+  overlay.showSafeCurtain({ key: "waking", phase: "waking_up", estimatedWaitSec: 12 });
+  assert.equal(svg.style.getPropertyValue("--cs-spin-duration"), "1.60s");
+
+  // hide() and destroy() reset spin state cleanly
+  overlay.hide();
+  assert.equal(overlay._curtainPhase, null);
+  assert.equal(overlay._curtainLatencyMs, null);
+  assert.equal(overlay._lastSpinDurationSec, null);
+
+  overlay.showSafeCurtain({ key: "checking", latencyMs: 100 });
+  assert.equal(svg.style.getPropertyValue("--cs-spin-duration"), "0.60s");
+  overlay.destroy();
+  assert.equal(overlay._curtainPhase, null);
+  assert.equal(overlay._curtainLatencyMs, null);
+  assert.equal(overlay._lastSpinDurationSec, null);
+});
+
+test("player_curtain.js: updates --cs-pc-spin-duration during countdown and respects latencyMs/phase", () => {
+  const { curtain, timers, documentElement } = loadPlayerCurtain();
+  const targetVideo = createMockNode("video");
+
+  curtain.showPlayerCurtain(targetVideo, { estimatedWaitSec: 10 });
+  const svg = findAll(documentElement, (n) => n.namespaceURI === SVG_NS && n.tagName === "svg")[0];
+  assert.equal(svg.style.getPropertyValue("--cs-pc-spin-duration"), "1.60s");
+
+  for (let i = 0; i < 5; i++) timers.tick();
+  assert.equal(svg.style.getPropertyValue("--cs-pc-spin-duration"), "1.15s");
+
+  for (let i = 0; i < 5; i++) timers.tick();
+  assert.equal(svg.style.getPropertyValue("--cs-pc-spin-duration"), "1.80s");
+
+  curtain.showPlayerCurtain(targetVideo, { estimatedWaitSec: 10, latencyMs: 100 });
+  const svg2 = findAll(documentElement, (n) => n.namespaceURI === SVG_NS && n.tagName === "svg")[0];
+  assert.equal(svg2.style.getPropertyValue("--cs-pc-spin-duration"), "0.60s");
+
+  curtain.showPlayerCurtain(targetVideo, { estimatedWaitSec: 10, phase: "reconnecting", latencyMs: 100 });
+  const svg3 = findAll(documentElement, (n) => n.namespaceURI === SVG_NS && n.tagName === "svg")[0];
+  assert.equal(svg3.style.getPropertyValue("--cs-pc-spin-duration"), "1.80s");
 
   curtain.hidePlayerCurtain();
 });

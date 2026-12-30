@@ -154,12 +154,29 @@
 
     // Fail-Closed Safe Curtain (waking_up 35 s, cold_start 8 s, steady_state 3 s).
     const key = state.phase === "waking_up" ? "waking" : "checking";
+    const latencyMs =
+      typeof state.latency_ms === "number" &&
+      Number.isFinite(state.latency_ms) &&
+      state.latency_ms >= 0
+        ? state.latency_ms
+        : undefined;
     if (state.phase === "waking_up") {
-      safeCall(overlay, "showSafeCurtain", {
+      const payload = {
         key,
+        phase: state.phase,
         subtitle: state.message || undefined,
         estimatedWaitSec: 20,
-      });
+      };
+      if (latencyMs !== undefined) payload.latencyMs = latencyMs;
+      safeCall(overlay, "showSafeCurtain", payload);
+    } else if (state.phase || latencyMs !== undefined) {
+      const payload = {
+        key,
+        phase: state.phase || undefined,
+        subtitle: state.message || undefined,
+      };
+      if (latencyMs !== undefined) payload.latencyMs = latencyMs;
+      safeCall(overlay, "showSafeCurtain", payload);
     } else {
       safeCall(overlay, "showSafeCurtain", key, state.message || undefined);
     }

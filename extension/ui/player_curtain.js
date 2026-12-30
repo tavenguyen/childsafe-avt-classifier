@@ -41,6 +41,43 @@
   let countdownRemainingSec = 0;
   let countdownActive = false;
   let countdownOvertime = false;
+  let activePhase = null;
+  let activeLatencyMs = null;
+  let lastSpinDurationSec = null;
+
+  function computeSpinDurationSec(opts) {
+    const { phase, latencyMs, remainingSec, totalSec, overtime } =
+      opts && typeof opts === "object" ? opts : {};
+    let dur = 0.9;
+    if (overtime === true || phase === "reconnecting") {
+      dur = 1.8;
+    } else if (Number.isFinite(latencyMs) && latencyMs >= 0) {
+      const clampedMs = Math.max(150, Math.min(1500, latencyMs));
+      const t = (clampedMs - 150) / (1500 - 150);
+      dur = 0.6 + t * (1.8 - 0.6);
+    } else if (Number.isFinite(totalSec) && totalSec > 0 && Number.isFinite(remainingSec)) {
+      const progress = Math.max(0, Math.min(1, 1 - remainingSec / totalSec));
+      dur = 1.6 - progress * (1.6 - 0.7);
+    }
+    const clamped = Math.max(0.6, Math.min(2.0, dur));
+    return Math.round(clamped * 100) / 100;
+  }
+
+  function updateSpinDuration() {
+    if (!activeRingSvg) return;
+    const dur = computeSpinDurationSec({
+      phase: activePhase,
+      latencyMs: activeLatencyMs,
+      remainingSec: countdownActive ? countdownRemainingSec : undefined,
+      totalSec: countdownActive ? countdownTotalSec : undefined,
+      overtime: countdownOvertime,
+    });
+    if (dur === lastSpinDurationSec) return;
+    if (activeRingSvg.style && typeof activeRingSvg.style.setProperty === "function") {
+      activeRingSvg.style.setProperty("--cs-pc-spin-duration", `${dur.toFixed(2)}s`);
+      lastSpinDurationSec = dur;
+    }
+  }
 
   function createSvgEl(tag, attrs) {
     const el = document.createElementNS(SVG_NS, tag);
@@ -65,7 +102,7 @@
         display: block;
       }
       .cs-pc-ring-svg.cs-pc-ring-spinning {
-        animation: cs-pc-spin 0.9s linear infinite;
+        animation: cs-pc-spin var(--cs-pc-spin-duration, 0.9s) linear infinite;
       }
       .cs-pc-ring-progress {
         transition: stroke-dashoffset 0.9s linear;
@@ -73,13 +110,9 @@
       @keyframes cs-pc-spin {
         to { transform: rotate(360deg); }
       }
-      @keyframes cs-pc-pulse {
-        0%, 100% { opacity: 1; }
-        50% { opacity: 0.4; }
-      }
       @media (prefers-reduced-motion: reduce) {
         .cs-pc-ring-svg.cs-pc-ring-spinning {
-          animation: cs-pc-pulse 1.6s ease-in-out infinite;
+          animation: cs-pc-spin var(--cs-pc-spin-duration, 0.9s) linear infinite;
         }
         .cs-pc-ring-progress {
           transition: none;
@@ -182,6 +215,8 @@
 
   function renderCountdown() {
     if (!activeRingSvg || !activeRingArc || !activeRingLabel) return;
+
+    updateSpinDuration();
 
     if (!countdownActive) {
       setSvgClass(activeRingSvg, true);
@@ -724,6 +759,9 @@
     activeNoticeText = DEFAULT_NOTICE_TEXT;
     activeShadowRoot = null;
     activeRingStyleInjected = false;
+    activePhase = null;
+    activeLatencyMs = null;
+    lastSpinDurationSec = null;
   }
 
   function isCurtainActive() {
@@ -849,6 +887,12 @@
     activeNoticeText = noticeText;
     activeShadowRoot = shadow;
     activeRingStyleInjected = false;
+    activePhase = opts.phase ? String(opts.phase) : null;
+    activeLatencyMs =
+      typeof opts.latencyMs === "number" && Number.isFinite(opts.latencyMs) && opts.latencyMs >= 0
+        ? opts.latencyMs
+        : null;
+    lastSpinDurationSec = null;
     if (opts.estimatedWaitSec !== undefined && opts.estimatedWaitSec !== null) {
       startCountdown(opts.estimatedWaitSec);
     }
@@ -960,6 +1004,8 @@
               hostname: msg.hostname,
               pauseAll: msg.pauseAll !== false,
               estimatedWaitSec: msg.estimatedWaitSec,
+              phase: msg.phase,
+              latencyMs: msg.latencyMs,
             })
           : false;
         if (typeof sendResponse === "function") {
@@ -979,5 +1025,6 @@
     silenceAllPageMedia,
     startCountdown,
     stopCountdown,
+    computeSpinDurationSec,
   };
 })();
