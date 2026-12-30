@@ -168,6 +168,20 @@
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
       }
 
+      :host([data-cs-layout="compact"]) {
+        inset: auto !important;
+        top: 12px !important;
+        right: 12px !important;
+        bottom: auto !important;
+        left: auto !important;
+        width: auto !important;
+        height: auto !important;
+      }
+
+      :host([data-cs-layout="hidden"]) {
+        display: none !important;
+      }
+
       *, *::before, *::after {
         box-sizing: border-box;
       }
@@ -420,6 +434,12 @@
         text-align: left;
         pointer-events: none;
         box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+      }
+
+      .cs-hud-compact {
+        position: static;
+        top: auto;
+        right: auto;
       }
 
       .cs-hud-title {
@@ -981,17 +1001,61 @@
       this._healing = true;
       try {
         const s = this._host.style;
-        s.setProperty("display", "block", "important");
-        s.setProperty("visibility", "visible", "important");
-        s.setProperty("opacity", "1", "important");
-        s.setProperty("position", "absolute", "important");
-        s.setProperty("inset", "0", "important");
-        s.setProperty("width", "100%", "important");
-        s.setProperty("height", "100%", "important");
-        s.setProperty("z-index", "2147483640", "important");
-        s.setProperty("pointer-events", "none", "important");
-        s.setProperty("transform", "none", "important");
-        s.setProperty("clip-path", "none", "important");
+        const removeProp = (prop) => {
+          if (typeof s.removeProperty === "function") {
+            s.removeProperty(prop);
+          }
+        };
+
+        const setLayoutAttr = (layout) => {
+          if (typeof this._host.setAttribute !== "function") return;
+          const current =
+            typeof this._host.getAttribute === "function"
+              ? this._host.getAttribute("data-cs-layout")
+              : null;
+          if (current !== layout) {
+            this._host.setAttribute("data-cs-layout", layout);
+          }
+        };
+
+        if (this.isBlocking()) {
+          setLayoutAttr("full");
+          removeProp("top");
+          removeProp("right");
+          removeProp("bottom");
+          removeProp("left");
+          s.setProperty("display", "block", "important");
+          s.setProperty("visibility", "visible", "important");
+          s.setProperty("opacity", "1", "important");
+          s.setProperty("position", "absolute", "important");
+          s.setProperty("inset", "0", "important");
+          s.setProperty("width", "100%", "important");
+          s.setProperty("height", "100%", "important");
+          s.setProperty("z-index", "2147483640", "important");
+          s.setProperty("pointer-events", "none", "important");
+          s.setProperty("transform", "none", "important");
+          s.setProperty("clip-path", "none", "important");
+        } else if (this._demoHudEnabled) {
+          setLayoutAttr("compact");
+          s.setProperty("display", "block", "important");
+          s.setProperty("visibility", "visible", "important");
+          s.setProperty("opacity", "1", "important");
+          s.setProperty("position", "absolute", "important");
+          s.setProperty("inset", "auto", "important");
+          s.setProperty("top", "12px", "important");
+          s.setProperty("right", "12px", "important");
+          s.setProperty("bottom", "auto", "important");
+          s.setProperty("left", "auto", "important");
+          s.setProperty("width", "auto", "important");
+          s.setProperty("height", "auto", "important");
+          s.setProperty("z-index", "2147483640", "important");
+          s.setProperty("pointer-events", "none", "important");
+          s.setProperty("transform", "none", "important");
+          s.setProperty("clip-path", "none", "important");
+        } else {
+          setLayoutAttr("hidden");
+          s.setProperty("display", "none", "important");
+        }
       } finally {
         this._healing = false;
       }
@@ -999,6 +1063,8 @@
 
     _render() {
       if (!this._shadow) return;
+
+      this._enforceHostVisibility();
 
       const isCurtain = this._mode === "safe_curtain";
       const isNotice = this._mode === "notice";
@@ -1080,6 +1146,7 @@
 
       const shouldShow = this._demoHudEnabled && this._demoHudData !== null;
       this._hudEl.classList.toggle("cs-hidden", !shouldShow);
+      this._hudEl.classList.toggle("cs-hud-compact", !this.isBlocking() && this._demoHudEnabled);
       if (!shouldShow) return;
 
       const d = this._demoHudData;
@@ -1353,7 +1420,7 @@
         this._hostAttrObserver = new MutationObserver(this._onMutations);
         this._hostAttrObserver.observe(this._host, {
           attributes: true,
-          attributeFilter: ["style", "class", "hidden"]
+          attributeFilter: ["style", "class", "hidden", "data-cs-layout"]
         });
       }
     }
@@ -1380,17 +1447,27 @@
       let tampered = false;
       if (this._host) {
         const cs = window.getComputedStyle(this._host);
+        const isBlocking = this.isBlocking();
+        const expectedLayout = isBlocking
+          ? "full"
+          : this._demoHudEnabled
+            ? "compact"
+            : "hidden";
+        const actualLayout =
+          typeof this._host.getAttribute === "function"
+            ? this._host.getAttribute("data-cs-layout")
+            : null;
         const containerLargeEnough =
           container.offsetWidth >= 100 && container.offsetHeight >= 100;
         const rect = this._host.getBoundingClientRect();
         if (
           this._host.hidden ||
+          actualLayout !== expectedLayout ||
           cs.display === "none" ||
           cs.visibility === "hidden" ||
           Number(cs.opacity) === 0 ||
           (containerLargeEnough &&
-            (rect.width < 100 ||
-              rect.height < 100 ||
+            ((isBlocking && (rect.width < 100 || rect.height < 100)) ||
               !(Number(cs.zIndex) >= 2147483640)))
         ) {
           tampered = true;

@@ -1880,3 +1880,20 @@ test("[REGRESSION] attachVideoGuard does not re-blur when VIDEO_PENDING_FAILSAFE
   );
   assert.equal(videoEl.classList.contains(mg.PENDING_BLUR_CLASS), false);
 });
+
+test("isAllowedMediaFeedUrl excludes youtube.com subdomains while allowing reddit.com", () => {
+  const mg = loadMediaGuard();
+  const opts = { protocol: "https:", hash: "", doc: null, win: null };
+
+  assert.equal(mg.isAllowedMediaFeedUrl("www.youtube.com", "/watch", opts), false);
+  assert.equal(mg.isAllowedMediaFeedUrl("m.youtube.com", "/watch", opts), false);
+  assert.equal(mg.isAllowedMediaFeedUrl("youtube.com", "/watch", opts), false);
+  assert.equal(mg.isAllowedMediaFeedUrl("WWW.YOUTUBE.COM.", "/watch", opts), false);
+  assert.equal(mg.isAllowedMediaFeedUrl("YouTube.com.", "/watch", opts), false);
+  assert.equal(mg.isAllowedMediaFeedUrl("notyoutube.com", "/feed", opts), true);
+  assert.equal(mg.isAllowedMediaFeedUrl("youtube.com.example.com", "/feed", opts), true);
+  assert.equal(mg.isAllowedMediaFeedUrl("reddit.com", "/r/pics", opts), true);
+  assert.equal(mg.isAllowedMediaFeedUrl("www.reddit.com", "/r/pics", opts), true);
+  assert.equal(mg.isAllowedMediaFeedUrl("facebook.com", "/feed", opts), true);
+  assert.equal(mg.isAllowedMediaFeedUrl("x.com", "/home", opts), true);
+});

@@ -199,6 +199,9 @@
 
     const hostname = normalizeHostname(rawHostname);
     if (!hostname) return false;
+    if (hostname === "youtube.com" || hostname.endsWith(".youtube.com")) {
+      return false;
+    }
     if (isPrivateOrLocalHost(hostname)) return false;
     if (isHostInSet(hostname, PRIVATE_MEDIA_HOST_DENYLIST)) return false;
 
