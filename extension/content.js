@@ -135,7 +135,15 @@
 
     // Fail-Closed Safe Curtain (waking_up 35 s, cold_start 8 s, steady_state 3 s).
     const key = state.phase === "waking_up" ? "waking" : "checking";
-    safeCall(overlay, "showSafeCurtain", key, state.message || undefined);
+    if (state.phase === "waking_up") {
+      safeCall(overlay, "showSafeCurtain", {
+        key,
+        subtitle: state.message || undefined,
+        estimatedWaitSec: 12,
+      });
+    } else {
+      safeCall(overlay, "showSafeCurtain", key, state.message || undefined);
+    }
   }
 
   function handleAction(event) {

@@ -955,6 +955,7 @@
               reason: msg.reason,
               hostname: msg.hostname,
               pauseAll: msg.pauseAll !== false,
+              estimatedWaitSec: msg.estimatedWaitSec,
             })
           : false;
         if (typeof sendResponse === "function") {
