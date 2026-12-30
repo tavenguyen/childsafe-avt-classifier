@@ -211,7 +211,7 @@
     }
     activeRingLabel.textContent = `${countdownRemainingSec}s`;
     if (activeTextEl) {
-      activeTextEl.textContent = `Đang đánh thức AI... ước tính còn ~${countdownRemainingSec}s`;
+      activeTextEl.textContent = "Đang kiểm tra an toàn";
     }
   }
 

@@ -360,7 +360,7 @@ test("security: zero innerHTML, outerHTML, or insertAdjacentHTML in both curtain
 test("shadow_overlay.js: SVG progress ring counts down 12s -> 1s -> 'Sắp sẵn sàng...' without negative ticks", () => {
   const { overlay, timers, createdSvgCalls, playerContainer } = loadShadowOverlay();
 
-  overlay.showSafeCurtain({ title: "Đang đánh thức...", estimatedWaitSec: 12 });
+  overlay.showSafeCurtain({ key: "waking", estimatedWaitSec: 12 });
 
   const svgs = findAll(playerContainer, (n) => n.namespaceURI === SVG_NS && n.tagName === "svg");
   const circles = findAll(playerContainer, (n) => n.namespaceURI === SVG_NS && n.tagName === "circle");
@@ -377,7 +377,8 @@ test("shadow_overlay.js: SVG progress ring counts down 12s -> 1s -> 'Sắp sẵn
   const arcEl = circles[1];
 
   assert.equal(labelEl.textContent, "12s");
-  assert.equal(subEl.textContent, "Đang đánh thức AI... ước tính còn ~12s");
+  assert.equal(subEl.textContent, "");
+  assert.equal(subEl.classList.contains("cs-hidden"), true);
   assert.equal(svgs[0].classList.contains("cs-ring-spinning"), false);
   assert.equal(timers.activeCount(), 1);
 
@@ -385,8 +386,13 @@ test("shadow_overlay.js: SVG progress ring counts down 12s -> 1s -> 'Sắp sẵn
 
   for (let sec = 11; sec >= 1; sec--) {
     timers.tick();
+    // Repeated waking_up retries must NOT reset the running countdown back to 12s.
+    if (sec === 9) {
+      overlay.showSafeCurtain({ key: "waking", estimatedWaitSec: 12 });
+    }
     assert.equal(labelEl.textContent, `${sec}s`);
-    assert.equal(subEl.textContent, `Đang đánh thức AI... ước tính còn ~${sec}s`);
+    assert.equal(subEl.textContent, "");
+    assert.equal(subEl.classList.contains("cs-hidden"), true);
     offsets.push(Number(arcEl.getAttribute("stroke-dashoffset")));
   }
 
@@ -477,13 +483,13 @@ test("player_curtain.js: SVG progress ring counts down 12s -> 1s -> 'Sắp sẵn
   const subEl = findAll(documentElement, (n) => n.tagName === "P")[0];
 
   assert.equal(labelEl.textContent, "12s");
-  assert.equal(subEl.textContent, "Đang đánh thức AI... ước tính còn ~12s");
+  assert.equal(subEl.textContent, "Đang kiểm tra an toàn");
   assert.equal(timers.activeCount(), 1);
 
   for (let sec = 11; sec >= 1; sec--) {
     timers.tick();
     assert.equal(labelEl.textContent, `${sec}s`);
-    assert.equal(subEl.textContent, `Đang đánh thức AI... ước tính còn ~${sec}s`);
+    assert.equal(subEl.textContent, "Đang kiểm tra an toàn");
   }
 
   // Tick to 0 -> overtime state

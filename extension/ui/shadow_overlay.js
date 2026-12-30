@@ -26,7 +26,7 @@
       subtitle: "Hệ thống đang phân tích nội dung video trước khi phát."
     },
     waking: {
-      title: "Đang đánh thức máy chủ GPU...",
+      title: "Đang kiểm tra an toàn",
       subtitle: "Máy chủ đang khởi động lại, vui lòng chờ trong giây lát."
     },
     reconnecting: {
@@ -571,8 +571,6 @@
     }
 
     showSafeCurtain(messageOrKey, subtitleOverride) {
-      this.stopCurtainCountdown();
-
       const opts =
         messageOrKey && typeof messageOrKey === "object"
           ? messageOrKey
@@ -580,6 +578,14 @@
       const keyOrMsg = opts ? (opts.key || opts.title || "") : messageOrKey;
       const subOverride = opts ? opts.subtitle : subtitleOverride;
       const estimatedWaitSec = opts ? opts.estimatedWaitSec : undefined;
+      const shouldKeepCountdown =
+        this._mode === "safe_curtain" &&
+        this._countdownActive &&
+        estimatedWaitSec !== undefined &&
+        estimatedWaitSec !== null;
+      if (!shouldKeepCountdown) {
+        this.stopCurtainCountdown();
+      }
 
       const preset =
         typeof keyOrMsg === "string" && Object.prototype.hasOwnProperty.call(SAFE_MESSAGES, keyOrMsg)
@@ -617,7 +623,7 @@
       this._enforceVideoLock();
       this._render();
 
-      if (estimatedWaitSec !== undefined && estimatedWaitSec !== null) {
+      if (estimatedWaitSec !== undefined && estimatedWaitSec !== null && !shouldKeepCountdown) {
         this.startCurtainCountdown(estimatedWaitSec);
       }
     }
@@ -683,6 +689,7 @@
         this._curtainRingLabelEl.textContent = "";
         if (this._curtainSubEl && this._mode === "safe_curtain") {
           this._curtainSubEl.textContent = this._curtainPayload.subtitle;
+          this._curtainSubEl.classList.toggle("cs-hidden", !this._curtainPayload.subtitle);
         }
         return;
       }
@@ -691,8 +698,9 @@
         this._curtainRingSvgEl.classList.add("cs-ring-spinning");
         this._curtainRingArcEl.setAttribute("stroke-dashoffset", RING_INDETERMINATE_OFFSET.toFixed(2));
         this._curtainRingLabelEl.textContent = "...";
-        if (this._curtainSubEl) {
+        if (this._curtainSubEl && this._mode === "safe_curtain") {
           this._curtainSubEl.textContent = "Sắp sẵn sàng...";
+          this._curtainSubEl.classList.remove("cs-hidden");
         }
         return;
       }
@@ -702,8 +710,9 @@
       const offset = RING_CIRCUMFERENCE * progress;
       this._curtainRingArcEl.setAttribute("stroke-dashoffset", offset.toFixed(2));
       this._curtainRingLabelEl.textContent = `${this._countdownRemainingSec}s`;
-      if (this._curtainSubEl) {
-        this._curtainSubEl.textContent = `Đang đánh thức AI... ước tính còn ~${this._countdownRemainingSec}s`;
+      if (this._curtainSubEl && this._mode === "safe_curtain") {
+        this._curtainSubEl.textContent = "";
+        this._curtainSubEl.classList.add("cs-hidden");
       }
     }
 
@@ -1000,6 +1009,7 @@
         this._curtainActionsEl.classList.remove("cs-hidden");
         this._curtainTitleEl.textContent = this._noticePayload.title;
         this._curtainSubEl.textContent = this._noticePayload.subtitle;
+        this._curtainSubEl.classList.remove("cs-hidden");
         if (this._demoHudEnabled && this._noticePayload.code) {
           this._curtainBadgeEl.textContent = this._noticePayload.code;
           this._curtainBadgeEl.classList.remove("cs-hidden");

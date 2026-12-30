@@ -139,7 +139,7 @@
       safeCall(overlay, "showSafeCurtain", {
         key,
         subtitle: state.message || undefined,
-        estimatedWaitSec: 12,
+        estimatedWaitSec: 20,
       });
     } else {
       safeCall(overlay, "showSafeCurtain", key, state.message || undefined);
