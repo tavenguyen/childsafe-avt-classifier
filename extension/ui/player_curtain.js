@@ -9,6 +9,14 @@
     "ChildSafe đã tạm dừng và che video do phát hiện nội dung nhạy cảm (18+)";
   const HOME_BUTTON_TEXT = "Quay lại trang chủ";
 
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const RING_SIZE = 56;
+  const RING_CENTER = 28;
+  const RING_RADIUS = 24;
+  const RING_STROKE_WIDTH = 4;
+  const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
+  const RING_INDETERMINATE_OFFSET = RING_CIRCUMFERENCE * 0.72;
+
   let activeHost = null;
   let activeOverlay = null;
   let activeTargetEl = null;
@@ -18,6 +26,241 @@
   let activeListenersAttached = false;
   let activeMediaListenersAttached = false;
   let neutralizingInObserver = false;
+
+  let activeRingWrap = null;
+  let activeRingSvg = null;
+  let activeRingArc = null;
+  let activeRingLabel = null;
+  let activeTextEl = null;
+  let activeNoticeText = DEFAULT_NOTICE_TEXT;
+  let activeShadowRoot = null;
+  let activeRingStyleInjected = false;
+
+  let countdownTimer = null;
+  let countdownTotalSec = 0;
+  let countdownRemainingSec = 0;
+  let countdownActive = false;
+  let countdownOvertime = false;
+
+  function createSvgEl(tag, attrs) {
+    const el = document.createElementNS(SVG_NS, tag);
+    if (attrs && typeof el.setAttribute === "function") {
+      for (const [key, val] of Object.entries(attrs)) {
+        el.setAttribute(key, String(val));
+      }
+    }
+    return el;
+  }
+
+  function injectRingStyles(root) {
+    if (!root || activeRingStyleInjected || typeof document === "undefined") return;
+    if (typeof document.createElement !== "function" || typeof root.appendChild !== "function") {
+      return;
+    }
+    const style = document.createElement("style");
+    style.textContent = `
+      .cs-pc-ring-svg {
+        width: 56px;
+        height: 56px;
+        display: block;
+      }
+      .cs-pc-ring-svg.cs-pc-ring-spinning {
+        animation: cs-pc-spin 0.9s linear infinite;
+      }
+      .cs-pc-ring-progress {
+        transition: stroke-dashoffset 0.9s linear;
+      }
+      @keyframes cs-pc-spin {
+        to { transform: rotate(360deg); }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .cs-pc-ring-svg.cs-pc-ring-spinning {
+          animation: none;
+        }
+        .cs-pc-ring-progress {
+          transition: none;
+        }
+      }
+    `;
+    root.appendChild(style);
+    activeRingStyleInjected = true;
+  }
+
+  function setSvgClass(svg, spinning) {
+    if (!svg) return;
+    const cls = spinning ? "cs-pc-ring-svg cs-pc-ring-spinning" : "cs-pc-ring-svg";
+    if (typeof svg.setAttribute === "function") {
+      svg.setAttribute("class", cls);
+    }
+  }
+
+  function ensureProgressRing() {
+    if (activeRingWrap) return activeRingWrap;
+    if (!activeOverlay || typeof document === "undefined" || typeof document.createElementNS !== "function") {
+      return null;
+    }
+    injectRingStyles(activeShadowRoot || activeOverlay);
+
+    const wrap = document.createElement("div");
+    wrap.style.position = "relative";
+    wrap.style.width = `${RING_SIZE}px`;
+    wrap.style.height = `${RING_SIZE}px`;
+    wrap.style.display = "flex";
+    wrap.style.alignItems = "center";
+    wrap.style.justifyContent = "center";
+    if (typeof wrap.setAttribute === "function") {
+      wrap.setAttribute("aria-hidden", "true");
+      wrap.setAttribute("data-childsafe-ring", "1");
+    }
+
+    const svg = createSvgEl("svg", {
+      class: "cs-pc-ring-svg cs-pc-ring-spinning",
+      width: RING_SIZE,
+      height: RING_SIZE,
+      viewBox: `0 0 ${RING_SIZE} ${RING_SIZE}`,
+    });
+
+    const track = createSvgEl("circle", {
+      cx: RING_CENTER,
+      cy: RING_CENTER,
+      r: RING_RADIUS,
+      fill: "none",
+      stroke: "rgba(148, 163, 184, 0.22)",
+      "stroke-width": RING_STROKE_WIDTH,
+    });
+
+    const arc = createSvgEl("circle", {
+      class: "cs-pc-ring-progress",
+      cx: RING_CENTER,
+      cy: RING_CENTER,
+      r: RING_RADIUS,
+      fill: "none",
+      stroke: "#38bdf8",
+      "stroke-width": RING_STROKE_WIDTH,
+      "stroke-linecap": "round",
+      "stroke-dasharray": RING_CIRCUMFERENCE.toFixed(2),
+      "stroke-dashoffset": RING_INDETERMINATE_OFFSET.toFixed(2),
+      transform: `rotate(-90 ${RING_CENTER} ${RING_CENTER})`,
+    });
+
+    svg.appendChild(track);
+    svg.appendChild(arc);
+
+    const label = document.createElement("span");
+    label.textContent = "";
+    label.style.position = "absolute";
+    label.style.inset = "0";
+    label.style.display = "flex";
+    label.style.alignItems = "center";
+    label.style.justifyContent = "center";
+    label.style.fontSize = "13px";
+    label.style.fontWeight = "700";
+    label.style.fontVariantNumeric = "tabular-nums";
+    label.style.color = "#e0f2fe";
+    label.style.lineHeight = "1";
+    label.style.pointerEvents = "none";
+
+    wrap.appendChild(svg);
+    wrap.appendChild(label);
+
+    if (activeTextEl && typeof activeOverlay.insertBefore === "function") {
+      activeOverlay.insertBefore(wrap, activeTextEl);
+    } else if (typeof activeOverlay.appendChild === "function") {
+      activeOverlay.appendChild(wrap);
+    }
+
+    activeRingWrap = wrap;
+    activeRingSvg = svg;
+    activeRingArc = arc;
+    activeRingLabel = label;
+    return wrap;
+  }
+
+  function renderCountdown() {
+    if (!activeRingSvg || !activeRingArc || !activeRingLabel) return;
+
+    if (!countdownActive) {
+      setSvgClass(activeRingSvg, true);
+      if (typeof activeRingArc.setAttribute === "function") {
+        activeRingArc.setAttribute("stroke-dashoffset", RING_INDETERMINATE_OFFSET.toFixed(2));
+      }
+      activeRingLabel.textContent = "";
+      if (activeTextEl) {
+        activeTextEl.textContent = activeNoticeText;
+      }
+      return;
+    }
+
+    if (countdownOvertime || countdownRemainingSec <= 0) {
+      setSvgClass(activeRingSvg, true);
+      if (typeof activeRingArc.setAttribute === "function") {
+        activeRingArc.setAttribute("stroke-dashoffset", RING_INDETERMINATE_OFFSET.toFixed(2));
+      }
+      activeRingLabel.textContent = "...";
+      if (activeTextEl) {
+        activeTextEl.textContent = "Sắp sẵn sàng...";
+      }
+      return;
+    }
+
+    setSvgClass(activeRingSvg, false);
+    const progress = Math.min(1, Math.max(0, countdownRemainingSec / countdownTotalSec));
+    const offset = RING_CIRCUMFERENCE * progress;
+    if (typeof activeRingArc.setAttribute === "function") {
+      activeRingArc.setAttribute("stroke-dashoffset", offset.toFixed(2));
+    }
+    activeRingLabel.textContent = `${countdownRemainingSec}s`;
+    if (activeTextEl) {
+      activeTextEl.textContent = `Đang đánh thức AI... ước tính còn ~${countdownRemainingSec}s`;
+    }
+  }
+
+  function stopCountdown() {
+    if (countdownTimer !== null) {
+      clearInterval(countdownTimer);
+      countdownTimer = null;
+    }
+    countdownTotalSec = 0;
+    countdownRemainingSec = 0;
+    countdownActive = false;
+    countdownOvertime = false;
+    renderCountdown();
+  }
+
+  function tickCountdown() {
+    if (!countdownActive || !isCurtainActive()) {
+      stopCountdown();
+      return;
+    }
+    countdownRemainingSec = Math.max(0, countdownRemainingSec - 1);
+    if (countdownRemainingSec <= 0) {
+      countdownOvertime = true;
+      if (countdownTimer !== null) {
+        clearInterval(countdownTimer);
+        countdownTimer = null;
+      }
+    }
+    renderCountdown();
+  }
+
+  function startCountdown(estimatedSec) {
+    stopCountdown();
+    const total = Math.ceil(Number(estimatedSec));
+    if (!Number.isFinite(total) || total <= 0) return false;
+    if (!isCurtainActive()) return false;
+
+    ensureProgressRing();
+    countdownTotalSec = total;
+    countdownRemainingSec = total;
+    countdownActive = true;
+    countdownOvertime = false;
+    renderCountdown();
+
+    if (typeof setInterval === "function") {
+      countdownTimer = setInterval(tickCountdown, 1000);
+    }
+    return true;
+  }
 
   const DART_SCHEME_RE = /^\s*(?:javascript|vbscript):/i;
 
@@ -448,6 +691,7 @@
   }
 
   function hidePlayerCurtain(opts = {}) {
+    stopCountdown();
     detachTracking();
     const shouldRestore = !opts || opts.restoreIframes !== false;
     if (shouldRestore) {
@@ -468,6 +712,14 @@
     activeOverlay = null;
     activeTargetEl = null;
     activePauseAll = false;
+    activeRingWrap = null;
+    activeRingSvg = null;
+    activeRingArc = null;
+    activeRingLabel = null;
+    activeTextEl = null;
+    activeNoticeText = DEFAULT_NOTICE_TEXT;
+    activeShadowRoot = null;
+    activeRingStyleInjected = false;
   }
 
   function isCurtainActive() {
@@ -589,6 +841,13 @@
     activeOverlay = overlay;
     activeTargetEl = targetEl;
     activePauseAll = pauseAll;
+    activeTextEl = textEl;
+    activeNoticeText = noticeText;
+    activeShadowRoot = shadow;
+    activeRingStyleInjected = false;
+    if (opts.estimatedWaitSec !== undefined && opts.estimatedWaitSec !== null) {
+      startCountdown(opts.estimatedWaitSec);
+    }
     updateOverlayPosition();
 
     if (typeof ResizeObserver === "function") {
@@ -713,5 +972,7 @@
     isCurtainActive,
     neutralizeIframe,
     silenceAllPageMedia,
+    startCountdown,
+    stopCountdown,
   };
 })();

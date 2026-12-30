@@ -54,11 +54,74 @@
     }
   };
 
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const RING_SIZE = 56;
+  const RING_CENTER = 28;
+  const RING_RADIUS = 24;
+  const RING_STROKE_WIDTH = 4;
+  const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
+  const RING_INDETERMINATE_OFFSET = RING_CIRCUMFERENCE * 0.72;
+
   function createEl(tag, className, text) {
     const el = document.createElement(tag);
     if (className) el.className = className;
     if (text !== undefined && text !== null) el.textContent = String(text);
     return el;
+  }
+
+  function createSvgEl(tag, attrs) {
+    const el = document.createElementNS(SVG_NS, tag);
+    if (attrs) {
+      for (const [key, val] of Object.entries(attrs)) {
+        el.setAttribute(key, String(val));
+      }
+    }
+    return el;
+  }
+
+  function buildProgressRing() {
+    const wrap = createEl("div", "cs-ring-wrap");
+    wrap.setAttribute("aria-hidden", "true");
+
+    const svg = createSvgEl("svg", {
+      class: "cs-ring-svg cs-ring-spinning",
+      width: RING_SIZE,
+      height: RING_SIZE,
+      viewBox: `0 0 ${RING_SIZE} ${RING_SIZE}`
+    });
+
+    const track = createSvgEl("circle", {
+      class: "cs-ring-track",
+      cx: RING_CENTER,
+      cy: RING_CENTER,
+      r: RING_RADIUS,
+      fill: "none",
+      stroke: "rgba(148, 163, 184, 0.22)",
+      "stroke-width": RING_STROKE_WIDTH
+    });
+
+    const arc = createSvgEl("circle", {
+      class: "cs-ring-progress",
+      cx: RING_CENTER,
+      cy: RING_CENTER,
+      r: RING_RADIUS,
+      fill: "none",
+      stroke: "#38bdf8",
+      "stroke-width": RING_STROKE_WIDTH,
+      "stroke-linecap": "round",
+      "stroke-dasharray": RING_CIRCUMFERENCE.toFixed(2),
+      "stroke-dashoffset": RING_INDETERMINATE_OFFSET.toFixed(2),
+      transform: `rotate(-90 ${RING_CENTER} ${RING_CENTER})`
+    });
+
+    svg.appendChild(track);
+    svg.appendChild(arc);
+
+    const label = createEl("span", "cs-ring-label", "");
+    wrap.appendChild(svg);
+    wrap.appendChild(label);
+
+    return { wrap, svg, arc, label };
   }
 
   function isVisibleEl(el) {
@@ -151,18 +214,55 @@
         border-color: rgba(248, 113, 113, 0.45);
       }
 
-      .cs-spinner {
-        width: 44px;
-        height: 44px;
+      .cs-ring-wrap {
+        position: relative;
+        width: 56px;
+        height: 56px;
         margin: 0 auto 18px;
-        border: 4px solid rgba(148, 163, 184, 0.28);
-        border-top-color: #38bdf8;
-        border-radius: 50%;
-        animation: cs-spin 0.85s linear infinite;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+
+      .cs-ring-svg {
+        width: 56px;
+        height: 56px;
+        display: block;
+      }
+
+      .cs-ring-svg.cs-ring-spinning {
+        animation: cs-spin 0.9s linear infinite;
+      }
+
+      .cs-ring-progress {
+        transition: stroke-dashoffset 0.9s linear;
+      }
+
+      .cs-ring-label {
+        position: absolute;
+        inset: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 13px;
+        font-weight: 700;
+        font-variant-numeric: tabular-nums;
+        color: #e0f2fe;
+        line-height: 1;
+        pointer-events: none;
       }
 
       @keyframes cs-spin {
         to { transform: rotate(360deg); }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .cs-ring-svg.cs-ring-spinning {
+          animation: none;
+        }
+        .cs-ring-progress {
+          transition: none;
+        }
       }
 
       .cs-shield {
@@ -378,12 +478,21 @@
 
       this._curtainEl = null;
       this._curtainSpinnerEl = null;
+      this._curtainRingSvgEl = null;
+      this._curtainRingArcEl = null;
+      this._curtainRingLabelEl = null;
       this._curtainNoticeIconEl = null;
       this._curtainTitleEl = null;
       this._curtainSubEl = null;
       this._curtainBadgeEl = null;
       this._curtainActionsEl = null;
       this._els = {};
+
+      this._countdownTimer = null;
+      this._countdownTotalSec = 0;
+      this._countdownRemainingSec = 0;
+      this._countdownActive = false;
+      this._countdownOvertime = false;
 
       this._blockEl = null;
       this._blockTitleEl = null;
@@ -462,32 +571,144 @@
     }
 
     showSafeCurtain(messageOrKey, subtitleOverride) {
+      this.stopCurtainCountdown();
+
+      const opts =
+        messageOrKey && typeof messageOrKey === "object"
+          ? messageOrKey
+          : null;
+      const keyOrMsg = opts ? (opts.key || opts.title || "") : messageOrKey;
+      const subOverride = opts ? opts.subtitle : subtitleOverride;
+      const estimatedWaitSec = opts ? opts.estimatedWaitSec : undefined;
+
       const preset =
-        typeof messageOrKey === "string" && Object.prototype.hasOwnProperty.call(SAFE_MESSAGES, messageOrKey)
-          ? SAFE_MESSAGES[messageOrKey]
+        typeof keyOrMsg === "string" && Object.prototype.hasOwnProperty.call(SAFE_MESSAGES, keyOrMsg)
+          ? SAFE_MESSAGES[keyOrMsg]
           : null;
 
-      if (preset) {
+      if (opts && opts.title) {
+        this._curtainPayload = {
+          title: String(opts.title),
+          subtitle: subOverride
+            ? String(subOverride)
+            : preset
+              ? preset.subtitle
+              : SAFE_MESSAGES.checking.subtitle
+        };
+      } else if (preset) {
         this._curtainPayload = {
           title: preset.title,
-          subtitle: subtitleOverride ? String(subtitleOverride) : preset.subtitle
+          subtitle: subOverride ? String(subOverride) : preset.subtitle
         };
-      } else if (messageOrKey) {
+      } else if (keyOrMsg) {
         this._curtainPayload = {
-          title: String(messageOrKey),
-          subtitle: subtitleOverride ? String(subtitleOverride) : SAFE_MESSAGES.checking.subtitle
+          title: String(keyOrMsg),
+          subtitle: subOverride ? String(subOverride) : SAFE_MESSAGES.checking.subtitle
         };
       } else {
-        this._curtainPayload = { ...SAFE_MESSAGES.checking };
+        this._curtainPayload = {
+          title: SAFE_MESSAGES.checking.title,
+          subtitle: subOverride ? String(subOverride) : SAFE_MESSAGES.checking.subtitle
+        };
       }
 
       this._mode = "safe_curtain";
       this.attach();
       this._enforceVideoLock();
       this._render();
+
+      if (estimatedWaitSec !== undefined && estimatedWaitSec !== null) {
+        this.startCurtainCountdown(estimatedWaitSec);
+      }
+    }
+
+    startCurtainCountdown(estimatedSec) {
+      this.stopCurtainCountdown();
+      const total = Math.ceil(Number(estimatedSec));
+      if (!Number.isFinite(total) || total <= 0) return;
+
+      this._countdownTotalSec = total;
+      this._countdownRemainingSec = total;
+      this._countdownActive = true;
+      this._countdownOvertime = false;
+      this._renderCountdown();
+
+      this._countdownTimer = setInterval(() => {
+        this._tickCurtainCountdown();
+      }, 1000);
+    }
+
+    stopCurtainCountdown() {
+      if (this._countdownTimer !== null) {
+        clearInterval(this._countdownTimer);
+        this._countdownTimer = null;
+      }
+      this._countdownTotalSec = 0;
+      this._countdownRemainingSec = 0;
+      this._countdownActive = false;
+      this._countdownOvertime = false;
+      if (this._mode === "safe_curtain") {
+        this._renderCountdown();
+      } else if (this._curtainRingSvgEl && this._curtainRingArcEl && this._curtainRingLabelEl) {
+        this._curtainRingSvgEl.classList.add("cs-ring-spinning");
+        this._curtainRingArcEl.setAttribute("stroke-dashoffset", RING_INDETERMINATE_OFFSET.toFixed(2));
+        this._curtainRingLabelEl.textContent = "";
+      }
+    }
+
+    _tickCurtainCountdown() {
+      if (!this._countdownActive || this._mode !== "safe_curtain") {
+        this.stopCurtainCountdown();
+        return;
+      }
+      this._countdownRemainingSec = Math.max(0, this._countdownRemainingSec - 1);
+      if (this._countdownRemainingSec <= 0) {
+        this._countdownOvertime = true;
+        if (this._countdownTimer !== null) {
+          clearInterval(this._countdownTimer);
+          this._countdownTimer = null;
+        }
+      }
+      this._renderCountdown();
+    }
+
+    _renderCountdown() {
+      if (!this._curtainRingSvgEl || !this._curtainRingArcEl || !this._curtainRingLabelEl) {
+        return;
+      }
+
+      if (!this._countdownActive) {
+        this._curtainRingSvgEl.classList.add("cs-ring-spinning");
+        this._curtainRingArcEl.setAttribute("stroke-dashoffset", RING_INDETERMINATE_OFFSET.toFixed(2));
+        this._curtainRingLabelEl.textContent = "";
+        if (this._curtainSubEl && this._mode === "safe_curtain") {
+          this._curtainSubEl.textContent = this._curtainPayload.subtitle;
+        }
+        return;
+      }
+
+      if (this._countdownOvertime || this._countdownRemainingSec <= 0) {
+        this._curtainRingSvgEl.classList.add("cs-ring-spinning");
+        this._curtainRingArcEl.setAttribute("stroke-dashoffset", RING_INDETERMINATE_OFFSET.toFixed(2));
+        this._curtainRingLabelEl.textContent = "...";
+        if (this._curtainSubEl) {
+          this._curtainSubEl.textContent = "Sắp sẵn sàng...";
+        }
+        return;
+      }
+
+      this._curtainRingSvgEl.classList.remove("cs-ring-spinning");
+      const progress = Math.min(1, Math.max(0, this._countdownRemainingSec / this._countdownTotalSec));
+      const offset = RING_CIRCUMFERENCE * progress;
+      this._curtainRingArcEl.setAttribute("stroke-dashoffset", offset.toFixed(2));
+      this._curtainRingLabelEl.textContent = `${this._countdownRemainingSec}s`;
+      if (this._curtainSubEl) {
+        this._curtainSubEl.textContent = `Đang đánh thức AI... ước tính còn ~${this._countdownRemainingSec}s`;
+      }
     }
 
     showNotice(options) {
+      this.stopCurtainCountdown();
       const opts =
         options && typeof options === "object"
           ? options
@@ -525,6 +746,7 @@
     }
 
     showHardBlock(options) {
+      this.stopCurtainCountdown();
       const opts =
         typeof options === "string"
           ? { reason: options }
@@ -547,6 +769,7 @@
     }
 
     hide(resumeVideo) {
+      this.stopCurtainCountdown();
       const prevMode = this._mode;
       const shouldResume =
         resumeVideo !== undefined ? Boolean(resumeVideo) : prevMode === "safe_curtain";
@@ -579,6 +802,7 @@
     }
 
     destroy() {
+      this.stopCurtainCountdown();
       const prevMode = this._mode;
       this._mode = "idle";
       if (prevMode === "safe_curtain" || prevMode === "notice") {
@@ -608,8 +832,8 @@
       // Safe Curtain & Notice layer
       const curtain = createEl("div", "cs-layer cs-curtain cs-hidden");
       const curtainCard = createEl("div", "cs-card");
-      const spinner = createEl("div", "cs-spinner");
-      spinner.setAttribute("aria-hidden", "true");
+      const ring = buildProgressRing();
+      const spinner = ring.wrap;
       const noticeIcon = createEl("div", "cs-notice-icon cs-hidden", "!");
       noticeIcon.setAttribute("aria-hidden", "true");
       const curtainTitle = createEl("h2", "cs-title");
@@ -670,6 +894,9 @@
       this._shadow = shadow;
       this._curtainEl = curtain;
       this._curtainSpinnerEl = spinner;
+      this._curtainRingSvgEl = ring.svg;
+      this._curtainRingArcEl = ring.arc;
+      this._curtainRingLabelEl = ring.label;
       this._curtainNoticeIconEl = noticeIcon;
       this._curtainTitleEl = curtainTitle;
       this._curtainSubEl = curtainSub;
@@ -764,7 +991,7 @@
         this._curtainBadgeEl.classList.add("cs-hidden");
         this._curtainActionsEl.classList.add("cs-hidden");
         this._curtainTitleEl.textContent = this._curtainPayload.title;
-        this._curtainSubEl.textContent = this._curtainPayload.subtitle;
+        this._renderCountdown();
       }
 
       if (isNotice) {
