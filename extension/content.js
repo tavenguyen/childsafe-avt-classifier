@@ -39,6 +39,11 @@
       subtitle:
         "Video bị hạn chế, đã xóa hoặc không có định dạng phù hợp để kiểm tra an toàn.",
     },
+    HELPER_OFFLINE: {
+      key: "helper_offline",
+      title: "Không kết nối được dịch vụ nền",
+      subtitle: "Không kết nối được dịch vụ nền tại cổng 8000.",
+    },
   });
 
   const overlay =
@@ -112,18 +117,26 @@
         ? mapped.subtitle
         : state.message || "Không thể phân tích video này lúc này.";
       const allowBypass = code === "UNSUPPORTED_LIVESTREAM";
+      const isHelperOffline = code === "HELPER_OFFLINE";
       if (overlay && typeof overlay.showNotice === "function") {
         safeCall(overlay, "showNotice", {
           key: mapped ? mapped.key : undefined,
           title,
           subtitle,
           code,
-          allowBypass,
+          allowBypass: isHelperOffline ? false : allowBypass,
           bypassLabel: "Xem livestream (tắt tạm phiên này)",
-          onBypass: allowBypass
+          onBypass:
+            !isHelperOffline && allowBypass
+              ? () => {
+                  safeCall(beepController, "stopImmediate");
+                  safeCall(adapter, "bypassCurrentLivestream");
+                }
+              : null,
+          retryLabel: isHelperOffline ? "Thử lại" : undefined,
+          onRetry: isHelperOffline
             ? () => {
-                safeCall(beepController, "stopImmediate");
-                safeCall(adapter, "bypassCurrentLivestream");
+                safeCall(adapter, "retryBootstrap");
               }
             : null,
         });

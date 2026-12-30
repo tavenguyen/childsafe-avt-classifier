@@ -37,11 +37,13 @@
   const INFLIGHT_AV_WATCHDOG_MS = 20_000;
   const INFLIGHT_TR_WATCHDOG_MS = 25_000;
   const BOOTSTRAP_RETRY_BACKOFF_MS = [3_000, 6_000, 12_000];
+  const HELPER_OFFLINE_RETRY_DELAYS_MS = [1_000, 2_000];
   const TERMINAL_ERROR_CODES = new Set([
     "YOUTUBE_BOT_BLOCKED",
     "UNSUPPORTED_LIVESTREAM",
     "DEMO_ONLY_RESTRICTED",
     "VIDEO_UNAVAILABLE",
+    "HELPER_OFFLINE",
   ]);
 
   const SAFE_CACHE_KEY = "localSafeSeenCache";
@@ -73,6 +75,10 @@
       /** @type {number | null} */
       this.bootstrapRetryTimer = null;
       this.bootstrapRetryCount = 0;
+      /** @type {number | null} */
+      this.helperOfflineRetryTimer = null;
+      /** @type {(() => void) | null} */
+      this.helperOfflineRetryCancel = null;
 
       this.isHardBlocked = false;
       this.isSpecialNotice = false;
@@ -339,6 +345,15 @@
       if (this.bootstrapRetryTimer !== null) {
         clearTimeout(this.bootstrapRetryTimer);
         this.bootstrapRetryTimer = null;
+      }
+      if (this.helperOfflineRetryTimer !== null) {
+        clearTimeout(this.helperOfflineRetryTimer);
+        this.helperOfflineRetryTimer = null;
+      }
+      if (typeof this.helperOfflineRetryCancel === "function") {
+        const cancel = this.helperOfflineRetryCancel;
+        this.helperOfflineRetryCancel = null;
+        cancel();
       }
     }
 
@@ -769,7 +784,7 @@
             this.callbacks.onSafeCurtain({
               active: true,
               phase: "waking_up",
-              message: "Đang tự động đánh thức máy chủ GPU...",
+              message: "Đang kiểm tra an toàn...",
             });
           }
 
@@ -788,6 +803,25 @@
             return;
           }
           lastReadyRes = readyRes;
+          if (
+            readyRes.error_code === "HELPER_OFFLINE" &&
+            attempt <= HELPER_OFFLINE_RETRY_DELAYS_MS.length
+          ) {
+            const delayMs = HELPER_OFFLINE_RETRY_DELAYS_MS[attempt - 1];
+            const cancelled = await new Promise((resolve) => {
+              let settled = false;
+              const finish = (wasCancelled) => {
+                if (settled) return;
+                settled = true;
+                this.helperOfflineRetryTimer = null;
+                this.helperOfflineRetryCancel = null;
+                resolve(wasCancelled);
+              };
+              this.helperOfflineRetryCancel = () => finish(true);
+              this.helperOfflineRetryTimer = setTimeout(() => finish(false), delayMs);
+            });
+            if (cancelled || gen !== this.navigationGen || !this.mounted) return;
+          }
         }
 
         if (!readyOk) {
@@ -1122,10 +1156,57 @@
       });
     }
 
+    async retryBootstrap() {
+      if (!this.mounted || !this.videoId || this.isHardBlocked) {
+        return;
+      }
+      this.isSpecialNotice = false;
+      this.bootstrapRetryCount = 0;
+      this.serverReady = false;
+      this.lastReadyAt = 0;
+      this._clearTimers();
+      this.inFlightWindows.clear();
+      this.inFlightWindowMeta.clear();
+      this.inFlightChunks.clear();
+      this.inFlightChunkMeta.clear();
+
+      const gen = ++this.navigationGen;
+      this.callbacks.onSafeCurtain({
+        active: true,
+        phase: "waking_up",
+        message: "Đang kiểm tra an toàn...",
+      });
+
+      await this._sendMessage({ type: "ABORT_TAB" });
+      if (gen !== this.navigationGen || !this.mounted || !this.videoId || this.isHardBlocked) {
+        return;
+      }
+
+      this.isColdStart = true;
+      const currentWinIdx =
+        this.videoEl && Number.isFinite(this.videoEl.currentTime)
+          ? Math.floor(Math.max(0, this.videoEl.currentTime) / AV_WINDOW_SEC)
+          : 0;
+      this.completedWindows.delete(currentWinIdx);
+
+      await this._ensureBackendReadyAndStart(gen);
+    }
+
     _handleBackendError(res, phase) {
       if (!res || res.aborted) return;
 
       const code = res.error_code;
+      if (code === "HELPER_OFFLINE") {
+        this.isSpecialNotice = true;
+        this._clearTimers();
+        this.callbacks.onSafeCurtain({
+          active: true,
+          phase: "notice",
+          error_code: "HELPER_OFFLINE",
+          message: "Không kết nối được dịch vụ nền tại cổng 8000.",
+        });
+        return;
+      }
       if (code === "UNSUPPORTED_LIVESTREAM") {
         this.isLivestream = true;
       }
@@ -1386,12 +1467,7 @@
       if (!res.ok) {
         if (!res.aborted) {
           const code = res.error_code;
-          if (
-            code === "YOUTUBE_BOT_BLOCKED" ||
-            code === "UNSUPPORTED_LIVESTREAM" ||
-            code === "DEMO_ONLY_RESTRICTED" ||
-            code === "VIDEO_UNAVAILABLE"
-          ) {
+          if (TERMINAL_ERROR_CODES.has(code)) {
             this._handleBackendError(res, isSafeStart ? "cold_start" : "steady_state");
             return;
           }

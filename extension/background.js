@@ -769,6 +769,21 @@ function isFastSafeHost(rawHostname) {
   return isSafeHostBg(rawHostname);
 }
 
+function isLocalHelperUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    return (
+      parsed.protocol === "http:" &&
+      (host === "127.0.0.1" || host === "localhost") &&
+      parsed.port !== ""
+    );
+  } catch {
+    return false;
+  }
+}
+
 function isLocalHelperBackendUrl(backendUrl) {
   if (typeof backendUrl !== "string" || !backendUrl) return false;
   try {
@@ -3059,7 +3074,7 @@ async function backendFetch({
             ok: false,
             status: 0,
             data: null,
-            error_code: "NETWORK_ERROR",
+            error_code: isLocalHelperUrl(url) ? "HELPER_OFFLINE" : "NETWORK_ERROR",
             detail: err instanceof Error ? err.message : "Network error",
             aborted: false,
             timed_out: false,
@@ -3200,7 +3215,9 @@ async function checkHostnameAndRedirect(hostname, tabId) {
     if (!result.ok || !result.data) {
       if (
         isLocalHelper &&
-        (result.error_code === "NETWORK_ERROR" || result.error_code === "CLIENT_TIMEOUT")
+        (result.error_code === "NETWORK_ERROR" ||
+          result.error_code === "HELPER_OFFLINE" ||
+          result.error_code === "CLIENT_TIMEOUT")
       ) {
         await tryOfflineLongtailBlock();
       }
@@ -5586,6 +5603,7 @@ globalThis.__ChildSafeBackgroundTest = {
   SAFESEARCH_RULESET_ID,
   fetchAndEncodeImageUrls,
   isFastSafeHost,
+  isLocalHelperUrl,
   isLocalHelperBackendUrl,
   checkHostnameAndRedirect,
   loadOfflineLongtailSet,

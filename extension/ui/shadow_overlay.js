@@ -394,6 +394,11 @@
         color: #f8fafc;
       }
 
+      .cs-btn-retry {
+        margin-top: 12px;
+        width: 100%;
+      }
+
       .cs-hud {
         position: absolute;
         top: 12px;
@@ -465,7 +470,9 @@
         code: "",
         allowBypass: false,
         bypassLabel: "Xem livestream (tắt tạm phiên này)",
-        onBypass: null
+        onBypass: null,
+        retryLabel: "Thử lại",
+        onRetry: null
       };
       this._blockPayload = {
         title: "Video đã bị chặn để bảo vệ trẻ em",
@@ -618,6 +625,7 @@
         };
       }
 
+      this._noticePayload.onRetry = null;
       this._mode = "safe_curtain";
       this.attach();
       this._enforceVideoLock();
@@ -745,7 +753,9 @@
         bypassLabel: opts.bypassLabel
           ? String(opts.bypassLabel)
           : "Xem livestream (tắt tạm phiên này)",
-        onBypass: typeof opts.onBypass === "function" ? opts.onBypass : null
+        onBypass: typeof opts.onBypass === "function" ? opts.onBypass : null,
+        retryLabel: opts.retryLabel ? String(opts.retryLabel) : "Thử lại",
+        onRetry: typeof opts.onRetry === "function" ? opts.onRetry : null
       };
 
       this._mode = "notice";
@@ -771,6 +781,7 @@
         reason: opts.reason || opts.label || opts.category ? String(opts.reason || opts.label || opts.category) : ""
       };
 
+      this._noticePayload.onRetry = null;
       this._mode = "hard_block";
       this.attach();
       this._enforceVideoLock();
@@ -782,6 +793,7 @@
       const prevMode = this._mode;
       const shouldResume =
         resumeVideo !== undefined ? Boolean(resumeVideo) : prevMode === "safe_curtain";
+      this._noticePayload.onRetry = null;
       this._mode = "idle";
       this._render();
       this._unbindDocMediaGuards();
@@ -826,6 +838,8 @@
       if (this._host && this._host.parentElement) {
         this._host.parentElement.removeChild(this._host);
       }
+      this._noticePayload.onRetry = null;
+      this._els = {};
       this._host = null;
       this._shadow = null;
       this._container = null;
@@ -863,12 +877,21 @@
         this.hide(true);
         if (typeof cb === "function") cb();
       });
+      const retryBtn = createEl("button", "cs-btn cs-btn-secondary cs-btn-retry cs-hidden", "Thử lại");
+      retryBtn.type = "button";
+      retryBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const cb = this._noticePayload && this._noticePayload.onRetry;
+        if (typeof cb === "function") cb();
+      });
       curtainCard.appendChild(spinner);
       curtainCard.appendChild(noticeIcon);
       curtainCard.appendChild(curtainTitle);
       curtainCard.appendChild(curtainSub);
       curtainCard.appendChild(curtainBadge);
       curtainCard.appendChild(curtainActions);
+      curtainCard.appendChild(retryBtn);
       curtainCard.appendChild(bypassBtn);
       curtain.appendChild(curtainCard);
 
@@ -911,7 +934,7 @@
       this._curtainSubEl = curtainSub;
       this._curtainBadgeEl = curtainBadge;
       this._curtainActionsEl = curtainActions;
-      this._els = { bypassBtn };
+      this._els = { bypassBtn, retryBtn };
       this._blockEl = block;
       this._blockTitleEl = blockTitle;
       this._blockSubEl = blockSub;
@@ -992,6 +1015,19 @@
             this._noticePayload.bypassLabel || "Xem livestream (tắt tạm phiên này)";
         }
         bypassBtn.classList.toggle("cs-hidden", !showBypass);
+      }
+
+      const retryBtn = this._els && this._els.retryBtn;
+      const showRetry = Boolean(
+        isNotice &&
+          this._noticePayload &&
+          typeof this._noticePayload.onRetry === "function"
+      );
+      if (retryBtn) {
+        if (showRetry) {
+          retryBtn.textContent = this._noticePayload.retryLabel || "Thử lại";
+        }
+        retryBtn.classList.toggle("cs-hidden", !showRetry);
       }
 
       if (isCurtain) {

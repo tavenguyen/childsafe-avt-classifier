@@ -98,6 +98,10 @@
     const data = response.data || response;
     const status = response.status || (response.ok ? 200 : 0);
 
+    if (response.error_code === "HELPER_OFFLINE") {
+      return { dot: "error", text: "Không kết nối được dịch vụ nền tại cổng 8000." };
+    }
+
     if (response.error) {
       return { dot: "error", text: `Lỗi kết nối: ${String(response.error)}` };
     }

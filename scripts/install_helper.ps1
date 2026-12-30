@@ -572,8 +572,9 @@ try {
         -ExecutionTimeLimit ([TimeSpan]::Zero) `
         -AllowStartIfOnBatteries `
         -DontStopIfGoingOnBatteries `
+        -StartWhenAvailable `
         -MultipleInstances IgnoreNew `
-        -RestartCount 3 `
+        -RestartCount 10 `
         -RestartInterval (New-TimeSpan -Minutes 1) `
         -Priority 7
 
