@@ -73,9 +73,13 @@
       @keyframes cs-pc-spin {
         to { transform: rotate(360deg); }
       }
+      @keyframes cs-pc-pulse {
+        0%, 100% { opacity: 1; }
+        50% { opacity: 0.4; }
+      }
       @media (prefers-reduced-motion: reduce) {
         .cs-pc-ring-svg.cs-pc-ring-spinning {
-          animation: none;
+          animation: cs-pc-pulse 1.6s ease-in-out infinite;
         }
         .cs-pc-ring-progress {
           transition: none;

@@ -256,9 +256,14 @@
         to { transform: rotate(360deg); }
       }
 
+      @keyframes cs-pulse {
+        0%, 100% { opacity: 1; }
+        50% { opacity: 0.4; }
+      }
+
       @media (prefers-reduced-motion: reduce) {
         .cs-ring-svg.cs-ring-spinning {
-          animation: none;
+          animation: cs-pulse 1.6s ease-in-out infinite;
         }
         .cs-ring-progress {
           transition: none;
