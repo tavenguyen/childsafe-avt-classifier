@@ -253,3 +253,24 @@ class TestDiagnoseChunk:
             local_asr=None,
         )
         assert diag == "CLEAN"
+
+
+class TestBenchmarkHelpers:
+    """Tests for closest-pair-first delta matching and RSS measurement."""
+
+    def test_match_delta_starts_closest_pair_first(self) -> None:
+        ref = [(10.0, 10.3), (11.0, 11.3)]
+        cand = [(11.05, 11.35)]
+        deltas = etd._match_delta_starts(ref, cand, max_diff_sec=1.5)
+        assert deltas == [0.05]
+
+    def test_match_delta_starts_one_to_one(self) -> None:
+        ref = [(1.0, 1.3), (2.0, 2.3)]
+        cand = [(1.1, 1.4), (1.9, 2.2), (5.0, 5.3)]
+        deltas = etd._match_delta_starts(ref, cand, max_diff_sec=1.5)
+        assert sorted(deltas) == [-0.1, 0.1]
+
+    def test_get_rss_mb_returns_positive_float(self) -> None:
+        rss_mb = etd._get_rss_mb()
+        assert rss_mb is not None
+        assert rss_mb > 0.0

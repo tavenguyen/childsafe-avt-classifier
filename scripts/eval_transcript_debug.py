@@ -23,9 +23,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gc
 import json
 import math
+import os
 import subprocess
 import sys
 import tempfile
@@ -47,6 +49,11 @@ for _p in (_SRC_DIR, _SCRIPTS_DIR):
     if _p.is_dir() and str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+from childsafe_api.adapters.gipformer_asr import (  # noqa: E402
+    DEFAULT_GIPFORMER_MODEL_ID,
+    DEFAULT_GIPFORMER_REVISION,
+    GipFormerAsrModel,
+)
 from childsafe_api.adapters.transcript_engine import (  # noqa: E402
     _STRICT_LEXICON_MATCHER,
     _VI_SOFT_PHONETIC_MATCHER,
@@ -110,6 +117,8 @@ _BENCHMARK_MODEL_REGISTRY: dict[str, tuple[str, str]] = {
         "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf",
     ),
     "whisper-small": (_PINNED_EN_WHISPER_MODEL_ID, _PINNED_EN_WHISPER_REVISION),
+    "bkai-gipformer-int8": (DEFAULT_GIPFORMER_MODEL_ID, DEFAULT_GIPFORMER_REVISION),
+    "bkai-gipformer-fp32": (DEFAULT_GIPFORMER_MODEL_ID, DEFAULT_GIPFORMER_REVISION),
 }
 
 _ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -578,21 +587,136 @@ def _download_audio_window_to_numpy(
     return samples
 
 
+def _get_rss_mb() -> float | None:
+    """Best-effort current process RSS in MiB without mandatory extra dependencies."""
+    with contextlib.suppress(Exception):
+        import psutil  # type: ignore[import-not-found]
+
+        return float(psutil.Process().memory_info().rss) / (1024.0 * 1024.0)
+
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _ProcessMemoryCounters(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD),
+                    ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            counters = _ProcessMemoryCounters()
+            counters.cb = ctypes.sizeof(counters)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            psapi = ctypes.WinDLL("psapi", use_last_error=True)
+            kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+            psapi.GetProcessMemoryInfo.argtypes = [
+                wintypes.HANDLE,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+            ]
+            psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+            handle = kernel32.GetCurrentProcess()
+            if psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+                return float(counters.WorkingSetSize) / (1024.0 * 1024.0)
+        except Exception:
+            return None
+
+    if sys.platform.startswith("linux"):
+        with contextlib.suppress(Exception):
+            parts = Path("/proc/self/statm").read_text(encoding="ascii").split()
+            if len(parts) >= 2:
+                rss_pages = int(parts[1])
+                page_size = int(os.sysconf("SC_PAGE_SIZE"))
+                return (rss_pages * page_size) / (1024.0 * 1024.0)
+
+    try:
+        import resource
+
+        rss_raw = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        if sys.platform == "darwin":
+            return rss_raw / (1024.0 * 1024.0)
+        return rss_raw / 1024.0
+    except Exception:
+        return None
+
+
+def _percentile(values: list[float], q: float) -> float | None:
+    """Linear-interpolated percentile for q in [0, 100]."""
+    if not values:
+        return None
+    s = sorted(values)
+    if len(s) == 1:
+        return s[0]
+    pos = (max(0.0, min(100.0, q)) / 100.0) * (len(s) - 1)
+    lo = int(math.floor(pos))
+    hi = min(lo + 1, len(s) - 1)
+    frac = pos - lo
+    return s[lo] * (1.0 - frac) + s[hi] * frac
+
+
+def _match_delta_starts(
+    ref_spans: list[tuple[float, float]],
+    cand_spans: list[tuple[float, float]],
+    *,
+    max_diff_sec: float = 1.5,
+) -> list[float]:
+    """Return (cand_start - ref_start) using closest-pair-first 1-to-1 matching."""
+    if not ref_spans or not cand_spans:
+        return []
+    pairs: list[tuple[float, int, int, float]] = []
+    for r_idx, (rs, _re) in enumerate(ref_spans):
+        for c_idx, (cs, _ce) in enumerate(cand_spans):
+            delta = cs - rs
+            abs_d = abs(delta)
+            if abs_d <= max_diff_sec:
+                pairs.append((abs_d, r_idx, c_idx, delta))
+    pairs.sort(key=lambda item: (item[0], item[1], item[2]))
+
+    used_ref: set[int] = set()
+    used_cand: set[int] = set()
+    deltas: list[float] = []
+    for _abs_d, r_idx, c_idx, delta in pairs:
+        if r_idx in used_ref or c_idx in used_cand:
+            continue
+        used_ref.add(r_idx)
+        used_cand.add(c_idx)
+        deltas.append(round(delta, 3))
+    return deltas
+
+
 def _load_local_whisper_model(
     lang: str | None,
     *,
     model_preset: str | None = None,
 ) -> tuple[Any, str]:
-    """Load an allowlisted pinned CTranslate2 Whisper model on CPU int8."""
-    from faster_whisper import WhisperModel  # type: ignore[import-not-found]
-    from huggingface_hub import snapshot_download  # type: ignore[import-not-found]
-
+    """Load an allowlisted pinned ASR model (CTranslate2 Whisper or GipFormer-RS ONNX)."""
     if model_preset:
         key = model_preset.strip().lower()
         if key not in _BENCHMARK_MODEL_REGISTRY:
             raise ValueError(
                 f"Unknown --model preset {model_preset!r}; allowed: {sorted(_BENCHMARK_MODEL_REGISTRY)}"
             )
+        if key in ("bkai-gipformer-int8", "bkai-gipformer-fp32"):
+            repo_id, revision = _BENCHMARK_MODEL_REGISTRY[key]
+            variant = "int8" if key.endswith("-int8") else "fp32"
+            gip_model = GipFormerAsrModel(
+                variant=variant,
+                model_id=repo_id,
+                revision=revision,
+                num_threads=4,
+                beam_size=4,
+            )
+            gip_model.load()
+            return gip_model, f"{repo_id}:{variant}@{revision[:8]}"
         repo_id, revision = _BENCHMARK_MODEL_REGISTRY[key]
     elif (lang or "").lower().startswith("vi"):
         repo_id = DEFAULT_VI_WHISPER_MODEL_ID
@@ -600,6 +724,9 @@ def _load_local_whisper_model(
     else:
         repo_id = _PINNED_EN_WHISPER_MODEL_ID
         revision = _PINNED_EN_WHISPER_REVISION
+
+    from faster_whisper import WhisperModel  # type: ignore[import-not-found]
+    from huggingface_hub import snapshot_download  # type: ignore[import-not-found]
 
     local_dir = snapshot_download(repo_id=repo_id, revision=revision)
     model = WhisperModel(local_dir, device="cpu", compute_type="int8", cpu_threads=4)
@@ -661,62 +788,73 @@ def _run_asr_pass(
     matcher: LexiconMatcher,
     beam_size: int = 1,
 ) -> tuple[str, str, list[str], list[str], list[str], float, list[Any]]:
-    """Run Whisper + exact production post-processing on one float32 chunk."""
-    kwargs: dict[str, Any] = {
-        "language": lang if lang else None,
-        "word_timestamps": True,
-        "vad_filter": vad_filter,
-        "beam_size": max(1, int(beam_size)),
-        "best_of": 1,
-        "temperature": 0.0,
-        "max_new_tokens": _compute_max_new_tokens(len(audio_slice) / _SAMPLE_RATE),
-        "repetition_penalty": DEFAULT_WHISPER_REPETITION_PENALTY,
-        "no_repeat_ngram_size": DEFAULT_WHISPER_NO_REPEAT_NGRAM_SIZE,
-        "compression_ratio_threshold": DEFAULT_WHISPER_COMPRESSION_RATIO_THRESHOLD,
-        "condition_on_previous_text": False,
-    }
-    if vad_filter:
-        kwargs["vad_parameters"] = {
-            "threshold": DEFAULT_VAD_THRESHOLD,
-            "min_silence_duration_ms": DEFAULT_VAD_MIN_SILENCE_MS,
-            "speech_pad_ms": DEFAULT_VAD_SPEECH_PAD_MS,
-            "min_speech_duration_ms": DEFAULT_VAD_MIN_SPEECH_MS,
-        }
+    """Run Whisper or GipFormer-RS + exact production post-processing on one float32 chunk."""
+    raw_segments: list[TranscriptSegment]
+    vad_removed: float
 
-    segments_iter, info = model.transcribe(audio_slice, **kwargs)
-    segments = _collect_bounded_segments(
-        segments_iter,
-        max_seek_passes=DEFAULT_WHISPER_MAX_SEEK_PASSES,
-        max_segments=DEFAULT_WHISPER_MAX_SEGMENTS,
-        max_decode_sec=DEFAULT_WHISPER_MAX_DECODE_SEC_CPU,
-    )
-    raw_segments: list[TranscriptSegment] = []
-    for seg in segments:
-        raw_words: list[WordTimestamp] = []
-        for w in getattr(seg, "words", None) or ():
-            raw_words.append(
-                WordTimestamp(
-                    word=str(getattr(w, "word", "")),
-                    start_sec=chunk_start_sec + float(getattr(w, "start", 0.0)),
-                    end_sec=chunk_start_sec + float(getattr(w, "end", 0.0)),
+    if isinstance(model, GipFormerAsrModel):
+        raw_segments = model.transcribe_chunk(
+            audio_slice,
+            chunk_start_sec=chunk_start_sec,
+            sample_rate=_SAMPLE_RATE,
+        )
+        vad_removed = 0.0
+    else:
+        kwargs: dict[str, Any] = {
+            "language": lang if lang else None,
+            "word_timestamps": True,
+            "vad_filter": vad_filter,
+            "beam_size": max(1, int(beam_size)),
+            "best_of": 1,
+            "temperature": 0.0,
+            "max_new_tokens": _compute_max_new_tokens(len(audio_slice) / _SAMPLE_RATE),
+            "repetition_penalty": DEFAULT_WHISPER_REPETITION_PENALTY,
+            "no_repeat_ngram_size": DEFAULT_WHISPER_NO_REPEAT_NGRAM_SIZE,
+            "compression_ratio_threshold": DEFAULT_WHISPER_COMPRESSION_RATIO_THRESHOLD,
+            "condition_on_previous_text": False,
+        }
+        if vad_filter:
+            kwargs["vad_parameters"] = {
+                "threshold": DEFAULT_VAD_THRESHOLD,
+                "min_silence_duration_ms": DEFAULT_VAD_MIN_SILENCE_MS,
+                "speech_pad_ms": DEFAULT_VAD_SPEECH_PAD_MS,
+                "min_speech_duration_ms": DEFAULT_VAD_MIN_SPEECH_MS,
+            }
+
+        segments_iter, info = model.transcribe(audio_slice, **kwargs)
+        segments = _collect_bounded_segments(
+            segments_iter,
+            max_seek_passes=DEFAULT_WHISPER_MAX_SEEK_PASSES,
+            max_segments=DEFAULT_WHISPER_MAX_SEGMENTS,
+            max_decode_sec=DEFAULT_WHISPER_MAX_DECODE_SEC_CPU,
+        )
+        raw_segments = []
+        for seg in segments:
+            raw_words: list[WordTimestamp] = []
+            for w in getattr(seg, "words", None) or ():
+                raw_words.append(
+                    WordTimestamp(
+                        word=str(getattr(w, "word", "")),
+                        start_sec=chunk_start_sec + float(getattr(w, "start", 0.0)),
+                        end_sec=chunk_start_sec + float(getattr(w, "end", 0.0)),
+                    )
+                )
+            merged_words = _merge_subword_timestamps(raw_words)
+            raw_segments.append(
+                TranscriptSegment(
+                    text=str(getattr(seg, "text", "")).strip(),
+                    start_sec=chunk_start_sec + float(getattr(seg, "start", 0.0)),
+                    end_sec=chunk_start_sec + float(getattr(seg, "end", 0.0)),
+                    no_speech_prob=float(getattr(seg, "no_speech_prob", 0.0)),
+                    avg_logprob=float(getattr(seg, "avg_logprob", 0.0)),
+                    compression_ratio=float(getattr(seg, "compression_ratio", 0.0)),
+                    words=merged_words,
                 )
             )
-        merged_words = _merge_subword_timestamps(raw_words)
-        raw_segments.append(
-            TranscriptSegment(
-                text=str(getattr(seg, "text", "")).strip(),
-                start_sec=chunk_start_sec + float(getattr(seg, "start", 0.0)),
-                end_sec=chunk_start_sec + float(getattr(seg, "end", 0.0)),
-                no_speech_prob=float(getattr(seg, "no_speech_prob", 0.0)),
-                avg_logprob=float(getattr(seg, "avg_logprob", 0.0)),
-                compression_ratio=float(getattr(seg, "compression_ratio", 0.0)),
-                words=merged_words,
-            )
-        )
 
-    duration = float(getattr(info, "duration", len(audio_slice) / _SAMPLE_RATE))
-    duration_after_vad = float(getattr(info, "duration_after_vad", duration))
-    vad_removed = max(0.0, duration - duration_after_vad) if vad_filter else 0.0
+        duration = float(getattr(info, "duration", len(audio_slice) / _SAMPLE_RATE))
+        duration_after_vad = float(getattr(info, "duration_after_vad", duration))
+        vad_removed = max(0.0, duration - duration_after_vad) if vad_filter else 0.0
 
     kept = filter_hallucinated_segments(
         raw_segments,
@@ -935,6 +1073,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Skip live Local Helper / Modal calls (useful when inspecting local ASR only)",
     )
     parser.add_argument(
+        "--lang",
+        default=None,
+        help="Optional ISO-639-1 language override (e.g. vi, en) for ASR/lexicon benchmarking",
+    )
+    parser.add_argument(
         "--out",
         default=None,
         help="Optional JSON report path (must be inside gitignored cache/ directory)",
@@ -969,6 +1112,9 @@ def main(argv: list[str] | None = None) -> int:
     duration_raw = info.get("duration")
     duration_sec = float(duration_raw) if isinstance(duration_raw, (int, float)) else None
     lang, lang_source = _extract_trusted_video_lang(info, selected_audio)
+    if args.lang:
+        lang = args.lang.strip().lower()
+        lang_source = "cli_override"
     json3_url = _extract_native_caption_json3_url(info, preferred_lang=lang)
 
     user_agent = _extract_format_user_agent((selected_audio,), info)
@@ -1018,15 +1164,28 @@ def main(argv: list[str] | None = None) -> int:
             window_end_sec=audio_window_end,
             user_agent=user_agent,
         )
+        is_vi_lang = (lang or "").lower().startswith("vi")
         matcher = LexiconMatcher.default(lang or "en")
+        visobert_tok: Any = None
+        visobert_mod: Any = None
+        if args.local_visobert and is_vi_lang:
+            print(
+                f"      Loading pinned local ViSoBERT ({DEFAULT_VISOBERT_MODEL_ID}@{DEFAULT_VISOBERT_REVISION[:8]}) ..."
+            )
+            visobert_tok, visobert_mod = _load_local_visobert()
         print(
             f"[4/4] Benchmarking {bench_models} on {len(chunks)} chunk(s) "
-            f"(beam_size={args.beam_size}, lang={lang or 'auto'}) ..."
+            f"(whisper_beam_size={args.beam_size}, lang={lang or 'auto'}) ..."
         )
         per_model_rows: dict[str, list[dict[str, Any]]] = {}
+        per_model_rss: dict[str, float | None] = {}
         for bm in bench_models:
+            gc.collect()
+            rss_before = _get_rss_mb()
             print(f"\n>>> Loading {bm} ...")
             model_obj, model_id = _load_local_whisper_model(lang, model_preset=bm)
+            rss_after = _get_rss_mb()
+            peak_rss = rss_after
             rows: list[dict[str, Any]] = []
             for chunk in chunks:
                 rel_start = max(
@@ -1037,9 +1196,10 @@ def main(argv: list[str] | None = None) -> int:
                     int(round((chunk.end_sec - audio_window_start) * _SAMPLE_RATE)),
                 )
                 chunk_audio = audio_samples[rel_start:rel_end]
+                chunk_dur_ms = max(1e-3, (len(chunk_audio) / float(_SAMPLE_RATE)) * 1000.0)
                 use_vad = _should_use_vad_filter(chunk_audio)
                 t0 = time.perf_counter()
-                _rt, kept_t, _dr, s_hits, c_hits, vad_cut, _sents = _run_asr_pass(
+                _rt, kept_t, _dr, s_hits, c_hits, vad_cut, sentences = _run_asr_pass(
                     model_obj,
                     chunk_audio,
                     lang=lang,
@@ -1049,26 +1209,73 @@ def main(argv: list[str] | None = None) -> int:
                     beam_size=args.beam_size,
                 )
                 lat_ms = (time.perf_counter() - t0) * 1000.0
+                rtf = lat_ms / chunk_dur_ms
+                cur_rss = _get_rss_mb()
+                if cur_rss is not None:
+                    peak_rss = cur_rss if peak_rss is None else max(peak_rss, cur_rss)
+
+                if visobert_tok is not None and visobert_mod is not None and sentences:
+                    sent_texts = [
+                        " ".join(w.word.strip() for w in s.words).strip() for s in sentences
+                    ]
+                    toxic_probs = _score_sentences_visobert(visobert_tok, visobert_mod, sent_texts)
+                else:
+                    toxic_probs = [0.0] * len(sentences)
+                l2b_spans, max_tox, l2b_action = build_beep_spans(
+                    sentences,
+                    toxic_probs,
+                    matcher,
+                    own_start=chunk.start_sec,
+                    own_end=chunk.end_sec,
+                    toxic_beep_threshold=DEFAULT_VI_TOXIC_BEEP_THRESHOLD,
+                    toxic_mute_threshold=DEFAULT_VI_TOXIC_MUTE_THRESHOLD,
+                    strict_matcher=_STRICT_LEXICON_MATCHER,
+                    soft_phonetic_matcher=_VI_SOFT_PHONETIC_MATCHER if is_vi_lang else None,
+                    soft_phonetic_threshold=DEFAULT_VI_SOFT_PHONETIC_THRESHOLD,
+                )
+                beep_spans = [(round(sp.start_sec, 3), round(sp.end_sec, 3)) for sp in l2b_spans]
                 rows.append(
                     {
                         "chunk_index": chunk.index,
+                        "start_sec": chunk.start_sec,
+                        "end_sec": chunk.end_sec,
                         "range": f"{format_mmss(chunk.start_sec)}-{format_mmss(chunk.end_sec)}",
                         "model_id": model_id,
+                        "beam_size": (
+                            model_obj.beam_size
+                            if isinstance(model_obj, GipFormerAsrModel)
+                            else max(1, int(args.beam_size))
+                        ),
                         "lat_ms": round(lat_ms, 1),
+                        "rtf": round(rtf, 4),
                         "vad_cut": vad_cut,
                         "strict_hits": s_hits,
                         "contextual_hits": c_hits,
+                        "visobert_max_prob": round(float(max_tox), 4)
+                        if visobert_mod is not None
+                        else None,
+                        "action": l2b_action.value,
+                        "beep_spans": beep_spans,
                         "text": kept_t,
                     }
                 )
+            delta_rss_mb = (
+                round(peak_rss - rss_before, 1)
+                if rss_before is not None and peak_rss is not None
+                else None
+            )
+            per_model_rss[bm] = delta_rss_mb
             per_model_rows[bm] = rows
             del model_obj
             gc.collect()
 
+        ref_model = bench_models[0]
+        chunk_meta_list: list[dict[str, Any]] = []
         print("\n" + "=" * 100)
         print(
-            f"A/B BENCHMARK | video_id={video_id} | lang={lang or 'auto'} | "
-            f"beam_size={args.beam_size}"
+            f"A/B BENCHMARK | video_id={video_id} | lang={lang or 'auto'} "
+            f"(source={lang_source or 'none'}) | whisper_beam_size={args.beam_size} | "
+            f"local_visobert={bool(visobert_mod is not None)}"
         )
         print(f"Title: {title}")
         print("=" * 100)
@@ -1079,6 +1286,15 @@ def main(argv: list[str] | None = None) -> int:
                 for s, e in all_json3_spans
                 if e > chunk.start_sec and s < chunk.end_sec
             ]
+            chunk_meta_list.append(
+                {
+                    "chunk_index": chunk.index,
+                    "start_sec": chunk.start_sec,
+                    "end_sec": chunk.end_sec,
+                    "json3_spans": yt_spans,
+                    "json3_text": yt_text,
+                }
+            )
             print(
                 f"\n[Chunk #{chunk.index} {format_mmss(chunk.start_sec)}-{format_mmss(chunk.end_sec)}] "
                 f"YT json3={_fmt_spans(yt_spans)}"
@@ -1087,24 +1303,125 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  YT json3          : {yt_text}")
             for bm in bench_models:
                 row = per_model_rows[bm][idx_pos]
+                spans_fmt = _fmt_spans(row["beep_spans"])
                 print(
-                    f"  {bm:<17} : lat={row['lat_ms']:>6.0f}ms "
-                    f"strict={row['strict_hits'] or '-'} ctx={row['contextual_hits'] or '-'}"
+                    f"  {bm:<19} : lat={row['lat_ms']:>6.0f}ms rtf={row['rtf']:.3f} "
+                    f"strict={row['strict_hits'] or '-'} ctx={row['contextual_hits'] or '-'} "
+                    f"spans={spans_fmt}"
                 )
-                print(f"    text            : {row['text'] or '(empty)'}")
+                print(f"    text              : {row['text'] or '(empty)'}")
 
+        summary_by_model: dict[str, dict[str, Any]] = {}
         print("\n" + "=" * 100)
         print("BENCHMARK SUMMARY")
         for bm in bench_models:
             rows = per_model_rows[bm]
+            lats = [float(r["lat_ms"]) for r in rows]
+            rtfs = [float(r["rtf"]) for r in rows]
+            strict_total = sum(len(r["strict_hits"]) for r in rows)
+            ctx_total = sum(len(r["contextual_hits"]) for r in rows)
             strict_chunks = sum(1 for r in rows if r["strict_hits"])
             any_lex_chunks = sum(1 for r in rows if r["strict_hits"] or r["contextual_hits"])
-            avg_lat = sum(r["lat_ms"] for r in rows) / max(1, len(rows))
+            med_lat = _percentile(lats, 50.0)
+            p95_lat = _percentile(lats, 95.0)
+            avg_rtf = sum(rtfs) / max(1, len(rtfs))
+            delta_rss = per_model_rss[bm]
+
+            deltas_vs_json3: list[float] = []
+            deltas_vs_ref: list[float] = []
+            for idx_pos, row in enumerate(rows):
+                deltas_vs_json3.extend(
+                    _match_delta_starts(
+                        chunk_meta_list[idx_pos]["json3_spans"],
+                        row["beep_spans"],
+                    )
+                )
+                if bm != ref_model:
+                    deltas_vs_ref.extend(
+                        _match_delta_starts(
+                            per_model_rows[ref_model][idx_pos]["beep_spans"],
+                            row["beep_spans"],
+                        )
+                    )
+
+            abs_json3 = [abs(d) for d in deltas_vs_json3]
+            abs_ref = [abs(d) for d in deltas_vs_ref]
+            med_dj = _percentile(deltas_vs_json3, 50.0)
+            p95_dj = _percentile(abs_json3, 95.0)
+            med_dr = _percentile(deltas_vs_ref, 50.0)
+            p95_dr = _percentile(abs_ref, 95.0)
+
+            summary_by_model[bm] = {
+                "model_id": rows[0]["model_id"] if rows else bm,
+                "beam_size": rows[0]["beam_size"] if rows else None,
+                "chunks": len(rows),
+                "median_lat_ms": round(med_lat, 1) if med_lat is not None else None,
+                "p95_lat_ms": round(p95_lat, 1) if p95_lat is not None else None,
+                "avg_rtf": round(avg_rtf, 4),
+                "delta_rss_mb": delta_rss,
+                "strict_hits_total": strict_total,
+                "contextual_hits_total": ctx_total,
+                "strict_chunks": strict_chunks,
+                "any_lex_chunks": any_lex_chunks,
+                "delta_start_vs_json3": {
+                    "matched": len(deltas_vs_json3),
+                    "deltas_sec": deltas_vs_json3,
+                    "median_sec": round(med_dj, 3) if med_dj is not None else None,
+                    "p95_abs_sec": round(p95_dj, 3) if p95_dj is not None else None,
+                },
+                "delta_start_vs_ref": {
+                    "ref_model": ref_model,
+                    "matched": len(deltas_vs_ref),
+                    "deltas_sec": deltas_vs_ref,
+                    "median_sec": round(med_dr, 3) if med_dr is not None else None,
+                    "p95_abs_sec": round(p95_dr, 3) if p95_dr is not None else None,
+                }
+                if bm != ref_model
+                else None,
+            }
+
+            rss_str = f"{delta_rss:.1f}MB" if delta_rss is not None else "n/a"
+            med_lat_str = f"{med_lat:.0f}ms" if med_lat is not None else "n/a"
+            p95_lat_str = f"{p95_lat:.0f}ms" if p95_lat is not None else "n/a"
+            dj_str = (
+                f"n={len(deltas_vs_json3)} med={med_dj:+.3f}s p95|Δ|={p95_dj:.3f}s"
+                if med_dj is not None and p95_dj is not None
+                else "n=0"
+            )
+            dr_str = (
+                f" | vs_{ref_model}: n={len(deltas_vs_ref)} med={med_dr:+.3f}s p95|Δ|={p95_dr:.3f}s"
+                if bm != ref_model and med_dr is not None and p95_dr is not None
+                else (f" | vs_{ref_model}: n=0" if bm != ref_model else "")
+            )
             print(
-                f"  {bm:<18} | strict_chunks={strict_chunks}/{len(rows)} "
-                f"| any_lex_chunks={any_lex_chunks}/{len(rows)} | avg_cpu_lat={avg_lat:.0f}ms"
+                f"  {bm:<20} | med_lat={med_lat_str} p95_lat={p95_lat_str} "
+                f"| avg_rtf={avg_rtf:.3f} | ΔRSS={rss_str} "
+                f"| strict={strict_total} ({strict_chunks}/{len(rows)} ch) "
+                f"| ctx={ctx_total} (any={any_lex_chunks}/{len(rows)} ch) "
+                f"| Δstart_vs_json3: {dj_str}{dr_str}"
             )
         print("=" * 100)
+
+        if out_path is not None:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            report_payload = {
+                "mode": "benchmark_models",
+                "video_id": video_id,
+                "title": title,
+                "lang": lang,
+                "lang_source": lang_source,
+                "has_json3": bool(json3_bytes),
+                "whisper_beam_size": args.beam_size,
+                "local_visobert": bool(visobert_mod is not None),
+                "chunks": chunk_meta_list,
+                "models": per_model_rows,
+                "summary": summary_by_model,
+            }
+            out_path.write_text(
+                json.dumps(report_payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            print(f"Saved benchmark JSON report to {out_path}")
         return 0
 
     audio_samples = None
@@ -1251,10 +1568,14 @@ def main(argv: list[str] | None = None) -> int:
                 local_analysis.local_beep_spans = [
                     (round(sp.start_sec, 3), round(sp.end_sec, 3)) for sp in l2b_spans
                 ]
-            need_vad_off = use_vad and bool(
-                (chunk.check_marks or vad_cut > _VAD_COMPARE_MIN_CUT_SEC)
-                and not s_hits
-                and not c_hits
+            need_vad_off = (
+                not isinstance(whisper_model, GipFormerAsrModel)
+                and use_vad
+                and bool(
+                    (chunk.check_marks or vad_cut > _VAD_COMPARE_MIN_CUT_SEC)
+                    and not s_hits
+                    and not c_hits
+                )
             )
             if need_vad_off:
                 _rt2, kept_t2, _dr2, s_hits2, c_hits2, _vc2, _sents2 = _run_asr_pass(
