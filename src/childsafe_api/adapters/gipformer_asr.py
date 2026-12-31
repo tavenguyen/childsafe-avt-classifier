@@ -144,6 +144,7 @@ class GipFormerAsrModel:
         variant: Literal["int8", "fp32"] = "int8",
         model_id: str = DEFAULT_GIPFORMER_MODEL_ID,
         revision: str = DEFAULT_GIPFORMER_REVISION,
+        model_dir: str | Path | None = None,
         num_threads: int = 4,
         beam_size: int = 4,
         emission_delay_sec: float = 0.0,
@@ -157,23 +158,37 @@ class GipFormerAsrModel:
         self.variant: Literal["int8", "fp32"] = variant
         self.model_id = model_id
         self.revision = revision
+        self._model_dir: Path | None = (
+            Path(model_dir) if model_dir is not None and str(model_dir).strip() else None
+        )
         self.num_threads = max(1, int(num_threads))
         self.beam_size = max(1, int(beam_size))
         self.emission_delay_sec = max(0.0, float(emission_delay_sec))
         self._recognizer: Any = None
 
     def load(self) -> None:
-        """Download pinned ONNX artifacts and initialize sherpa-onnx OfflineRecognizer."""
+        """Load local baked ONNX artifacts or download pinned HF artifacts."""
         import sherpa_onnx  # type: ignore[import-not-found]
-        from huggingface_hub import snapshot_download  # type: ignore[import-not-found]
 
         subdir = "onnx-int8" if self.variant == "int8" else "onnx"
-        local_dir = snapshot_download(
-            repo_id=self.model_id,
-            revision=self.revision,
-            allow_patterns=[f"{subdir}/*"],
-        )
-        model_dir = Path(local_dir) / subdir
+        if self._model_dir is not None:
+            if not self._model_dir.is_dir():
+                raise FileNotFoundError(f"GipFormer model_dir not found: {self._model_dir}")
+            if (self._model_dir / "tokens.txt").is_file():
+                model_dir = self._model_dir
+            elif (self._model_dir / subdir).is_dir():
+                model_dir = self._model_dir / subdir
+            else:
+                model_dir = self._model_dir
+        else:
+            from huggingface_hub import snapshot_download  # type: ignore[import-not-found]
+
+            local_dir = snapshot_download(
+                repo_id=self.model_id,
+                revision=self.revision,
+                allow_patterns=[f"{subdir}/*"],
+            )
+            model_dir = Path(local_dir) / subdir
         tokens_path = _resolve_model_file(model_dir, ("tokens.txt",))
         if self.variant == "int8":
             encoder_path = _resolve_model_file(model_dir, ("encoder.int8.onnx", "encoder.onnx"))

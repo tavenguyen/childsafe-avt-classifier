@@ -55,7 +55,7 @@ The model runs two parallel paths on each sliding window:
 
 The **Audio-Visual path** freezes pretrained encoders — VideoMAE (`16 × 3 × 224 × 224`), CLIP/SigLIP (`N_CLIP × 3 × 224 × 224`), and an audio encoder on `16 kHz` Log-Mel spectrograms — and trains a **Causal Cross-Modal Attention** fusion head with Top-K MIL pooling and Masked BCE loss for `Violence`, `Disturbing/Horror`, and `NSFW/Sexual`.
 
-The **Transcript path** runs `faster-whisper` for word-level timestamps followed by a toxic text classifier to flag `Toxic Speech`.
+The **Transcript path** runs `bkai-gipformer-rs` (`onnx-int8`) for Vietnamese (`vi`) and `faster-whisper-small` for English / auto-detect (with `CHILDSAFE_VI_ASR_BACKEND=phowhisper` fallback), followed by a toxic text classifier to flag `Toxic Speech`.
 
 ## Running the Chrome Extension & Local Helper
 
@@ -166,6 +166,7 @@ Test suites live under [tests/api](tests/api), [tests/security](tests/security),
 |---|---|
 | [00-idea.md](docs/00-idea.md) | Problem specification, datasets, system architecture, and design decisions |
 | [datasets-and-citations.md](docs/datasets-and-citations.md) | Dataset copyright protection rules, protocols, and full citations |
+| [asr-benchmark.md](docs/asr-benchmark.md) | Vietnamese ASR CPU benchmark (`PhoWhisper-medium` vs `bkai-gipformer-int8`) and `.lower()` normalization evidence |
 | [local-helper-troubleshooting.md](docs/local-helper-troubleshooting.md) | Troubleshooting guide for Local Helper on Windows, Linux, and macOS |
 | [00-architecture-overview.md](docs/concepts/architecture/00-architecture-overview.md) | End-to-end Audio-Visual-Transcript architecture map & 7 concept docs |
 | [00-training-pipeline-overview.md](docs/concepts/training/00-training-pipeline-overview.md) | End-to-end Colab training & feature extraction blueprint |
@@ -350,6 +351,25 @@ Integrated via `faster-whisper` to filter silence before ASR decoding: Silero Te
 | Static visual | `google/siglip-base-patch16-224` | `N_CLIP × 3 × 224 × 224` | `768`-d | `--clip-id` |
 | Audio (non-speech) | `MIT/ast-finetuned-audioset-10-10-0.4593` | `16 kHz` mono PCM | `768`-d | `--ast-id` |
 | VAD | `snakers4/silero-vad` | `16 kHz` mono PCM | Speech segments | built into `faster-whisper` |
-| ASR (word timestamps) | `Systran/faster-whisper-small` | `16 kHz` mono PCM (`8 s` chunk) | Text + timestamps | `CHILDSAFE_WHISPER_MODEL` |
+| ASR (word timestamps, EN/auto) | `Systran/faster-whisper-small` | `16 kHz` mono PCM (`8 s` chunk) | Text + timestamps | `CHILDSAFE_WHISPER_MODEL` |
+| ASR (word timestamps, VI default) | `bkai-foundation-models/bkai-gipformer-rs` (`onnx-int8`) | `16 kHz` mono PCM (`8 s` chunk) | Text + timestamps | `CHILDSAFE_VI_ASR_BACKEND=phowhisper` (fallback: `qbsmlabs/PhoWhisper-medium`) |
 | Toxicity classifier (EN) | `s-nlp/roberta_toxicity_classifier` (ONNX INT8) | Sentence text | `toxic_prob` | `CHILDSAFE_ROBERTA_ONNX_PATH` |
 | Toxicity classifier (VI) | `nd-khoa/vihsd-uit-visobert` (ONNX INT8 / FP32 fallback) | Sentence text (no segmentation) | `P(OFFENSIVE) + P(HATE)` | — |
+
+### Vietnamese ASR Benchmark Snapshot (Local CPU, `n = 5` videos / `26` chunks)
+
+| Metric | `PhoWhisper-medium` (`beam=1`, FP32) | `bkai-gipformer-int8` (`beam=4`, INT8) |
+|---|---|---|
+| Model size | `2,917.9 MiB` (`bsd-3-clause`) | `75.39 MiB` (`cc-by-nc-4.0`) |
+| `med_lat` / `p95_lat` | `6,514.4 ms` / `18,255.5 ms` | `217.9 ms` / `233.6 ms` (`29.9x` / `78.1x` faster) |
+| `ΔRSS` median `[min–max]` | `1,230.7 MB [1217.6–1236.0]` | `260.5 MB [254.4–264.2]` (`4.7x` lighter) |
+| Timeout `>= 15s` / VI toxic chunks | `5/26` / `5/12` (`8` strict hits) | `0/26` / `6/12` (`17` strict hits) |
+| Clean VI FP / non-VI forced `vi` FP | `0/10` / `1/4` | `0/10` / `0/4` |
+
+Full per-video breakdown, `.lower()` impact evidence for `nd-khoa/vihsd-uit-visobert`, and methodology limits are documented in [docs/asr-benchmark.md](docs/asr-benchmark.md).
+
+## Attribution & Weights License
+
+- **BKAI-HUST Foundation Models Lab** — [`bkai-foundation-models/bkai-gipformer-rs`](https://huggingface.co/bkai-foundation-models/bkai-gipformer-rs) (pinned SHA `130795a0ec4410b7b88c248db27506dd73e3971e`), licensed under [`CC BY-NC 4.0`](https://creativecommons.org/licenses/by-nc/4.0/) (research and non-commercial use only).
+- **Base model:** `g-group-ai-lab/gipformer1.5-68M-rnnt` (per the author's `NOTICE`).
+- `.onnx` weights are **not** committed to this repository and are downloaded at image build / runtime from Hugging Face. For commercial deployments, set `CHILDSAFE_VI_ASR_BACKEND=phowhisper` to switch to `qbsmlabs/PhoWhisper-medium` (`BSD-3-Clause`).

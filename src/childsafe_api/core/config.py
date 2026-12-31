@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import AliasChoices, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -76,6 +77,9 @@ class Settings(BaseSettings):
     transcript_device: str = "cpu"
     whisper_device: str = ""
     whisper_model: str = "small"
+    vi_asr_backend: Literal["gipformer", "phowhisper"] = "gipformer"
+    gipformer_variant: Literal["int8", "fp32"] = "int8"
+    gipformer_model_dir: str = ""
     vi_whisper_model: str = ""
     vi_whisper_revision: str = ""
     roberta_onnx_path: str = ""

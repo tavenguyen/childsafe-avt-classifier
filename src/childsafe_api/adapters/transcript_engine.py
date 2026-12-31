@@ -39,6 +39,7 @@ DEFAULT_EN_LEXICON_PATH = DEFAULT_ASSETS_DIR / "ldnoobw_en.txt"
 DEFAULT_VI_LEXICON_PATH = DEFAULT_ASSETS_DIR / "ldnoobw_vi.txt"
 DEFAULT_WHISPER_MODEL = "small"
 DEFAULT_WHISPER_REVISION = "main"
+VALID_VI_ASR_BACKENDS: tuple[str, ...] = ("gipformer", "phowhisper")
 DEFAULT_VI_WHISPER_MODEL_ID = "qbsmlabs/PhoWhisper-medium"
 DEFAULT_VI_WHISPER_REVISION = "bcca5d7ad7ef68ab871e771111e4e79e56316e6d"
 DEFAULT_ROBERTA_MODEL_ID = "s-nlp/roberta_toxicity_classifier"
@@ -977,6 +978,9 @@ class HybridTranscriptEngine:
         whisper_device: str | None = None,
         whisper_model: str = DEFAULT_WHISPER_MODEL,
         whisper_revision: str = DEFAULT_WHISPER_REVISION,
+        vi_asr_backend: str = "phowhisper",
+        gipformer_variant: str = "int8",
+        gipformer_model_dir: str = "",
         vi_whisper_model: str = "",
         vi_whisper_revision: str = "",
         roberta_onnx_path: str = "",
@@ -1003,6 +1007,19 @@ class HybridTranscriptEngine:
             if whisper_device and whisper_device.strip()
             else self._device
         )
+        norm_vi_backend = vi_asr_backend.strip().lower()
+        if norm_vi_backend not in VALID_VI_ASR_BACKENDS:
+            raise ValueError(
+                f"Unsupported vi_asr_backend: {vi_asr_backend!r}; expected one of {VALID_VI_ASR_BACKENDS}"
+            )
+        norm_gipformer_variant = gipformer_variant.strip().lower()
+        if norm_gipformer_variant not in ("int8", "fp32"):
+            raise ValueError(
+                f"Unsupported gipformer_variant: {gipformer_variant!r}; expected 'int8' or 'fp32'"
+            )
+        self._vi_asr_backend = norm_vi_backend
+        self._gipformer_variant = norm_gipformer_variant
+        self._gipformer_model_dir = gipformer_model_dir.strip()
         self._whisper_vi_device: str = "cpu"
         self._whisper_model_name = whisper_model
         self._whisper_revision = whisper_revision
@@ -1031,6 +1048,7 @@ class HybridTranscriptEngine:
         }
         self._whisper: Any = None
         self._whisper_vi: Any | None = None
+        self._gipformer_vi: Any | None = None
         self._tokenizer: Any = None
         self._onnx_session: Any = None
         self._roberta_torch: Any = None
@@ -1061,7 +1079,7 @@ class HybridTranscriptEngine:
 
     @property
     def vi_asr_ready(self) -> bool:
-        return self._whisper_vi is not None
+        return self._gipformer_vi is not None or self._whisper_vi is not None
 
     @property
     def whisper_device(self) -> str:
@@ -1101,7 +1119,9 @@ class HybridTranscriptEngine:
         else:
             whisper_lang = normalized_lang
 
-        use_vi_asr = self._whisper_vi is not None and whisper_lang == "vi"
+        use_vi_asr = (
+            self._gipformer_vi is not None or self._whisper_vi is not None
+        ) and whisper_lang == "vi"
         return whisper_lang, use_vi_asr, hint_allowed, sticky_lang, normalized_lang
 
     def uses_gpu_for_lang(
@@ -1295,7 +1315,32 @@ class HybridTranscriptEngine:
         )
         gc.collect()
 
-        if self._vi_whisper_model_name:
+        if self._vi_asr_backend == "gipformer":
+            try:
+                from childsafe_api.adapters.gipformer_asr import GipFormerAsrModel
+
+                gipformer = GipFormerAsrModel(
+                    variant=self._gipformer_variant,  # type: ignore[arg-type]
+                    model_dir=self._gipformer_model_dir or None,
+                    num_threads=self._whisper_cpu_threads,
+                    beam_size=4,
+                )
+                gipformer.load()
+                self._gipformer_vi = gipformer
+                self._whisper_vi = None
+                self._whisper_vi_device = "cpu"
+                gc.collect()
+            except Exception as exc:
+                short_msg = str(exc).replace("\n", " ")[:180]
+                logger.warning(
+                    "GipFormer VI ASR failed to load (%s: %s); falling back to multilingual Whisper.",
+                    type(exc).__name__,
+                    short_msg,
+                )
+                self._gipformer_vi = None
+                self._whisper_vi = None
+                self._whisper_vi_device = "cpu"
+        elif self._vi_whisper_model_name:
             try:
                 if Path(self._vi_whisper_model_name).is_dir():
                     vi_target = self._vi_whisper_model_name
@@ -1587,88 +1632,97 @@ class HybridTranscriptEngine:
         if audio_np.size == 0 or float(np.max(np.abs(audio_np))) < 1e-5:
             return TranscriptOutput(language=lang_hint, action=ActionType.ALLOW, toxic_prob=0.0)
 
-        active_whisper = self._whisper_vi if use_vi_asr else self._whisper
-        active_device = self._whisper_vi_device if use_vi_asr else self._whisper_device
-        beam_size = (
-            DEFAULT_WHISPER_BEAM_SIZE_CUDA
-            if active_device == "cuda"
-            else DEFAULT_WHISPER_BEAM_SIZE_CPU
-        )
-        max_decode_sec = (
-            DEFAULT_WHISPER_MAX_DECODE_SEC_CUDA
-            if active_device == "cuda"
-            else DEFAULT_WHISPER_MAX_DECODE_SEC_CPU
-        )
-        max_new_tokens = _compute_max_new_tokens(chunk_end_sec - chunk_start_sec)
-        use_vad = _should_use_vad_filter(audio_np)
-        transcribe_kwargs: dict[str, Any] = {
-            "language": whisper_lang,
-            "beam_size": beam_size,
-            "best_of": 1,
-            "temperature": 0.0,
-            "max_new_tokens": max_new_tokens,
-            "repetition_penalty": DEFAULT_WHISPER_REPETITION_PENALTY,
-            "no_repeat_ngram_size": DEFAULT_WHISPER_NO_REPEAT_NGRAM_SIZE,
-            "compression_ratio_threshold": DEFAULT_WHISPER_COMPRESSION_RATIO_THRESHOLD,
-            "word_timestamps": True,
-            "vad_filter": use_vad,
-            "condition_on_previous_text": False,
-        }
-        if use_vad:
-            transcribe_kwargs["vad_parameters"] = {
-                "threshold": DEFAULT_VAD_THRESHOLD,
-                "min_silence_duration_ms": DEFAULT_VAD_MIN_SILENCE_MS,
-                "speech_pad_ms": DEFAULT_VAD_SPEECH_PAD_MS,
-                "min_speech_duration_ms": DEFAULT_VAD_MIN_SPEECH_MS,
+        if use_vi_asr and self._gipformer_vi is not None:
+            segments = self._gipformer_vi.transcribe_chunk(
+                audio_np,
+                chunk_start_sec=chunk_start_sec,
+                sample_rate=16000,
+            )
+            detected_lang = "vi"
+            lang_prob = 1.0
+        else:
+            active_whisper = self._whisper_vi if use_vi_asr else self._whisper
+            active_device = self._whisper_vi_device if use_vi_asr else self._whisper_device
+            beam_size = (
+                DEFAULT_WHISPER_BEAM_SIZE_CUDA
+                if active_device == "cuda"
+                else DEFAULT_WHISPER_BEAM_SIZE_CPU
+            )
+            max_decode_sec = (
+                DEFAULT_WHISPER_MAX_DECODE_SEC_CUDA
+                if active_device == "cuda"
+                else DEFAULT_WHISPER_MAX_DECODE_SEC_CPU
+            )
+            max_new_tokens = _compute_max_new_tokens(chunk_end_sec - chunk_start_sec)
+            use_vad = _should_use_vad_filter(audio_np)
+            transcribe_kwargs: dict[str, Any] = {
+                "language": whisper_lang,
+                "beam_size": beam_size,
+                "best_of": 1,
+                "temperature": 0.0,
+                "max_new_tokens": max_new_tokens,
+                "repetition_penalty": DEFAULT_WHISPER_REPETITION_PENALTY,
+                "no_repeat_ngram_size": DEFAULT_WHISPER_NO_REPEAT_NGRAM_SIZE,
+                "compression_ratio_threshold": DEFAULT_WHISPER_COMPRESSION_RATIO_THRESHOLD,
+                "word_timestamps": True,
+                "vad_filter": use_vad,
+                "condition_on_previous_text": False,
             }
+            if use_vad:
+                transcribe_kwargs["vad_parameters"] = {
+                    "threshold": DEFAULT_VAD_THRESHOLD,
+                    "min_silence_duration_ms": DEFAULT_VAD_MIN_SILENCE_MS,
+                    "speech_pad_ms": DEFAULT_VAD_SPEECH_PAD_MS,
+                    "min_speech_duration_ms": DEFAULT_VAD_MIN_SPEECH_MS,
+                }
 
-        try:
-            raw_segments, info = active_whisper.transcribe(audio_np, **transcribe_kwargs)
-            raw_segments = _collect_bounded_segments(
-                raw_segments,
-                max_seek_passes=DEFAULT_WHISPER_MAX_SEEK_PASSES,
-                max_segments=DEFAULT_WHISPER_MAX_SEGMENTS,
-                max_decode_sec=max_decode_sec,
-            )
-        except RuntimeError as exc:
-            msg = str(exc).lower()
-            if active_device == "cuda" and (
-                "out of memory" in msg or "cuda" in msg or "cublas" in msg
-            ):
-                logger.warning(
-                    "Whisper CUDA runtime error (%s); clearing CUDA cache.",
-                    str(exc).replace("\n", " ")[:180],
+            try:
+                raw_segments, info = active_whisper.transcribe(audio_np, **transcribe_kwargs)
+                raw_segments = _collect_bounded_segments(
+                    raw_segments,
+                    max_seek_passes=DEFAULT_WHISPER_MAX_SEEK_PASSES,
+                    max_segments=DEFAULT_WHISPER_MAX_SEGMENTS,
+                    max_decode_sec=max_decode_sec,
                 )
-                with contextlib.suppress(Exception):
-                    import torch
+            except RuntimeError as exc:
+                msg = str(exc).lower()
+                if active_device == "cuda" and (
+                    "out of memory" in msg or "cuda" in msg or "cublas" in msg
+                ):
+                    logger.warning(
+                        "Whisper CUDA runtime error (%s); clearing CUDA cache.",
+                        str(exc).replace("\n", " ")[:180],
+                    )
+                    with contextlib.suppress(Exception):
+                        import torch
 
-                    torch.cuda.empty_cache()
-            raise
-        detected_lang = str(getattr(info, "language", None) or whisper_lang or lang_hint).lower()
-        lang_prob = float(getattr(info, "language_probability", 1.0))
+                        torch.cuda.empty_cache()
+                raise
+            detected_lang = str(getattr(info, "language", None) or whisper_lang or lang_hint).lower()
+            lang_prob = float(getattr(info, "language_probability", 1.0))
 
-        segments: list[TranscriptSegment] = []
-        for seg in raw_segments:
-            raw_words = tuple(
-                WordTimestamp(
-                    word=str(w.word),
-                    start_sec=chunk_start_sec + float(w.start),
-                    end_sec=chunk_start_sec + float(w.end),
+            segments = []
+            for seg in raw_segments:
+                raw_words = tuple(
+                    WordTimestamp(
+                        word=str(w.word),
+                        start_sec=chunk_start_sec + float(w.start),
+                        end_sec=chunk_start_sec + float(w.end),
+                    )
+                    for w in (getattr(seg, "words", None) or ())
                 )
-                for w in (getattr(seg, "words", None) or ())
-            )
-            words = _merge_subword_timestamps(raw_words)
-            segments.append(
-                TranscriptSegment(
-                    text=str(getattr(seg, "text", "")),
-                    start_sec=chunk_start_sec + _safe_float(getattr(seg, "start", 0.0)),
-                    end_sec=chunk_start_sec + _safe_float(getattr(seg, "end", 0.0)),
-                    no_speech_prob=_safe_float(getattr(seg, "no_speech_prob", 0.0)),
-                    avg_logprob=_safe_float(getattr(seg, "avg_logprob", 0.0)),
-                    compression_ratio=_safe_float(getattr(seg, "compression_ratio", 0.0)),
-                    words=words,
+                words = _merge_subword_timestamps(raw_words)
+                segments.append(
+                    TranscriptSegment(
+                        text=str(getattr(seg, "text", "")),
+                        start_sec=chunk_start_sec + _safe_float(getattr(seg, "start", 0.0)),
+                        end_sec=chunk_start_sec + _safe_float(getattr(seg, "end", 0.0)),
+                        no_speech_prob=_safe_float(getattr(seg, "no_speech_prob", 0.0)),
+                        avg_logprob=_safe_float(getattr(seg, "avg_logprob", 0.0)),
+                        compression_ratio=_safe_float(getattr(seg, "compression_ratio", 0.0)),
+                        words=words,
+                    )
                 )
-            )
 
         clean_segments = filter_hallucinated_segments(segments)
         has_clean_speech = len(clean_segments) > 0

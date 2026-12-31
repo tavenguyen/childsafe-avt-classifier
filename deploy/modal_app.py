@@ -3,8 +3,9 @@
 Provisions a single-container (`max_containers=1`) NVIDIA T4 GPU service hosting:
 - `CausalFusionAVEngine` (VideoMAE + SigLIP + AST + Causal Fusion FP16) warmed up
   synchronously during `@modal.enter()` so `/readyz` opens (`200 OK`) early.
-- `HybridTranscriptEngine` (`faster-whisper` small + RoBERTa ONNX INT8 on CPU)
-  loaded on a background daemon thread with strict SHA-256 verification.
+- `HybridTranscriptEngine` (`faster-whisper` small for EN/auto + `bkai-gipformer-rs`
+  INT8 for VI + RoBERTa/ViSoBERT ONNX INT8 on CPU) loaded on a background daemon
+  thread with strict SHA-256 verification for the toxicity classifiers.
 - `YtDlpMediaFetcher`, `FfmpegMediaDecoder`, `LocalDemoCache`, `MemoryStateStore`,
   and `HybridUrlChecker` wired into `childsafe_api.main.create_app(...)`.
 
@@ -72,6 +73,10 @@ _PINNED_VISOBERT_REVISION = "2996d7495edae8e963581fb90985706035656475"
 _PINNED_WHISPER_MODEL_ID = "Systran/faster-whisper-small"
 _PINNED_WHISPER_REVISION = "536b0662742c02347bc0e980a01041f333bce120"
 _WHISPER_LOCAL_DIR = Path("/opt/hf_cache/faster-whisper-small-ct2")
+
+_PINNED_GIPFORMER_MODEL_ID = "bkai-foundation-models/bkai-gipformer-rs"
+_PINNED_GIPFORMER_REVISION = "130795a0ec4410b7b88c248db27506dd73e3971e"
+_GIPFORMER_LOCAL_DIR = Path("/opt/hf_cache/bkai-gipformer-int8")
 
 _PINNED_VI_WHISPER_MODEL_ID = "qbsmlabs/PhoWhisper-medium"
 _PINNED_VI_WHISPER_REVISION = "bcca5d7ad7ef68ab871e771111e4e79e56316e6d"
@@ -215,10 +220,10 @@ def _bake_hf_weights(
         trust_remote_code=False,
     )
 
-    # Bake both pinned CTranslate2 ASR checkpoints offline and smoke-load PhoWhisper-medium.
+    # Bake faster-whisper-small (EN/auto) and bkai-gipformer-int8 (VI) offline and smoke-load GipFormer.
     import gc
 
-    from faster_whisper import WhisperModel
+    import sherpa_onnx
     from huggingface_hub import snapshot_download
 
     snapshot_download(
@@ -227,15 +232,30 @@ def _bake_hf_weights(
         local_dir=str(_WHISPER_LOCAL_DIR),
     )
     snapshot_download(
-        repo_id=_PINNED_VI_WHISPER_MODEL_ID,
-        revision=_PINNED_VI_WHISPER_REVISION,
-        local_dir=str(_VI_WHISPER_LOCAL_DIR),
+        repo_id=_PINNED_GIPFORMER_MODEL_ID,
+        revision=_PINNED_GIPFORMER_REVISION,
+        allow_patterns=["onnx-int8/*"],
+        local_dir=str(_GIPFORMER_LOCAL_DIR),
     )
-    probe_model = WhisperModel(
-        str(_VI_WHISPER_LOCAL_DIR),
-        device="cpu",
-        compute_type="int8",
-        cpu_threads=2,
+    def _pick_onnx(base: Path, *names: str) -> str:
+        for name in names:
+            candidate = base / name
+            if candidate.is_file():
+                return str(candidate)
+        raise FileNotFoundError(f"Missing ONNX file in {base}; tried {names}")
+
+    gipformer_onnx_dir = _GIPFORMER_LOCAL_DIR / "onnx-int8"
+    probe_model = sherpa_onnx.OfflineRecognizer.from_transducer(
+        tokens=_pick_onnx(gipformer_onnx_dir, "tokens.txt"),
+        encoder=_pick_onnx(gipformer_onnx_dir, "encoder.int8.onnx", "encoder.onnx"),
+        decoder=_pick_onnx(gipformer_onnx_dir, "decoder.int8.onnx", "decoder.onnx"),
+        joiner=_pick_onnx(gipformer_onnx_dir, "joiner.int8.onnx", "joiner.onnx"),
+        num_threads=2,
+        sample_rate=16000,
+        feature_dim=80,
+        decoding_method="modified_beam_search",
+        max_active_paths=4,
+        model_type="",
     )
     del probe_model
     gc.collect()
@@ -261,6 +281,7 @@ childsafe_image = (
         "yt-dlp>=2024.10.22",
         "yt-dlp-ejs",
         "faster-whisper>=1.0.3,<2.0",
+        "sherpa-onnx>=1.10,<2.0",
         "onnxruntime>=1.19,<2.0",
         "optimum>=1.23,<2.0",
         "Pillow>=10.4,<12.0",
@@ -495,10 +516,25 @@ class ChildSafeBackend:
             whisper_model=(
                 str(_WHISPER_LOCAL_DIR) if _WHISPER_LOCAL_DIR.is_dir() else cfg.whisper_model
             ),
+            vi_asr_backend=cfg.vi_asr_backend,
+            gipformer_variant=cfg.gipformer_variant,
+            gipformer_model_dir=(
+                cfg.gipformer_model_dir
+                or (
+                    str(_GIPFORMER_LOCAL_DIR / "onnx-int8")
+                    if cfg.gipformer_variant == "int8"
+                    and (_GIPFORMER_LOCAL_DIR / "onnx-int8").is_dir()
+                    else ""
+                )
+            ),
             vi_whisper_model=(
-                str(_VI_WHISPER_LOCAL_DIR)
-                if _VI_WHISPER_LOCAL_DIR.is_dir()
-                else cfg.vi_whisper_model
+                (
+                    str(_VI_WHISPER_LOCAL_DIR)
+                    if _VI_WHISPER_LOCAL_DIR.is_dir()
+                    else cfg.vi_whisper_model
+                )
+                if cfg.vi_asr_backend == "phowhisper"
+                else ""
             ),
             vi_whisper_revision=cfg.vi_whisper_revision,
             whisper_auto_detect_lang=cfg.whisper_auto_detect_lang,
