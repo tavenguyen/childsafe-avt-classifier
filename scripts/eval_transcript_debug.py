@@ -1304,9 +1304,14 @@ def main(argv: list[str] | None = None) -> int:
             for bm in bench_models:
                 row = per_model_rows[bm][idx_pos]
                 spans_fmt = _fmt_spans(row["beep_spans"])
+                viso_str = (
+                    f" tox={row['visobert_max_prob']:.4f} act={row['action']}"
+                    if row.get("visobert_max_prob") is not None
+                    else ""
+                )
                 print(
-                    f"  {bm:<19} : lat={row['lat_ms']:>6.0f}ms rtf={row['rtf']:.3f} "
-                    f"strict={row['strict_hits'] or '-'} ctx={row['contextual_hits'] or '-'} "
+                    f"  {bm:<19} : lat={row['lat_ms']:>6.0f}ms rtf={row['rtf']:.3f}"
+                    f"{viso_str} strict={row['strict_hits'] or '-'} ctx={row['contextual_hits'] or '-'} "
                     f"spans={spans_fmt}"
                 )
                 print(f"    text              : {row['text'] or '(empty)'}")
@@ -1322,6 +1327,8 @@ def main(argv: list[str] | None = None) -> int:
             ctx_total = sum(len(r["contextual_hits"]) for r in rows)
             strict_chunks = sum(1 for r in rows if r["strict_hits"])
             any_lex_chunks = sum(1 for r in rows if r["strict_hits"] or r["contextual_hits"])
+            triggered_chunks = sum(1 for r in rows if r.get("action") != "ALLOW")
+            total_beep_spans = sum(len(r["beep_spans"]) for r in rows)
             med_lat = _percentile(lats, 50.0)
             p95_lat = _percentile(lats, 95.0)
             avg_rtf = sum(rtfs) / max(1, len(rtfs))
@@ -1363,6 +1370,8 @@ def main(argv: list[str] | None = None) -> int:
                 "contextual_hits_total": ctx_total,
                 "strict_chunks": strict_chunks,
                 "any_lex_chunks": any_lex_chunks,
+                "triggered_chunks": triggered_chunks,
+                "beep_spans_total": total_beep_spans,
                 "delta_start_vs_json3": {
                     "matched": len(deltas_vs_json3),
                     "deltas_sec": deltas_vs_json3,
@@ -1398,6 +1407,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"| avg_rtf={avg_rtf:.3f} | ΔRSS={rss_str} "
                 f"| strict={strict_total} ({strict_chunks}/{len(rows)} ch) "
                 f"| ctx={ctx_total} (any={any_lex_chunks}/{len(rows)} ch) "
+                f"| trig={triggered_chunks}/{len(rows)} spans={total_beep_spans} "
                 f"| Δstart_vs_json3: {dj_str}{dr_str}"
             )
         print("=" * 100)

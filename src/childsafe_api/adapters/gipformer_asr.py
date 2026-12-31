@@ -37,6 +37,7 @@ def tokens_to_word_timestamps(
     chunk_duration_sec: float,
     emission_delay_sec: float = 0.0,
     min_word_span_sec: float = 0.25,
+    lowercase: bool = True,
 ) -> tuple[WordTimestamp, ...]:
     """Merge BPE/SentencePiece subword tokens into word-level timestamps.
 
@@ -112,6 +113,8 @@ def tokens_to_word_timestamps(
             if start_sec > end_sec:
                 start_sec = end_sec
 
+        if lowercase:
+            word_text = word_text.lower()
         words.append(
             WordTimestamp(
                 word=word_text,

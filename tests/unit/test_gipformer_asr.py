@@ -41,7 +41,7 @@ def test_tokens_to_word_timestamps_space_and_sp_prefix_vietnamese() -> None:
         min_word_span_sec=0.25,
     )
 
-    assert [w.word for w in words] == ["Mày", "địt", "mẹ", "rồi"]
+    assert [w.word for w in words] == ["mày", "địt", "mẹ", "rồi"]
     assert words[0].start_sec == pytest.approx(60.20)
     assert words[0].end_sec == pytest.approx(60.52)
     assert words[1].start_sec == pytest.approx(60.52)
@@ -119,6 +119,28 @@ def test_pipeline_compatibility_with_sentence_split_and_strict_beep_spans() -> N
     assert spans[0].start_sec <= 61.40
     assert spans[0].end_sec == pytest.approx(61.73)
     assert any(s.start_sec <= 61.80 <= s.end_sec for s in spans)
+
+
+def test_tokens_to_word_timestamps_lowercases_uppercase_gipformer_output() -> None:
+    tokens = [" ", "ĐIÊN", " ", "MẸ", " ", "MÀY"]
+    timestamps = [0.20, 0.28, 0.60, 0.68, 1.00, 1.08]
+
+    words_lower = tokens_to_word_timestamps(
+        tokens,
+        timestamps,
+        chunk_start_sec=0.0,
+        chunk_duration_sec=8.0,
+    )
+    assert [w.word for w in words_lower] == ["điên", "mẹ", "mày"]
+
+    words_raw = tokens_to_word_timestamps(
+        tokens,
+        timestamps,
+        chunk_start_sec=0.0,
+        chunk_duration_sec=8.0,
+        lowercase=False,
+    )
+    assert [w.word for w in words_raw] == ["ĐIÊN", "MẸ", "MÀY"]
 
 
 def test_long_silence_not_swallowed_and_splits_sentences() -> None:
